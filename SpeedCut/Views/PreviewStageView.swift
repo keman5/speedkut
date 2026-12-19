@@ -6,14 +6,40 @@ struct PreviewStageView: View {
     let isLandscape: Bool
 
     var body: some View {
-        ZStack {
-            ClipFlowTheme.bgPreview
+        GeometryReader { geo in
+            let padH: CGFloat = isLandscape ? 8 : 8
+            let padV: CGFloat = isLandscape ? 4 : 6
+            let availW = max(1, geo.size.width - padH * 2)
+            let availH = max(1, geo.size.height - padV * 2)
+            let ratio = max(0.2, min(5.0, vm.videoAspectRatio))
+            let boxSize = maxFittedSize(aspectRatio: ratio, in: CGSize(width: availW, height: availH))
 
-            previewBox
-                .padding(.horizontal, isLandscape ? 12 : 12)
-                .padding(.vertical, isLandscape ? 6 : 10)
+            ZStack {
+                ClipFlowTheme.bgPreview
+
+                previewBox
+                    .frame(width: boxSize.width, height: boxSize.height)
+                    .animation(.easeOut(duration: 0.16), value: vm.videoAspectRatio)
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
         }
-        .frame(maxWidth: .infinity, maxHeight: isLandscape ? .infinity : 272)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func maxFittedSize(aspectRatio: CGFloat, in container: CGSize) -> CGSize {
+        guard container.width > 0, container.height > 0, aspectRatio > 0 else {
+            return container
+        }
+        let containerRatio = container.width / container.height
+        if aspectRatio > containerRatio {
+            // 视频更宽：撑满宽度
+            let w = container.width
+            return CGSize(width: w, height: w / aspectRatio)
+        } else {
+            // 视频更高（如竖屏）：撑满高度
+            let h = container.height
+            return CGSize(width: h * aspectRatio, height: h)
+        }
     }
 
     @ViewBuilder
@@ -47,15 +73,15 @@ struct PreviewStageView: View {
                     .shadow(color: .black.opacity(0.55), radius: 8, y: 3)
             }
 
-            // 左上角视频标题角标
+            // 顶部角标：左侧视频标题 + 右侧非阻塞分析状态胶囊
             VStack {
-                HStack {
+                HStack(spacing: 6) {
                     Text(vm.title)
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(Color.white.opacity(0.92))
                         .lineLimit(1)
                         .truncationMode(.tail)
-                        .frame(maxWidth: 220, alignment: .leading)
+                        .frame(maxWidth: 200, alignment: .leading)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
                         .background(Color.black.opacity(0.62))
@@ -66,6 +92,25 @@ struct PreviewStageView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 6))
 
                     Spacer()
+
+                    if vm.isLoadingVideo {
+                        HStack(spacing: 5) {
+                            ProgressView()
+                                .scaleEffect(0.62)
+                                .tint(.white)
+                            Text(analysisStatusText)
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(Color.white.opacity(0.9))
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.black.opacity(0.66))
+                        .overlay(
+                            Capsule().stroke(Color.white.opacity(0.16), lineWidth: 1)
+                        )
+                        .clipShape(Capsule())
+                        .transition(.opacity)
+                    }
                 }
                 Spacer()
             }
@@ -97,25 +142,22 @@ struct PreviewStageView: View {
                 }
             }
             .padding(8)
-
-            if vm.isLoadingVideo {
-                Color.black.opacity(0.45)
-                ProgressView("分析缩略图与波形…")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.white)
-                    .tint(.white)
-            }
         }
-        .aspectRatio(isLandscape ? 16.0 / 9.0 : nil, contentMode: .fit)
-        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
         .overlay(
-            RoundedRectangle(cornerRadius: 12)
+            RoundedRectangle(cornerRadius: 10)
                 .stroke(ClipFlowTheme.borderSubtle, lineWidth: 1)
         )
         .shadow(color: .black.opacity(0.65), radius: 14, y: 6)
         .onTapGesture {
             vm.togglePlay()
         }
+    }
+
+    private var analysisStatusText: String {
+        if vm.isAnalyzingThumbs && vm.isAnalyzingWave { return "解析缩略图与波形…" }
+        if vm.isAnalyzingThumbs { return "解析缩略图…" }
+        return "解析波形…"
     }
 }
 

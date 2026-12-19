@@ -161,15 +161,35 @@ struct TimelineTrackView: View {
             }
         }
 
-        // 2. 轨道圆角裁剪区域
+        // 使用单次 value-copy clip 避免离屏 drawLayer 开销
         let trackRect = CGRect(x: offsetX, y: contentTop, width: safeTrackW, height: trackH)
         let trackPath = RoundedRectangle(cornerRadius: 9).path(in: trackRect)
         let thumbH = floor(trackH * 0.62)
         let waveY = contentTop + thumbH
         let waveH = trackH - thumbH
 
-        ctx.drawLayer { layerCtx in
+        do {
+            var layerCtx = ctx
             layerCtx.clip(to: trackPath)
+
+            // 预计算可见片段起始偏移，避免缩略图/波形循环内重复 O(n) 查找
+            let clips = vm.clips
+            var clipStarts: [Double] = []
+            clipStarts.reserveCapacity(clips.count)
+            var runningAcc = 0.0
+            for c in clips {
+                clipStarts.append(runningAcc)
+                runningAcc += c.duration
+            }
+            func fastSrcTime(at tlT: Double, cursor: inout Int) -> Double {
+                guard !clips.isEmpty else { return 0 }
+                let clamped = max(0, min(safeTotal, tlT))
+                while cursor < clips.count - 1 && clamped > clipStarts[cursor] + clips[cursor].duration {
+                    cursor += 1
+                }
+                let local = max(0, min(clips[cursor].duration, clamped - clipStarts[cursor]))
+                return clips[cursor].srcStart + local
+            }
 
             // 轨道底色
             let visibleTrackLeft = max(0, offsetX)
@@ -185,8 +205,15 @@ struct TimelineTrackView: View {
                 with: .color(ClipFlowTheme.bgWaveform)
             )
 
-            // 3. 胶片缩略图（仅绘制与视口相交的 tile）
-            let thumbW: CGFloat = 46
+            // 3. 胶片缩略图（仅绘制与视口相交的 tile，保持原始宽高比 aspect-fill 居中裁剪，避免拉伸变形）
+            let sampleAspect: CGFloat = {
+                if let firstImg = vm.thumbnails.values.first,
+                   firstImg.size.width > 0, firstImg.size.height > 0 {
+                    return firstImg.size.width / firstImg.size.height
+                }
+                return 16.0 / 9.0
+            }()
+            let thumbW: CGFloat = max(46, min(120, (thumbH * sampleAspect).rounded()))
             let firstTile = max(0, Int(floor(-offsetX / thumbW)))
             let lastTile = min(
                 max(0, Int(ceil(safeTrackW / thumbW)) - 1),
@@ -196,6 +223,7 @@ struct TimelineTrackView: View {
             let thumbCount = max(1, vm.thumbnails.count)
 
             if firstTile <= lastTile {
+                var thumbCursor = 0
                 for i in firstTile...lastTile {
                     let tileTrackX = CGFloat(i) * thumbW
                     let screenX = offsetX + tileTrackX
@@ -203,12 +231,26 @@ struct TimelineTrackView: View {
                     guard tileRect.maxX >= 0 && tileRect.minX <= viewportW else { continue }
 
                     let tlT = Double((tileTrackX + thumbW * 0.5) / safeTrackW) * safeTotal
-                    let srcT = vm.resolve(timelineTime: tlT)?.srcTime ?? 0
+                    let srcT = fastSrcTime(at: tlT, cursor: &thumbCursor)
 
                     if !vm.thumbnails.isEmpty {
                         let idx = min(thumbCount - 1, max(0, Int((srcT / srcDur) * Double(thumbCount))))
-                        if let uiImg = vm.thumbnails[idx] {
-                            layerCtx.draw(Image(uiImage: uiImg), in: tileRect)
+                        if let uiImg = vm.thumbnails[idx],
+                           uiImg.size.width > 0, uiImg.size.height > 0 {
+                            let imgW = uiImg.size.width
+                            let imgH = uiImg.size.height
+                            let scale = max(tileRect.width / imgW, tileRect.height / imgH)
+                            let drawW = imgW * scale
+                            let drawH = imgH * scale
+                            let drawRect = CGRect(
+                                x: tileRect.midX - drawW / 2,
+                                y: tileRect.midY - drawH / 2,
+                                width: drawW,
+                                height: drawH
+                            )
+                            var tileCtx = layerCtx
+                            tileCtx.clip(to: Path(tileRect))
+                            tileCtx.draw(Image(uiImage: uiImg), in: drawRect)
                         } else {
                             layerCtx.fill(Path(tileRect), with: .color(ClipFlowTheme.bgCard))
                         }
@@ -227,10 +269,11 @@ struct TimelineTrackView: View {
             let barSpacing: CGFloat = 4
             let startBarX = floor(visibleTrackLeft / barSpacing) * barSpacing
             var bx = startBarX
+            var waveCursor = 0
             while bx <= visibleTrackRight {
                 let tlT = Double((bx - offsetX) / safeTrackW) * safeTotal
                 if tlT >= 0 && tlT <= safeTotal {
-                    let srcT = vm.resolve(timelineTime: tlT)?.srcTime ?? 0
+                    let srcT = fastSrcTime(at: tlT, cursor: &waveCursor)
                     let amp: Double
                     let isNG: Bool
                     if !vm.waveform.isEmpty {
@@ -251,12 +294,10 @@ struct TimelineTrackView: View {
             }
 
             // 5. 片段状态覆盖层（保留绿线 / 待删斜纹+虚线 / 标签徽章）
-            var acc = 0.0
-            for (index, clip) in vm.clips.enumerated() {
+            for (index, clip) in clips.enumerated() {
                 let dur = clip.duration
-                let clipStartX = offsetX + CGFloat(acc / safeTotal) * safeTrackW
-                let clipEndX = offsetX + CGFloat((acc + dur) / safeTotal) * safeTrackW
-                acc += dur
+                let clipStartX = offsetX + CGFloat(clipStarts[index] / safeTotal) * safeTrackW
+                let clipEndX = offsetX + CGFloat((clipStarts[index] + dur) / safeTotal) * safeTrackW
 
                 guard clipEndX >= 0 && clipStartX <= viewportW else { continue }
 
@@ -268,26 +309,25 @@ struct TimelineTrackView: View {
                 let visRect = CGRect(x: visStart, y: contentTop, width: visW, height: trackH)
 
                 if clip.markedDelete {
-                    layerCtx.drawLayer { segCtx in
-                        segCtx.clip(to: Path(visRect))
-                        segCtx.fill(Path(visRect), with: .color(ClipFlowTheme.bgPhone.opacity(0.68)))
+                    var segCtx = layerCtx
+                    segCtx.clip(to: Path(visRect))
+                    segCtx.fill(Path(visRect), with: .color(ClipFlowTheme.bgPhone.opacity(0.68)))
 
-                        var stripePath = Path()
-                        let stripeW: CGFloat = 5
-                        let gap: CGFloat = 5
-                        let period = stripeW + gap
-                        let startX = floor((visRect.minX - trackH) / period) * period
-                        var sx = startX
-                        while sx < visRect.maxX + period {
-                            stripePath.move(to: CGPoint(x: sx, y: visRect.maxY))
-                            stripePath.addLine(to: CGPoint(x: sx + stripeW, y: visRect.maxY))
-                            stripePath.addLine(to: CGPoint(x: sx + stripeW + trackH, y: visRect.minY))
-                            stripePath.addLine(to: CGPoint(x: sx + trackH, y: visRect.minY))
-                            stripePath.closeSubpath()
-                            sx += period
-                        }
-                        segCtx.fill(stripePath, with: .color(ClipFlowTheme.iosRed.opacity(0.42)))
+                    var stripePath = Path()
+                    let stripeW: CGFloat = 5
+                    let gap: CGFloat = 5
+                    let period = stripeW + gap
+                    let startX = floor((visRect.minX - trackH) / period) * period
+                    var sx = startX
+                    while sx < visRect.maxX + period {
+                        stripePath.move(to: CGPoint(x: sx, y: visRect.maxY))
+                        stripePath.addLine(to: CGPoint(x: sx + stripeW, y: visRect.maxY))
+                        stripePath.addLine(to: CGPoint(x: sx + stripeW + trackH, y: visRect.minY))
+                        stripePath.addLine(to: CGPoint(x: sx + trackH, y: visRect.minY))
+                        stripePath.closeSubpath()
+                        sx += period
                     }
+                    segCtx.fill(stripePath, with: .color(ClipFlowTheme.iosRed.opacity(0.42)))
 
                     let fullClipRect = CGRect(x: clipStartX, y: contentTop, width: max(2, clipEndX - clipStartX), height: trackH)
                     layerCtx.stroke(
@@ -520,6 +560,7 @@ struct TimelineTrackView: View {
             .onEnded { _ in
                 if isDraggingTrack {
                     vm.applyInertia(velocityPxPerFrame: lastDragVelocityX)
+                    vm.endScrub()
                 }
                 isDraggingTrack = false
             }

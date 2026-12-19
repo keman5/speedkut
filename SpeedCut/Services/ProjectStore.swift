@@ -23,6 +23,7 @@ final class ProjectStore: ObservableObject {
     let rootDir: URL
     let videosDir: URL
     let coversDir: URL
+    let cacheDir: URL
     private let indexURL: URL
 
     private let encoder: JSONEncoder = {
@@ -49,6 +50,7 @@ final class ProjectStore: ObservableObject {
         rootDir = docs.appendingPathComponent("ClipFlow", isDirectory: true)
         videosDir = rootDir.appendingPathComponent("Videos", isDirectory: true)
         coversDir = rootDir.appendingPathComponent("Covers", isDirectory: true)
+        cacheDir = rootDir.appendingPathComponent("Cache", isDirectory: true)
         indexURL = rootDir.appendingPathComponent("projects.json")
 
         ensureDirectories()
@@ -59,6 +61,7 @@ final class ProjectStore: ObservableObject {
         try? fileManager.createDirectory(at: rootDir, withIntermediateDirectories: true)
         try? fileManager.createDirectory(at: videosDir, withIntermediateDirectories: true)
         try? fileManager.createDirectory(at: coversDir, withIntermediateDirectories: true)
+        try? fileManager.createDirectory(at: cacheDir, withIntermediateDirectories: true)
     }
 
     private func loadIndex() {
@@ -85,6 +88,10 @@ final class ProjectStore: ObservableObject {
     func coverURL(for project: VideoProject) -> URL? {
         guard let name = project.coverFileName, !name.isEmpty else { return nil }
         return coversDir.appendingPathComponent(name)
+    }
+
+    func projectCacheDir(for project: VideoProject) -> URL {
+        cacheDir.appendingPathComponent(project.id.uuidString, isDirectory: true)
     }
 
     func videoExists(_ project: VideoProject) -> Bool {
@@ -187,6 +194,7 @@ final class ProjectStore: ObservableObject {
         if let cover = coverURL(for: project) {
             try? fileManager.removeItem(at: cover)
         }
+        try? fileManager.removeItem(at: projectCacheDir(for: project))
         saveIndex()
     }
 }

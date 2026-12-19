@@ -11,10 +11,12 @@ struct EditorRootView: View {
         onClose: @escaping () -> Void
     ) {
         let videoURL = store.videoURL(for: project)
+        let cacheDir = store.projectCacheDir(for: project)
         _vm = StateObject(
             wrappedValue: EditorViewModel(
                 project: project,
                 videoURL: videoURL,
+                cacheDir: cacheDir,
                 persist: { [weak store] clips in
                     store?.updateClips(projectID: project.id, clips: clips)
                 }
@@ -56,8 +58,7 @@ struct EditorRootView: View {
                         TrackToolbarView(vm: vm, isLandscape: isLandscape)
                         TimelineTrackView(vm: vm)
                     }
-                    .frame(height: isLandscape ? 152 : nil)
-                    .frame(maxHeight: isLandscape ? 152 : .infinity)
+                    .frame(height: isLandscape ? 152 : 204)
                     .background(ClipFlowTheme.bgTrack)
                     .overlay(alignment: .top) {
                         Rectangle()

@@ -19,6 +19,7 @@
 		8F9C6F3E84EB1134B81FD7A6 /* ClipSegment.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8481E6AEDE1C4832D31F024F /* ClipSegment.swift */; };
 		AF8624D35F8846BA4338BC3B /* ProjectStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7FDB9921BE5494010CAE9DA7 /* ProjectStore.swift */; };
 		B563D138C8F7D23F92570DAA /* BatchOperationsSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4872AFC982D4DFEDC49C7AC6 /* BatchOperationsSheet.swift */; };
+		C266F4D1185CF41197C84795 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 5479B29716233D6A98B4EC97 /* Assets.xcassets */; };
 		C805C3AF7CB4AE723C4787A5 /* TrackToolbarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C48908BAECA4B25CB23DDB38 /* TrackToolbarView.swift */; };
 		CF81FFFC31AFC772CB634A2D /* VideoProject.swift in Sources */ = {isa = PBXBuildFile; fileRef = C86390572FB3D160F0C0B652 /* VideoProject.swift */; };
 		EB4BD4F376601FBA46F2A670 /* HeaderBarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 296A24D5CD267ECFA92C7064 /* HeaderBarView.swift */; };
@@ -31,11 +32,12 @@
 		413E6BF0EAF0745FD68D9FEB /* ToastOverlayView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ToastOverlayView.swift; sourceTree = "<group>"; };
 		4872AFC982D4DFEDC49C7AC6 /* BatchOperationsSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BatchOperationsSheet.swift; sourceTree = "<group>"; };
 		4B46F907B2B215E4BBFB4EEB /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		5479B29716233D6A98B4EC97 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		6BF9238AF186CD2DDE4D8295 /* MediaEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaEngine.swift; sourceTree = "<group>"; };
 		7FDB9921BE5494010CAE9DA7 /* ProjectStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectStore.swift; sourceTree = "<group>"; };
 		8481E6AEDE1C4832D31F024F /* ClipSegment.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClipSegment.swift; sourceTree = "<group>"; };
 		9C32D9033E9044B3B8212D36 /* EditorViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EditorViewModel.swift; sourceTree = "<group>"; };
-		A1E8BFCC6E19BD12211A0AC7 /* SpeedCut.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = SpeedCut.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		A1E8BFCC6E19BD12211A0AC7 /* SpeedCut.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = SpeedCut.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A3CEBBCF2D3569DD46137775 /* PreviewStageView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreviewStageView.swift; sourceTree = "<group>"; };
 		A912EE0020ED8E8821A1CAB3 /* EditorRootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EditorRootView.swift; sourceTree = "<group>"; };
 		AB0C137C7D9AE56B8FA15610 /* ProjectListView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectListView.swift; sourceTree = "<group>"; };
@@ -64,6 +66,7 @@
 		7F945D5BDFD7A91D6F172061 /* SpeedCut */ = {
 			isa = PBXGroup;
 			children = (
+				5479B29716233D6A98B4EC97 /* Assets.xcassets */,
 				4B46F907B2B215E4BBFB4EEB /* Info.plist */,
 				088E5308CC226D22732F6401 /* SpeedCutApp.swift */,
 				FDD8D723C9F8C6E3663E3647 /* Models */,
@@ -132,6 +135,7 @@
 			buildConfigurationList = 87F66EFD3D4F553B91C720A8 /* Build configuration list for PBXNativeTarget "SpeedCut" */;
 			buildPhases = (
 				22DC2783BD7058814F87838A /* Sources */,
+				EF0F017413F5925A8B001022 /* Resources */,
 			);
 			buildRules = (
 			);
@@ -177,6 +181,17 @@
 		};
 /* End PBXProject section */
 
+/* Begin PBXResourcesBuildPhase section */
+		EF0F017413F5925A8B001022 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				C266F4D1185CF41197C84795 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
 /* Begin PBXSourcesBuildPhase section */
 		22DC2783BD7058814F87838A /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
@@ -206,9 +221,10 @@
 		5430DF726B8F28856A6363C2 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
-				ASSETCATALOG_COMPILER_APPICON_NAME = "";
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = B3ZTS6G82B;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = SpeedCut/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -351,9 +367,10 @@
 		EAE597DEE181D1D55F522EC1 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
-				ASSETCATALOG_COMPILER_APPICON_NAME = "";
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = B3ZTS6G82B;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = SpeedCut/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
