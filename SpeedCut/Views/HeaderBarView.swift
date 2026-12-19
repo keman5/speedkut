@@ -1,0 +1,193 @@
+import SwiftUI
+
+struct HeaderBarView: View {
+    @ObservedObject var vm: EditorViewModel
+    let isLandscape: Bool
+    let title: String
+    let onBack: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            // 左侧：返回 + 标题(仅横屏) + 撤销/重做 + 智能标删
+            HStack(spacing: 6) {
+                Button(action: onBack) {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(ClipFlowTheme.textPrimary)
+                        .frame(width: 26, height: 26)
+                        .background(ClipFlowTheme.bgSurface)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7)
+                                .stroke(ClipFlowTheme.borderSubtle, lineWidth: 1)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 7))
+                }
+
+                if isLandscape {
+                    Text(title)
+                        .font(.system(size: 13, weight: .heavy))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: 150, alignment: .leading)
+                }
+
+                iconButton(systemName: "arrow.uturn.backward", disabled: !vm.canUndo) {
+                    vm.undo()
+                }
+                iconButton(systemName: "arrow.uturn.forward", disabled: !vm.canRedo) {
+                    vm.redo()
+                }
+
+                Button {
+                    vm.smartMarkWaste()
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "bolt.fill")
+                            .font(.system(size: 10, weight: .bold))
+                        Text("智能标删")
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    .foregroundStyle(ClipFlowTheme.iosYellow)
+                    .padding(.horizontal, 8)
+                    .frame(height: 26)
+                    .background(ClipFlowTheme.iosAmber.opacity(0.14))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7)
+                            .stroke(ClipFlowTheme.iosAmber.opacity(0.42), lineWidth: 1)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 7))
+                }
+                .fixedSize()
+            }
+
+            Spacer(minLength: 4)
+
+            // 中间（仅横屏显示）：时间码 + 原片/跳删模式切换
+            if isLandscape {
+                HStack(spacing: 8) {
+                    timecodeLabel
+                    modePill
+                }
+                Spacer(minLength: 4)
+            }
+
+            // 右侧：切竖屏/切横屏 + 批量操作（带角标）
+            HStack(spacing: 6) {
+                Button {
+                    vm.toggleOrientation(currentlyLandscape: isLandscape)
+                } label: {
+                    Text(isLandscape ? "切竖屏" : "切横屏")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(ClipFlowTheme.textPrimary)
+                        .padding(.horizontal, 8)
+                        .frame(height: 26)
+                        .background(ClipFlowTheme.bgSurface)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7)
+                                .stroke(ClipFlowTheme.borderSubtle, lineWidth: 1)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 7))
+                }
+                .fixedSize()
+
+                Button {
+                    vm.pause()
+                    vm.showBatchModal = true
+                } label: {
+                    HStack(spacing: 5) {
+                        Text("批量操作")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(.white)
+                        if vm.markedDeleteCount > 0 {
+                            Text("待删 \(vm.markedDeleteCount)")
+                                .font(ClipFlowTheme.mono(9.5, weight: .heavy))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(ClipFlowTheme.iosRed)
+                                .clipShape(Capsule())
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(height: 27)
+                    .background(ClipFlowTheme.batchGradient)
+                    .clipShape(Capsule())
+                    .shadow(color: ClipFlowTheme.iosBlue.opacity(0.4), radius: 6, y: 2)
+                }
+                .fixedSize()
+            }
+        }
+        .padding(.horizontal, 10)
+        .frame(height: isLandscape ? 38 : 44)
+        .background(ClipFlowTheme.bgPhone)
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(ClipFlowTheme.borderSubtle)
+                .frame(height: 1)
+        }
+    }
+
+    var timecodeLabel: some View {
+        HStack(spacing: 2) {
+            Text(ClipFlowTheme.fmtShort(vm.currentTime))
+                .foregroundStyle(.white)
+            Text("/ \(ClipFlowTheme.fmtShort(vm.totalDuration))")
+                .foregroundStyle(ClipFlowTheme.textMuted)
+        }
+        .font(ClipFlowTheme.mono(11, weight: .semibold))
+        .fixedSize()
+    }
+
+    var modePill: some View {
+        HStack(spacing: 2) {
+            Button {
+                vm.setSkipMode(false)
+            } label: {
+                Text("原片预览")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(!vm.skipMarked ? .white : ClipFlowTheme.textSecondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(!vm.skipMarked ? ClipFlowTheme.bgCardHover : .clear)
+                    .clipShape(Capsule())
+            }
+
+            Button {
+                vm.setSkipMode(true)
+            } label: {
+                Text("跳删预览")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(vm.skipMarked ? ClipFlowTheme.iosGreen : ClipFlowTheme.textSecondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(vm.skipMarked ? ClipFlowTheme.iosGreen.opacity(0.22) : .clear)
+                    .clipShape(Capsule())
+            }
+        }
+        .padding(2)
+        .background(ClipFlowTheme.bgSurface)
+        .overlay(
+            Capsule().stroke(ClipFlowTheme.borderSubtle, lineWidth: 1)
+        )
+        .clipShape(Capsule())
+        .fixedSize()
+    }
+
+    private func iconButton(systemName: String, disabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(ClipFlowTheme.textPrimary)
+                .frame(width: 26, height: 26)
+                .background(ClipFlowTheme.bgSurface)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7)
+                        .stroke(ClipFlowTheme.borderSubtle, lineWidth: 1)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 7))
+        }
+        .disabled(disabled)
+        .opacity(disabled ? 0.34 : 1.0)
+    }
+}

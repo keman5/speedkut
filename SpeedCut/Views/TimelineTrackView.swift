@@ -1,0 +1,552 @@
+import SwiftUI
+
+struct TimelineTrackView: View {
+    @ObservedObject var vm: EditorViewModel
+
+    @State private var isDraggingTrack = false
+    @State private var dragStartTime: Double = 0
+    @State private var lastDragTranslationX: CGFloat = 0
+    @State private var lastDragVelocityX: Double = 0
+
+    @State private var isPinching = false
+    @State private var pinchStartZoom: Double = 2.5
+
+    @State private var activeBoundaryIndex: Int?
+    @State private var boundaryStartSrc: Double = 0
+
+    @State private var cutFlashOpacity: Double = 0
+    @State private var cutFlashScaleX: CGFloat = 1
+
+    var body: some View {
+        GeometryReader { geo in
+            let viewportW = max(1, geo.size.width)
+            let total = vm.totalDuration
+            let trackW = CGFloat(vm.trackWidthPt)
+            let offsetX = viewportW / 2 - CGFloat(vm.currentTime / total) * trackW
+            let contentTop: CGFloat = 18
+            let contentBottom: CGFloat = 16
+            let trackH = max(48, geo.size.height - contentTop - contentBottom)
+
+            ZStack(alignment: .topLeading) {
+                // 单张视口尺寸 Canvas：仅渲染当前可见窗口内的刻度、胶片缩略图、波形、片段遮罩与拼接标记
+                Canvas { ctx, size in
+                    drawTimeline(
+                        ctx: &ctx,
+                        viewportSize: size,
+                        offsetX: offsetX,
+                        trackW: trackW,
+                        contentTop: contentTop,
+                        trackH: trackH,
+                        total: total
+                    )
+                }
+                .frame(width: viewportW, height: geo.size.height)
+                .background(ClipFlowTheme.bgTrack)
+                .contentShape(Rectangle())
+                .onTapGesture(coordinateSpace: .local) { loc in
+                    guard loc.y >= contentTop && loc.y <= contentTop + trackH else { return }
+                    let ratio = Double((loc.x - offsetX) / trackW)
+                    guard ratio >= 0 && ratio <= 1 else { return }
+                    let tappedTime = ratio * total
+                    if let idx = vm.resolve(timelineTime: tappedTime)?.index {
+                        vm.toggleMarkDelete(at: idx)
+                    }
+                }
+
+                // 仅挂载可见范围内的连续切分点拖拽手柄
+                visibleSplitHandles(
+                    viewportW: viewportW,
+                    offsetX: offsetX,
+                    trackW: trackW,
+                    contentTop: contentTop,
+                    trackH: trackH,
+                    total: total
+                )
+
+                // 切割白光闪烁
+                Rectangle()
+                    .fill(Color.white)
+                    .frame(width: 4, height: geo.size.height)
+                    .scaleEffect(x: cutFlashScaleX, y: 1)
+                    .opacity(cutFlashOpacity)
+                    .position(x: viewportW / 2, y: geo.size.height / 2)
+                    .allowsHitTesting(false)
+
+                // 固定居中红白播放头 + 底部可点击小剪刀圆点
+                playheadView(height: geo.size.height)
+                    .position(x: viewportW / 2, y: geo.size.height / 2)
+
+                // 缩放毛玻璃悬浮 HUD
+                if vm.showZoomHud {
+                    HStack(spacing: 4) {
+                        Text("🤏 \(String(format: "%.1fx", vm.zoom)) · \(vm.zoomLabel)")
+                            .font(ClipFlowTheme.mono(10, weight: .bold))
+                            .foregroundStyle(.white)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(.ultraThinMaterial)
+                    .background(Color(hex: 0x181820, opacity: 0.7))
+                    .overlay(
+                        Capsule().stroke(Color.white.opacity(0.18), lineWidth: 1)
+                    )
+                    .clipShape(Capsule())
+                    .shadow(color: .black.opacity(0.55), radius: 8, y: 3)
+                    .position(x: viewportW / 2, y: 18)
+                    .allowsHitTesting(false)
+                    .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                }
+            }
+            .clipped()
+            .contentShape(Rectangle())
+            .gesture(scrubGesture(trackW: Double(trackW), total: total))
+            .simultaneousGesture(pinchGesture)
+            .onChange(of: vm.cutFlashToken) { _, _ in
+                triggerCutFlash()
+            }
+        }
+    }
+
+    // MARK: - 视口窗口 Canvas 绘制
+
+    private func drawTimeline(
+        ctx: inout GraphicsContext,
+        viewportSize: CGSize,
+        offsetX: CGFloat,
+        trackW: CGFloat,
+        contentTop: CGFloat,
+        trackH: CGFloat,
+        total: Double
+    ) {
+        let viewportW = viewportSize.width
+        let safeTotal = max(0.1, total)
+        let safeTrackW = max(1, trackW)
+
+        let tMin = max(0, Double(-offsetX / safeTrackW) * safeTotal)
+        let tMax = min(safeTotal, Double((viewportW - offsetX) / safeTrackW) * safeTotal)
+
+        // 1. 刻度尺（仅绘制可见时间范围）
+        let majorStep: Double
+        let minorStep: Double
+        if vm.zoom >= 6.0 { majorStep = 0.5; minorStep = 0.1 }
+        else if vm.zoom >= 4.0 { majorStep = 1.0; minorStep = 0.5 }
+        else if vm.zoom >= 2.0 { majorStep = 2.0; minorStep = 0.5 }
+        else if vm.zoom >= 0.9 { majorStep = 5.0; minorStep = 1.0 }
+        else { majorStep = 10.0; minorStep = 5.0 }
+
+        let firstIdx = max(0, Int(floor(tMin / minorStep)))
+        let lastIdx = Int(ceil(tMax / minorStep))
+        let rulerBottomY = contentTop - 2
+
+        for idx in firstIdx...max(firstIdx, lastIdx) {
+            let sec = (Double(idx) * minorStep * 100).rounded() / 100
+            if sec > safeTotal + 0.01 { break }
+            let x = offsetX + CGFloat(sec / safeTotal) * safeTrackW
+            guard x >= -40 && x <= viewportW + 40 else { continue }
+            let ratio = sec / majorStep
+            let isMajor = abs(ratio - ratio.rounded()) < 0.01
+            if isMajor {
+                let labelText = majorStep < 1
+                    ? String(format: "%.1fs", sec)
+                    : String(format: "%02ds", Int(sec.rounded()))
+                let t = Text(labelText)
+                    .font(ClipFlowTheme.mono(9, weight: .medium))
+                    .foregroundColor(ClipFlowTheme.textMuted)
+                ctx.draw(t, at: CGPoint(x: x + 2, y: rulerBottomY - 6), anchor: .leading)
+            } else {
+                ctx.fill(
+                    Path(CGRect(x: x, y: rulerBottomY - 4, width: 1, height: 4)),
+                    with: .color(Color.white.opacity(0.2))
+                )
+            }
+        }
+
+        // 2. 轨道圆角裁剪区域
+        let trackRect = CGRect(x: offsetX, y: contentTop, width: safeTrackW, height: trackH)
+        let trackPath = RoundedRectangle(cornerRadius: 9).path(in: trackRect)
+        let thumbH = floor(trackH * 0.62)
+        let waveY = contentTop + thumbH
+        let waveH = trackH - thumbH
+
+        ctx.drawLayer { layerCtx in
+            layerCtx.clip(to: trackPath)
+
+            // 轨道底色
+            let visibleTrackLeft = max(0, offsetX)
+            let visibleTrackRight = min(viewportW, offsetX + safeTrackW)
+            let visibleTrackW = max(0, visibleTrackRight - visibleTrackLeft)
+
+            layerCtx.fill(
+                Path(CGRect(x: visibleTrackLeft, y: contentTop, width: visibleTrackW, height: thumbH)),
+                with: .color(ClipFlowTheme.bgSurface)
+            )
+            layerCtx.fill(
+                Path(CGRect(x: visibleTrackLeft, y: waveY, width: visibleTrackW, height: waveH)),
+                with: .color(ClipFlowTheme.bgWaveform)
+            )
+
+            // 3. 胶片缩略图（仅绘制与视口相交的 tile）
+            let thumbW: CGFloat = 46
+            let firstTile = max(0, Int(floor(-offsetX / thumbW)))
+            let lastTile = min(
+                max(0, Int(ceil(safeTrackW / thumbW)) - 1),
+                Int(ceil((viewportW - offsetX) / thumbW))
+            )
+            let srcDur = vm.sourceDuration
+            let thumbCount = max(1, vm.thumbnails.count)
+
+            if firstTile <= lastTile {
+                for i in firstTile...lastTile {
+                    let tileTrackX = CGFloat(i) * thumbW
+                    let screenX = offsetX + tileTrackX
+                    let tileRect = CGRect(x: screenX, y: contentTop, width: thumbW, height: thumbH)
+                    guard tileRect.maxX >= 0 && tileRect.minX <= viewportW else { continue }
+
+                    let tlT = Double((tileTrackX + thumbW * 0.5) / safeTrackW) * safeTotal
+                    let srcT = vm.resolve(timelineTime: tlT)?.srcTime ?? 0
+
+                    if !vm.thumbnails.isEmpty {
+                        let idx = min(thumbCount - 1, max(0, Int((srcT / srcDur) * Double(thumbCount))))
+                        if let uiImg = vm.thumbnails[idx] {
+                            layerCtx.draw(Image(uiImage: uiImg), in: tileRect)
+                        } else {
+                            layerCtx.fill(Path(tileRect), with: .color(ClipFlowTheme.bgCard))
+                        }
+                    } else {
+                        layerCtx.fill(Path(tileRect), with: .color(ClipFlowTheme.bgCard))
+                    }
+
+                    layerCtx.fill(
+                        Path(CGRect(x: screenX, y: contentTop, width: 1, height: thumbH)),
+                        with: .color(Color.black.opacity(0.35))
+                    )
+                }
+            }
+
+            // 4. 音频波形（按屏幕 4pt 步长采样可见区间）
+            let barSpacing: CGFloat = 4
+            let startBarX = floor(visibleTrackLeft / barSpacing) * barSpacing
+            var bx = startBarX
+            while bx <= visibleTrackRight {
+                let tlT = Double((bx - offsetX) / safeTrackW) * safeTotal
+                if tlT >= 0 && tlT <= safeTotal {
+                    let srcT = vm.resolve(timelineTime: tlT)?.srcTime ?? 0
+                    let amp: Double
+                    let isNG: Bool
+                    if !vm.waveform.isEmpty {
+                        let idx = min(vm.waveform.count - 1, max(0, Int((srcT / srcDur) * Double(vm.waveform.count))))
+                        let v = Double(vm.waveform[idx])
+                        amp = v
+                        isNG = v < 0.14
+                    } else {
+                        amp = 0.25
+                        isNG = false
+                    }
+                    let bh = max(2, CGFloat(amp) * (waveH - 4))
+                    let by = waveY + (waveH - bh) / 2
+                    let barRect = CGRect(x: bx + 1, y: by, width: 2, height: bh)
+                    layerCtx.fill(Path(barRect), with: .color(isNG ? ClipFlowTheme.waveNG : ClipFlowTheme.waveKeep))
+                }
+                bx += barSpacing
+            }
+
+            // 5. 片段状态覆盖层（保留绿线 / 待删斜纹+虚线 / 标签徽章）
+            var acc = 0.0
+            for (index, clip) in vm.clips.enumerated() {
+                let dur = clip.duration
+                let clipStartX = offsetX + CGFloat(acc / safeTotal) * safeTrackW
+                let clipEndX = offsetX + CGFloat((acc + dur) / safeTotal) * safeTrackW
+                acc += dur
+
+                guard clipEndX >= 0 && clipStartX <= viewportW else { continue }
+
+                let visStart = max(clipStartX, 0)
+                let visEnd = min(clipEndX, viewportW)
+                let visW = visEnd - visStart
+                guard visW > 0 else { continue }
+
+                let visRect = CGRect(x: visStart, y: contentTop, width: visW, height: trackH)
+
+                if clip.markedDelete {
+                    layerCtx.drawLayer { segCtx in
+                        segCtx.clip(to: Path(visRect))
+                        segCtx.fill(Path(visRect), with: .color(ClipFlowTheme.bgPhone.opacity(0.68)))
+
+                        var stripePath = Path()
+                        let stripeW: CGFloat = 5
+                        let gap: CGFloat = 5
+                        let period = stripeW + gap
+                        let startX = floor((visRect.minX - trackH) / period) * period
+                        var sx = startX
+                        while sx < visRect.maxX + period {
+                            stripePath.move(to: CGPoint(x: sx, y: visRect.maxY))
+                            stripePath.addLine(to: CGPoint(x: sx + stripeW, y: visRect.maxY))
+                            stripePath.addLine(to: CGPoint(x: sx + stripeW + trackH, y: visRect.minY))
+                            stripePath.addLine(to: CGPoint(x: sx + trackH, y: visRect.minY))
+                            stripePath.closeSubpath()
+                            sx += period
+                        }
+                        segCtx.fill(stripePath, with: .color(ClipFlowTheme.iosRed.opacity(0.42)))
+                    }
+
+                    let fullClipRect = CGRect(x: clipStartX, y: contentTop, width: max(2, clipEndX - clipStartX), height: trackH)
+                    layerCtx.stroke(
+                        Path(fullClipRect.insetBy(dx: 0.75, dy: 0.75)),
+                        with: .color(ClipFlowTheme.iosRed.opacity(0.92)),
+                        style: StrokeStyle(lineWidth: 1.5, dash: [4, 3])
+                    )
+                } else {
+                    layerCtx.fill(
+                        Path(CGRect(x: visStart, y: contentTop, width: visW, height: 3)),
+                        with: .color(ClipFlowTheme.iosGreen)
+                    )
+                    if clipEndX <= viewportW + 2 {
+                        layerCtx.fill(
+                            Path(CGRect(x: clipEndX - 1, y: contentTop, width: 1, height: trackH)),
+                            with: .color(ClipFlowTheme.iosGreen.opacity(0.25))
+                        )
+                    }
+                }
+
+                // 标签徽章（保持在可见左边缘 + 5pt）
+                if visW > 34 {
+                    let durStr = String(format: "%.1fs", dur)
+                    let badgeText: String
+                    if clip.markedDelete {
+                        badgeText = visW > 72 ? "🗑 待删 · \(durStr)" : "🗑 待删"
+                    } else {
+                        badgeText = visW > 64 ? "#\(index + 1) · \(durStr)" : "#\(index + 1)"
+                    }
+
+                    let badgeX = max(clipStartX, 0) + 5
+                    let badgeY = contentTop + 5
+                    let resolved = layerCtx.resolve(
+                        Text(badgeText)
+                            .font(ClipFlowTheme.mono(9, weight: .bold))
+                            .foregroundColor(clip.markedDelete ? .white : ClipFlowTheme.iosGreen)
+                    )
+                    let textSize = resolved.measure(in: CGSize(width: visW - 8, height: 20))
+                    let bgRect = CGRect(
+                        x: badgeX,
+                        y: badgeY,
+                        width: textSize.width + 10,
+                        height: textSize.height + 4
+                    )
+                    layerCtx.fill(
+                        RoundedRectangle(cornerRadius: 4).path(in: bgRect),
+                        with: .color(clip.markedDelete ? ClipFlowTheme.iosRed : Color.black.opacity(0.72))
+                    )
+                    layerCtx.draw(resolved, at: CGPoint(x: badgeX + 5, y: badgeY + 2), anchor: .topLeading)
+                }
+            }
+        }
+
+        // 6. 轨道外边框
+        ctx.stroke(trackPath, with: .color(Color.white.opacity(0.14)), lineWidth: 1)
+
+        // 7. 非连续拼接标记 ⚡（绘制在边框之上）
+        var bAcc = 0.0
+        for idx in 0..<max(0, vm.clips.count - 1) {
+            let c = vm.clips[idx]
+            let nextC = vm.clips[idx + 1]
+            bAcc += c.duration
+            let isContinuous = abs(c.srcEnd - nextC.srcStart) < 0.05
+            guard !isContinuous else { continue }
+
+            let sx = offsetX + CGFloat(bAcc / safeTotal) * safeTrackW
+            guard sx >= -20 && sx <= viewportW + 20 else { continue }
+
+            ctx.fill(
+                Path(CGRect(x: sx - 1, y: contentTop, width: 2, height: trackH)),
+                with: .color(ClipFlowTheme.iosAmber.opacity(0.85))
+            )
+
+            let circleRect = CGRect(x: sx - 8.5, y: contentTop + trackH / 2 - 8.5, width: 17, height: 17)
+            ctx.fill(Path(ellipseIn: circleRect), with: .color(ClipFlowTheme.bgSurface))
+            ctx.stroke(Path(ellipseIn: circleRect), with: .color(ClipFlowTheme.iosAmber), lineWidth: 1.5)
+            ctx.draw(
+                Text("⚡").font(.system(size: 9)),
+                at: CGPoint(x: sx, y: contentTop + trackH / 2),
+                anchor: .center
+            )
+        }
+    }
+
+    // MARK: - 可见范围内的连续切分点拖拽手柄
+
+    private func visibleSplitHandles(
+        viewportW: CGFloat,
+        offsetX: CGFloat,
+        trackW: CGFloat,
+        contentTop: CGFloat,
+        trackH: CGFloat,
+        total: Double
+    ) -> some View {
+        let safeTotal = max(0.1, total)
+        var items: [(Int, CGFloat)] = []
+        var acc = 0.0
+        for idx in 0..<max(0, vm.clips.count - 1) {
+            let c = vm.clips[idx]
+            let nextC = vm.clips[idx + 1]
+            acc += c.duration
+            let isContinuous = abs(c.srcEnd - nextC.srcStart) < 0.05
+            guard isContinuous else { continue }
+            let sx = offsetX + CGFloat(acc / safeTotal) * trackW
+            if sx >= -20 && sx <= viewportW + 20 {
+                items.append((idx, sx))
+            }
+        }
+
+        return ZStack(alignment: .topLeading) {
+            ForEach(items, id: \.0) { idx, screenX in
+                splitHandle(index: idx, trackW: Double(trackW), total: safeTotal, trackH: trackH)
+                    .position(x: screenX, y: contentTop + trackH / 2)
+            }
+        }
+    }
+
+    private func splitHandle(index: Int, trackW: Double, total: Double, trackH: CGFloat) -> some View {
+        let isDragging = activeBoundaryIndex == index
+
+        return ZStack {
+            VStack(spacing: 0) {
+                // 顶部合并 × 按钮
+                Button {
+                    vm.mergeAdjacentClips(at: index)
+                } label: {
+                    Text("×")
+                        .font(.system(size: 11, weight: .black))
+                        .foregroundStyle(ClipFlowTheme.bgPhone)
+                        .frame(width: 16, height: 16)
+                        .background(Color.white)
+                        .overlay(Circle().stroke(ClipFlowTheme.bgPhone, lineWidth: 1.5))
+                        .clipShape(Circle())
+                        .shadow(color: .black.opacity(0.7), radius: 3, y: 1)
+                }
+                .offset(y: -6)
+
+                Rectangle()
+                    .fill(Color.white)
+                    .frame(width: 2)
+                    .frame(maxHeight: .infinity)
+                    .shadow(color: .black.opacity(0.85), radius: 3)
+
+                Circle()
+                    .fill(isDragging ? ClipFlowTheme.iosBlue : Color.white)
+                    .frame(width: isDragging ? 13 : 11, height: isDragging ? 13 : 11)
+                    .overlay(Circle().stroke(ClipFlowTheme.bgPhone, lineWidth: 2))
+                    .shadow(color: .black.opacity(0.7), radius: 3, y: 1)
+                    .offset(y: 5)
+            }
+        }
+        .frame(width: 26, height: trackH)
+        .contentShape(Rectangle())
+        .highPriorityGesture(
+            DragGesture(minimumDistance: 2)
+                .onChanged { value in
+                    vm.pause()
+                    vm.cancelInertia()
+                    if activeBoundaryIndex != index {
+                        activeBoundaryIndex = index
+                        boundaryStartSrc = vm.clips[index].srcEnd
+                        vm.beginTrimBoundary()
+                    }
+                    let deltaSec = (Double(value.translation.width) / trackW) * total
+                    vm.trimBoundary(at: index, to: boundaryStartSrc + deltaSec)
+                }
+                .onEnded { _ in
+                    activeBoundaryIndex = nil
+                    vm.toast("切分点已微调")
+                }
+        )
+    }
+
+    // MARK: - 固定居中红白播放头
+
+    private func playheadView(height: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            Text(ClipFlowTheme.fmtShort(vm.currentTime))
+                .font(ClipFlowTheme.mono(9, weight: .heavy))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 2)
+                .background(ClipFlowTheme.playheadRed)
+                .clipShape(RoundedRectangle(cornerRadius: 4))
+                .shadow(color: ClipFlowTheme.playheadRed.opacity(0.6), radius: 4)
+
+            Rectangle()
+                .fill(Color.white)
+                .frame(width: 2)
+                .frame(maxHeight: .infinity)
+                .shadow(color: ClipFlowTheme.playheadRed.opacity(0.9), radius: 4)
+
+            Button {
+                vm.splitAtPlayhead(markSide: nil)
+            } label: {
+                Image(systemName: "scissors")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 23, height: 23)
+                    .background(ClipFlowTheme.cutGradient)
+                    .overlay(Circle().stroke(Color.white, lineWidth: 2))
+                    .clipShape(Circle())
+                    .shadow(color: ClipFlowTheme.playheadRed.opacity(0.7), radius: 6)
+            }
+            .padding(.bottom, 1)
+        }
+        .frame(height: height)
+    }
+
+    // MARK: - 手势：搓轨惯性 & 双指捏合缩放
+
+    private func scrubGesture(trackW: Double, total: Double) -> some Gesture {
+        DragGesture(minimumDistance: 6)
+            .onChanged { value in
+                guard !isPinching, activeBoundaryIndex == nil else { return }
+                if !isDraggingTrack {
+                    isDraggingTrack = true
+                    dragStartTime = vm.currentTime
+                    lastDragTranslationX = 0
+                    lastDragVelocityX = 0
+                    vm.pause()
+                    vm.cancelInertia()
+                }
+                let dx = value.translation.width
+                lastDragVelocityX = Double(dx - lastDragTranslationX)
+                lastDragTranslationX = dx
+                let newTime = dragStartTime - (Double(dx) / trackW) * total
+                vm.scrub(to: newTime)
+            }
+            .onEnded { _ in
+                if isDraggingTrack {
+                    vm.applyInertia(velocityPxPerFrame: lastDragVelocityX)
+                }
+                isDraggingTrack = false
+            }
+    }
+
+    private var pinchGesture: some Gesture {
+        MagnificationGesture()
+            .onChanged { scale in
+                if !isPinching {
+                    isPinching = true
+                    pinchStartZoom = vm.zoom
+                    vm.pause()
+                    vm.cancelInertia()
+                }
+                vm.setZoom(pinchStartZoom * Double(scale), showHud: true)
+            }
+            .onEnded { _ in
+                isPinching = false
+            }
+    }
+
+    private func triggerCutFlash() {
+        cutFlashOpacity = 0.95
+        cutFlashScaleX = 3.5
+        withAnimation(.easeOut(duration: 0.22)) {
+            cutFlashOpacity = 0
+            cutFlashScaleX = 1.0
+        }
+    }
+}
