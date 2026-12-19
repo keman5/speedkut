@@ -3,6 +3,37 @@ import CoreImage
 import Photos
 import UIKit
 
+/// 交互优先门控：用户正在搓轨/缩放/播放时，后台缩略图硬解与长视频波形磁盘扫描自动让路，
+/// 确保 100% VideoToolbox 解码器与闪存 I/O 带宽留给实时预览。
+final class InteractionGate: @unchecked Sendable {
+    static let shared = InteractionGate()
+
+    private let lock = NSLock()
+    private var activeUntil: CFAbsoluteTime = 0
+
+    func markActive(duration: CFAbsoluteTime = 0.28) {
+        let deadline = CFAbsoluteTimeGetCurrent() + duration
+        lock.lock()
+        if deadline > activeUntil {
+            activeUntil = deadline
+        }
+        lock.unlock()
+    }
+
+    var isActive: Bool {
+        lock.lock()
+        let active = CFAbsoluteTimeGetCurrent() < activeUntil
+        lock.unlock()
+        return active
+    }
+
+    func waitIfActive() async {
+        while !Task.isCancelled && isActive {
+            try? await Task.sleep(nanoseconds: 45_000_000)
+        }
+    }
+}
+
 enum MediaEngineError: LocalizedError {
     case noKeptClips
     case exportSessionCreationFailed
@@ -77,14 +108,16 @@ actor MediaEngine {
             try? fm.createDirectory(at: cacheDir, withIntermediateDirectories: true)
         }
 
-        // 先尝试从磁盘缓存秒读
+        // 先尝试从磁盘缓存秒读（并在后台线程完成位图预解码，避免主线程 Canvas 绘制时再解 JPEG）
         var results: [Int: UIImage] = [:]
         var missingIndices: [Int] = []
         if let cacheDir {
             var cachedBatch: [(Int, UIImage)] = []
             for idx in 0..<safeCount {
+                if Task.isCancelled { return results }
                 let fileURL = cacheDir.appendingPathComponent("\(idx).jpg")
-                if let img = UIImage(contentsOfFile: fileURL.path) {
+                if let rawImg = UIImage(contentsOfFile: fileURL.path) {
+                    let img = rawImg.preparingForDisplay() ?? rawImg
                     results[idx] = img
                     cachedBatch.append((idx, img))
                 } else {
@@ -101,114 +134,50 @@ actor MediaEngine {
             missingIndices = Array(0..<safeCount)
         }
 
-        let asset = AVURLAsset(url: url)
+        let asset = AVURLAsset(
+            url: url,
+            options: [AVURLAssetPreferPreciseDurationAndTimingKey: false]
+        )
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: 120, height: 72)
-        // 放宽容差至关键帧对齐，跳过帧间解码，速度提升 5~10 倍
+        // 放宽容差至关键帧对齐，跳过帧间解码
         generator.requestedTimeToleranceBefore = .positiveInfinity
         generator.requestedTimeToleranceAfter = .positiveInfinity
 
+        // 逐帧协作式解码（绝不一次性向 mediaserverd 塞入 60 个 4K 解码请求阻塞 AVPlayer.seek）：
+        // 用户一旦触摸轨道，立即在当前 1 帧结束后挂起让路
         let step = duration / Double(safeCount)
-        var timeToIndices: [Int64: [Int]] = [:]
-        var nsTimes: [NSValue] = []
+        var pendingBatch: [(Int, UIImage)] = []
+
         for idx in missingIndices {
+            if Task.isCancelled { break }
+            await InteractionGate.shared.waitIfActive()
+            if Task.isCancelled { break }
+
             let sec = min(duration, (Double(idx) + 0.5) * step)
             let cm = CMTime(seconds: sec, preferredTimescale: 600)
-            let key = cm.value
-            if timeToIndices[key] == nil {
-                nsTimes.append(NSValue(time: cm))
-                timeToIndices[key] = [idx]
-            } else {
-                timeToIndices[key]?.append(idx)
-            }
-        }
-
-        if nsTimes.isEmpty { return results }
-
-        final class Collector: @unchecked Sendable {
-            let lock = NSLock()
-            var map: [Int: UIImage]
-            var pending: [(Int, UIImage)] = []
-            var remaining: Int
-            let cacheDir: URL?
-            let onBatch: @Sendable ([(Int, UIImage)]) -> Void
-            let timeToIndices: [Int64: [Int]]
-            let continuation: CheckedContinuation<[Int: UIImage], Never>
-            var resumed = false
-
-            init(
-                initial: [Int: UIImage],
-                total: Int,
-                cacheDir: URL?,
-                timeToIndices: [Int64: [Int]],
-                onBatch: @escaping @Sendable ([(Int, UIImage)]) -> Void,
-                continuation: CheckedContinuation<[Int: UIImage], Never>
-            ) {
-                self.map = initial
-                self.remaining = total
-                self.cacheDir = cacheDir
-                self.timeToIndices = timeToIndices
-                self.onBatch = onBatch
-                self.continuation = continuation
-            }
-
-            func handle(requestedTime: CMTime, cgImage: CGImage?) {
-                var batchToEmit: [(Int, UIImage)]?
-                var finalMap: [Int: UIImage]?
-                let indices = timeToIndices[requestedTime.value] ?? []
-                let image = cgImage.map { UIImage(cgImage: $0) }
-
-                if let image, let cacheDir, let data = image.jpegData(compressionQuality: 0.65) {
-                    for idx in indices {
-                        let dst = cacheDir.appendingPathComponent("\(idx).jpg")
-                        try? data.write(to: dst, options: [.atomic])
-                    }
+            if let (cgImage, _) = try? await generator.image(at: cm) {
+                let rawImg = UIImage(cgImage: cgImage)
+                if let cacheDir, let data = rawImg.jpegData(compressionQuality: 0.65) {
+                    let dst = cacheDir.appendingPathComponent("\(idx).jpg")
+                    try? data.write(to: dst, options: [.atomic])
                 }
+                let readyImg = rawImg.preparingForDisplay() ?? rawImg
+                results[idx] = readyImg
+                pendingBatch.append((idx, readyImg))
 
-                lock.lock()
-                if let image {
-                    for idx in indices {
-                        map[idx] = image
-                        pending.append((idx, image))
-                    }
-                }
-                remaining -= 1
-                if pending.count >= 4 || (remaining <= 0 && !pending.isEmpty) {
-                    batchToEmit = pending
-                    pending = []
-                }
-                if remaining <= 0 && !resumed {
-                    resumed = true
-                    finalMap = map
-                }
-                lock.unlock()
-
-                if let batchToEmit {
-                    onBatch(batchToEmit)
-                }
-                if let finalMap {
-                    continuation.resume(returning: finalMap)
+                if pendingBatch.count >= 4 {
+                    onBatch(pendingBatch)
+                    pendingBatch.removeAll(keepingCapacity: true)
                 }
             }
         }
 
-        let initialResults = results
-        let lookup = timeToIndices
-        return await withCheckedContinuation { continuation in
-            let collector = Collector(
-                initial: initialResults,
-                total: nsTimes.count,
-                cacheDir: cacheDir,
-                timeToIndices: lookup,
-                onBatch: onBatch,
-                continuation: continuation
-            )
-
-            generator.generateCGImagesAsynchronously(forTimes: nsTimes) { requestedTime, cgImage, _, _, _ in
-                collector.handle(requestedTime: requestedTime, cgImage: cgImage)
-            }
+        if !pendingBatch.isEmpty {
+            onBatch(pendingBatch)
         }
+        return results
     }
 
     /// 从真实视频音轨按时间轴精准分桶提取归一化波形振幅（支持磁盘缓存，4 kHz 单声道高速提取）
@@ -229,7 +198,10 @@ actor MediaEngine {
             return cached
         }
 
-        let asset = AVURLAsset(url: url)
+        let asset = AVURLAsset(
+            url: url,
+            options: [AVURLAssetPreferPreciseDurationAndTimingKey: false]
+        )
         guard let track = try? await asset.loadTracks(withMediaType: .audio).first else {
             // 无音轨时返回平直线，避免误判静音
             return Array(repeating: 0.3, count: safeBins)
@@ -249,7 +221,7 @@ actor MediaEngine {
             return Array(repeating: 0.3, count: safeBins)
         }
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: outputSettings)
-        output.alwaysCopiesSampleData = true
+        output.alwaysCopiesSampleData = false
         guard reader.canAdd(output) else {
             return Array(repeating: 0.3, count: safeBins)
         }
@@ -263,12 +235,18 @@ actor MediaEngine {
         var scratchBytes = [UInt8]()
         var actualSampleRate = 44100.0
         var channelCount = 1
+        var bufferCounter = 0
 
-        while reader.status == .reading, let sampleBuffer = output.copyNextSampleBuffer() {
+        while reader.status == .reading {
             if Task.isCancelled {
                 reader.cancelReading()
                 return Array(repeating: 0.3, count: safeBins)
             }
+            bufferCounter &+= 1
+            if (bufferCounter & 31) == 0 && InteractionGate.shared.isActive {
+                await InteractionGate.shared.waitIfActive()
+            }
+            guard let sampleBuffer = output.copyNextSampleBuffer() else { break }
             let ptsSeconds = CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds
             guard ptsSeconds.isFinite else { continue }
 

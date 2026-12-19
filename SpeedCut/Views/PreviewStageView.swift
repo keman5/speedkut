@@ -44,14 +44,11 @@ struct PreviewStageView: View {
 
     @ViewBuilder
     private var previewBox: some View {
-        let res = vm.currentResolution
-        let isMarkedDelete = res?.clip.markedDelete ?? false
-        let clipIndex = (res?.index ?? 0) + 1
+        let isMarkedDelete = vm.activeClipMarkedDelete
+        let clipIndex = vm.activeClipIndex + 1
 
         ZStack {
-            Color.black
-
-            // 真实视频画面渲染层
+            // 真实视频画面渲染层（零拷贝 IOSurface 直出，原生 CALayer 圆角避免离屏遮罩）
             AVPlayerLayerView(player: vm.player)
 
             // 已标删斜向红色条纹遮罩
@@ -62,6 +59,7 @@ struct PreviewStageView: View {
                     stripeWidth: 10,
                     spacing: 10
                 )
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
 
                 Text("🗑 已标记删除 · 批量操作中可一键移除")
                     .font(.system(size: 11, weight: .bold))
@@ -143,12 +141,15 @@ struct PreviewStageView: View {
             }
             .padding(8)
         }
-        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color.black)
+                .shadow(color: .black.opacity(0.65), radius: 14, y: 6)
+        )
         .overlay(
-            RoundedRectangle(cornerRadius: 10)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .stroke(ClipFlowTheme.borderSubtle, lineWidth: 1)
         )
-        .shadow(color: .black.opacity(0.65), radius: 14, y: 6)
         .onTapGesture {
             vm.togglePlay()
         }
@@ -169,6 +170,9 @@ private struct AVPlayerLayerView: UIViewRepresentable {
         view.playerLayer.player = player
         view.playerLayer.videoGravity = .resizeAspect
         view.backgroundColor = .black
+        view.layer.cornerRadius = 10
+        view.layer.cornerCurve = .continuous
+        view.clipsToBounds = true
         return view
     }
 

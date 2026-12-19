@@ -2,6 +2,7 @@ import SwiftUI
 
 struct TimelineTrackView: View {
     @ObservedObject var vm: EditorViewModel
+    @ObservedObject var clock: PlayheadClock
 
     @State private var isDraggingTrack = false
     @State private var dragStartTime: Double = 0
@@ -22,7 +23,8 @@ struct TimelineTrackView: View {
             let viewportW = max(1, geo.size.width)
             let total = vm.totalDuration
             let trackW = CGFloat(vm.trackWidthPt)
-            let offsetX = viewportW / 2 - CGFloat(vm.currentTime / total) * trackW
+            let curTime = clock.currentTime
+            let offsetX = viewportW / 2 - CGFloat(curTime / total) * trackW
             let contentTop: CGFloat = 18
             let contentBottom: CGFloat = 16
             let trackH = max(48, geo.size.height - contentTop - contentBottom)
@@ -146,9 +148,7 @@ struct TimelineTrackView: View {
             let ratio = sec / majorStep
             let isMajor = abs(ratio - ratio.rounded()) < 0.01
             if isMajor {
-                let labelText = majorStep < 1
-                    ? String(format: "%.1fs", sec)
-                    : String(format: "%02ds", Int(sec.rounded()))
+                let labelText = Self.formatRulerLabel(sec: sec, majorStep: majorStep)
                 let t = Text(labelText)
                     .font(ClipFlowTheme.mono(9, weight: .medium))
                     .foregroundColor(ClipFlowTheme.textMuted)
@@ -205,14 +205,8 @@ struct TimelineTrackView: View {
                 with: .color(ClipFlowTheme.bgWaveform)
             )
 
-            // 3. 胶片缩略图（仅绘制与视口相交的 tile，保持原始宽高比 aspect-fill 居中裁剪，避免拉伸变形）
-            let sampleAspect: CGFloat = {
-                if let firstImg = vm.thumbnails.values.first,
-                   firstImg.size.width > 0, firstImg.size.height > 0 {
-                    return firstImg.size.width / firstImg.size.height
-                }
-                return 16.0 / 9.0
-            }()
+            // 3. 胶片缩略图（使用后台预解码图像与缓存 Image 包装，避免主线程解码与每帧字典扫描）
+            let sampleAspect = max(0.3, min(4.0, vm.thumbAspectRatio))
             let thumbW: CGFloat = max(46, min(120, (thumbH * sampleAspect).rounded()))
             let firstTile = max(0, Int(floor(-offsetX / thumbW)))
             let lastTile = min(
@@ -221,6 +215,8 @@ struct TimelineTrackView: View {
             )
             let srcDur = vm.sourceDuration
             let thumbCount = max(1, vm.thumbnails.count)
+            let swiftUIImages = vm.thumbnailSwiftUIImages
+            let sizes = vm.thumbnailSizes
 
             if firstTile <= lastTile {
                 var thumbCursor = 0
@@ -233,15 +229,14 @@ struct TimelineTrackView: View {
                     let tlT = Double((tileTrackX + thumbW * 0.5) / safeTrackW) * safeTotal
                     let srcT = fastSrcTime(at: tlT, cursor: &thumbCursor)
 
-                    if !vm.thumbnails.isEmpty {
+                    if !swiftUIImages.isEmpty {
                         let idx = min(thumbCount - 1, max(0, Int((srcT / srcDur) * Double(thumbCount))))
-                        if let uiImg = vm.thumbnails[idx],
-                           uiImg.size.width > 0, uiImg.size.height > 0 {
-                            let imgW = uiImg.size.width
-                            let imgH = uiImg.size.height
-                            let scale = max(tileRect.width / imgW, tileRect.height / imgH)
-                            let drawW = imgW * scale
-                            let drawH = imgH * scale
+                        if let img = swiftUIImages[idx],
+                           let sz = sizes[idx],
+                           sz.width > 0, sz.height > 0 {
+                            let scale = max(tileRect.width / sz.width, tileRect.height / sz.height)
+                            let drawW = sz.width * scale
+                            let drawH = sz.height * scale
                             let drawRect = CGRect(
                                 x: tileRect.midX - drawW / 2,
                                 y: tileRect.midY - drawH / 2,
@@ -250,7 +245,7 @@ struct TimelineTrackView: View {
                             )
                             var tileCtx = layerCtx
                             tileCtx.clip(to: Path(tileRect))
-                            tileCtx.draw(Image(uiImage: uiImg), in: drawRect)
+                            tileCtx.draw(img, in: drawRect)
                         } else {
                             layerCtx.fill(Path(tileRect), with: .color(ClipFlowTheme.bgCard))
                         }
@@ -505,20 +500,18 @@ struct TimelineTrackView: View {
 
     private func playheadView(height: CGFloat) -> some View {
         VStack(spacing: 0) {
-            Text(ClipFlowTheme.fmtShort(vm.currentTime))
+            Text(clock.formattedTime)
                 .font(ClipFlowTheme.mono(9, weight: .heavy))
                 .foregroundStyle(.white)
                 .padding(.horizontal, 5)
                 .padding(.vertical, 2)
                 .background(ClipFlowTheme.playheadRed)
                 .clipShape(RoundedRectangle(cornerRadius: 4))
-                .shadow(color: ClipFlowTheme.playheadRed.opacity(0.6), radius: 4)
 
             Rectangle()
                 .fill(Color.white)
                 .frame(width: 2)
                 .frame(maxHeight: .infinity)
-                .shadow(color: ClipFlowTheme.playheadRed.opacity(0.9), radius: 4)
 
             Button {
                 vm.splitAtPlayhead(markSide: nil)
@@ -530,7 +523,6 @@ struct TimelineTrackView: View {
                     .background(ClipFlowTheme.cutGradient)
                     .overlay(Circle().stroke(Color.white, lineWidth: 2))
                     .clipShape(Circle())
-                    .shadow(color: ClipFlowTheme.playheadRed.opacity(0.7), radius: 6)
             }
             .padding(.bottom, 1)
         }
@@ -545,7 +537,7 @@ struct TimelineTrackView: View {
                 guard !isPinching, activeBoundaryIndex == nil else { return }
                 if !isDraggingTrack {
                     isDraggingTrack = true
-                    dragStartTime = vm.currentTime
+                    dragStartTime = clock.currentTime
                     lastDragTranslationX = 0
                     lastDragVelocityX = 0
                     vm.pause()
@@ -589,5 +581,34 @@ struct TimelineTrackView: View {
             cutFlashOpacity = 0
             cutFlashScaleX = 1.0
         }
+    }
+
+    private static func formatRulerLabel(sec: Double, majorStep: Double) -> String {
+        if majorStep < 1 {
+            if sec >= 60 {
+                let totalSec = Int(sec)
+                let frac = Int(((sec - Double(totalSec)) * 10).rounded())
+                let m = (totalSec % 3600) / 60
+                let s = totalSec % 60
+                let h = totalSec / 3600
+                if h > 0 {
+                    return String(format: "%d:%02d:%02d.%d", h, m, s, frac)
+                }
+                return String(format: "%02d:%02d.%d", m, s, frac)
+            }
+            return String(format: "%.1fs", sec)
+        }
+        let totalSec = Int(sec.rounded())
+        if totalSec >= 3600 {
+            let h = totalSec / 3600
+            let m = (totalSec % 3600) / 60
+            let s = totalSec % 60
+            return String(format: "%d:%02d:%02d", h, m, s)
+        } else if totalSec >= 60 {
+            let m = totalSec / 60
+            let s = totalSec % 60
+            return String(format: "%02d:%02d", m, s)
+        }
+        return String(format: "%02ds", totalSec)
     }
 }

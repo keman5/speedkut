@@ -56,7 +56,7 @@ struct EditorRootView: View {
                     // 底部 100% 全宽一体化轨道
                     VStack(spacing: 0) {
                         TrackToolbarView(vm: vm, isLandscape: isLandscape)
-                        TimelineTrackView(vm: vm)
+                        TimelineTrackView(vm: vm, clock: vm.clock)
                     }
                     .frame(height: isLandscape ? 152 : 204)
                     .background(ClipFlowTheme.bgTrack)
@@ -92,13 +92,7 @@ struct EditorRootView: View {
 
     private var portraitSubBar: some View {
         HStack {
-            HStack(spacing: 2) {
-                Text(ClipFlowTheme.fmtShort(vm.currentTime))
-                    .foregroundStyle(.white)
-                Text("/ \(ClipFlowTheme.fmtShort(vm.totalDuration))")
-                    .foregroundStyle(ClipFlowTheme.textMuted)
-            }
-            .font(ClipFlowTheme.mono(11, weight: .semibold))
+            TimecodeReadoutView(clock: vm.clock, totalDuration: vm.totalDuration)
 
             Spacer()
 

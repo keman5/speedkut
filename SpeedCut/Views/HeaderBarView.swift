@@ -129,14 +129,7 @@ struct HeaderBarView: View {
     }
 
     var timecodeLabel: some View {
-        HStack(spacing: 2) {
-            Text(ClipFlowTheme.fmtShort(vm.currentTime))
-                .foregroundStyle(.white)
-            Text("/ \(ClipFlowTheme.fmtShort(vm.totalDuration))")
-                .foregroundStyle(ClipFlowTheme.textMuted)
-        }
-        .font(ClipFlowTheme.mono(11, weight: .semibold))
-        .fixedSize()
+        TimecodeReadoutView(clock: vm.clock, totalDuration: vm.totalDuration)
     }
 
     var modePill: some View {

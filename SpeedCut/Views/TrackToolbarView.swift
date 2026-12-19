@@ -92,7 +92,7 @@ struct TrackToolbarView: View {
     }
 
     private var rightControls: some View {
-        let isMarkedDelete = vm.currentResolution?.clip.markedDelete ?? false
+        let isMarkedDelete = vm.activeClipMarkedDelete
 
         return HStack(spacing: 6) {
             compactButton(title: "◀ 切并标删左") {

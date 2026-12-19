@@ -1,0 +1,43 @@
+import Foundation
+import SwiftUI
+
+/// 独立高频播放头时钟：
+/// - `currentTime` 仅由 `TimelineTrackView` 订阅（60/120Hz 轨道丝滑平移）
+/// - `formattedTime` 仅在 0.1s 刻度变化时才发布（10Hz），供顶部时间码与播放头胶囊订阅
+/// 从而避免搓轨时触发 `EditorRootView`、`PreviewStageView`、`HeaderBarView`、`TrackToolbarView` 全树重绘。
+@MainActor
+final class PlayheadClock: ObservableObject {
+    @Published private(set) var currentTime: Double = 0
+    @Published private(set) var formattedTime: String = "00:00.0"
+
+    private var lastTenthBucket: Int = 0
+
+    func set(_ newTime: Double) {
+        let clamped = max(0, newTime)
+        if abs(clamped - currentTime) > 0.0002 {
+            currentTime = clamped
+        }
+        let bucket = Int((clamped * 10).rounded())
+        if bucket != lastTenthBucket {
+            lastTenthBucket = bucket
+            formattedTime = ClipFlowTheme.fmtShort(clamped)
+        }
+    }
+}
+
+/// 独立订阅 `PlayheadClock.formattedTime`（10Hz）的轻量时间码组件
+struct TimecodeReadoutView: View {
+    @ObservedObject var clock: PlayheadClock
+    let totalDuration: Double
+
+    var body: some View {
+        HStack(spacing: 2) {
+            Text(clock.formattedTime)
+                .foregroundStyle(.white)
+            Text("/ \(ClipFlowTheme.fmtShort(totalDuration))")
+                .foregroundStyle(ClipFlowTheme.textMuted)
+        }
+        .font(ClipFlowTheme.mono(11, weight: .semibold))
+        .fixedSize()
+    }
+}

@@ -65,9 +65,17 @@ enum ClipFlowTheme {
 
     static func fmtShort(_ seconds: Double) -> String {
         let clamped = max(0, seconds)
-        let mins = Int(clamped) / 60
-        let secs = clamped - Double(mins * 60)
-        return String(format: "%02d:%04.1f", mins, secs)
+        let totalSecs = Int(clamped)
+        let tenths = Int(((clamped - Double(totalSecs)) * 10).rounded())
+        let carrySecs = totalSecs + (tenths >= 10 ? 1 : 0)
+        let finalTenths = tenths >= 10 ? 0 : tenths
+        let hours = carrySecs / 3600
+        let mins = (carrySecs % 3600) / 60
+        let secs = carrySecs % 60
+        if hours > 0 {
+            return String(format: "%d:%02d:%02d.%d", hours, mins, secs, finalTenths)
+        }
+        return String(format: "%02d:%02d.%d", mins, secs, finalTenths)
     }
 }
 

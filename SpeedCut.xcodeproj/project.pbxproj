@@ -8,6 +8,7 @@
 
 /* Begin PBXBuildFile section */
 		131673AFC5B773E30D28FFC9 /* TimelineTrackView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B7FF3F274C4C46A6E13E5365 /* TimelineTrackView.swift */; };
+		1DA14847DF36FE41620C268B /* PlayheadClock.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8BAFA67D3AC52B4A9DCF7875 /* PlayheadClock.swift */; };
 		27A8C58006313CF1287C19A2 /* EditorViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9C32D9033E9044B3B8212D36 /* EditorViewModel.swift */; };
 		284A461F03B7B02F5799EBF4 /* ToastOverlayView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 413E6BF0EAF0745FD68D9FEB /* ToastOverlayView.swift */; };
 		338612EC7C0F177351CF9476 /* ClipFlowTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2A0FDE01C71C34AD0CFF02E8 /* ClipFlowTheme.swift */; };
@@ -36,6 +37,7 @@
 		6BF9238AF186CD2DDE4D8295 /* MediaEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaEngine.swift; sourceTree = "<group>"; };
 		7FDB9921BE5494010CAE9DA7 /* ProjectStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectStore.swift; sourceTree = "<group>"; };
 		8481E6AEDE1C4832D31F024F /* ClipSegment.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClipSegment.swift; sourceTree = "<group>"; };
+		8BAFA67D3AC52B4A9DCF7875 /* PlayheadClock.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayheadClock.swift; sourceTree = "<group>"; };
 		9C32D9033E9044B3B8212D36 /* EditorViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EditorViewModel.swift; sourceTree = "<group>"; };
 		A1E8BFCC6E19BD12211A0AC7 /* SpeedCut.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = SpeedCut.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A3CEBBCF2D3569DD46137775 /* PreviewStageView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreviewStageView.swift; sourceTree = "<group>"; };
@@ -90,6 +92,7 @@
 			isa = PBXGroup;
 			children = (
 				9C32D9033E9044B3B8212D36 /* EditorViewModel.swift */,
+				8BAFA67D3AC52B4A9DCF7875 /* PlayheadClock.swift */,
 			);
 			path = ViewModels;
 			sourceTree = "<group>";
@@ -204,6 +207,7 @@
 				27A8C58006313CF1287C19A2 /* EditorViewModel.swift in Sources */,
 				EB4BD4F376601FBA46F2A670 /* HeaderBarView.swift in Sources */,
 				7BF924ACE3329EE8EB85A63F /* MediaEngine.swift in Sources */,
+				1DA14847DF36FE41620C268B /* PlayheadClock.swift in Sources */,
 				750B41B9B5FCF0E5B3537185 /* PreviewStageView.swift in Sources */,
 				4FE84F4C07CE8C04855AD627 /* ProjectListView.swift in Sources */,
 				AF8624D35F8846BA4338BC3B /* ProjectStore.swift in Sources */,
