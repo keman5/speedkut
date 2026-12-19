@@ -14,7 +14,7 @@ final class PlayheadClock: ObservableObject {
 
     func set(_ newTime: Double) {
         let clamped = max(0, newTime)
-        if abs(clamped - currentTime) > 0.0002 {
+        if clamped != currentTime {
             currentTime = clamped
         }
         let bucket = Int((clamped * 10).rounded())

@@ -4,8 +4,11 @@ struct TimelineTrackView: View {
     @ObservedObject var vm: EditorViewModel
     @ObservedObject var clock: PlayheadClock
 
+    @State private var isTouchActive = false
     @State private var isDraggingTrack = false
     @State private var dragStartTime: Double = 0
+    @State private var dragAnchorX: CGFloat = 0
+    @State private var maxTouchTravel: CGFloat = 0
     @State private var lastDragTranslationX: CGFloat = 0
     @State private var lastDragVelocityX: Double = 0
 
@@ -31,6 +34,7 @@ struct TimelineTrackView: View {
 
             ZStack(alignment: .topLeading) {
                 // 单张视口尺寸 Canvas：仅渲染当前可见窗口内的刻度、胶片缩略图、波形、片段遮罩与拼接标记
+                // 统一使用零死区手势同时处理「极慢速 1:1 搓轨」与「轻点片段切换标删」，彻底消除多手势竞争与 6pt 启动死区
                 Canvas { ctx, size in
                     drawTimeline(
                         ctx: &ctx,
@@ -45,15 +49,16 @@ struct TimelineTrackView: View {
                 .frame(width: viewportW, height: geo.size.height)
                 .background(ClipFlowTheme.bgTrack)
                 .contentShape(Rectangle())
-                .onTapGesture(coordinateSpace: .local) { loc in
-                    guard loc.y >= contentTop && loc.y <= contentTop + trackH else { return }
-                    let ratio = Double((loc.x - offsetX) / trackW)
-                    guard ratio >= 0 && ratio <= 1 else { return }
-                    let tappedTime = ratio * total
-                    if let idx = vm.resolve(timelineTime: tappedTime)?.index {
-                        vm.toggleMarkDelete(at: idx)
-                    }
-                }
+                .gesture(
+                    scrubAndTapGesture(
+                        offsetX: offsetX,
+                        trackW: Double(trackW),
+                        contentTop: contentTop,
+                        trackH: trackH,
+                        total: total
+                    )
+                )
+                .simultaneousGesture(pinchGesture)
 
                 // 仅挂载可见范围内的连续切分点拖拽手柄
                 visibleSplitHandles(
@@ -100,9 +105,6 @@ struct TimelineTrackView: View {
                 }
             }
             .clipped()
-            .contentShape(Rectangle())
-            .gesture(scrubGesture(trackW: Double(trackW), total: total))
-            .simultaneousGesture(pinchGesture)
             .onChange(of: vm.cutFlashToken) { _, _ in
                 triggerCutFlash()
             }
@@ -529,32 +531,73 @@ struct TimelineTrackView: View {
         .frame(height: height)
     }
 
-    // MARK: - 手势：搓轨惯性 & 双指捏合缩放
+    // MARK: - 手势：统一零死区搓轨 + 轻点切换标删 + 双指捏合缩放
 
-    private func scrubGesture(trackW: Double, total: Double) -> some Gesture {
-        DragGesture(minimumDistance: 6)
+    private func scrubAndTapGesture(
+        offsetX: CGFloat,
+        trackW: Double,
+        contentTop: CGFloat,
+        trackH: CGFloat,
+        total: Double
+    ) -> some Gesture {
+        DragGesture(minimumDistance: 0, coordinateSpace: .local)
             .onChanged { value in
                 guard !isPinching, activeBoundaryIndex == nil else { return }
-                if !isDraggingTrack {
-                    isDraggingTrack = true
-                    dragStartTime = clock.currentTime
+                if !isTouchActive {
+                    isTouchActive = true
+                    isDraggingTrack = false
+                    maxTouchTravel = 0
                     lastDragTranslationX = 0
                     lastDragVelocityX = 0
-                    vm.pause()
-                    vm.cancelInertia()
                 }
+
                 let dx = value.translation.width
-                lastDragVelocityX = Double(dx - lastDragTranslationX)
-                lastDragTranslationX = dx
-                let newTime = dragStartTime - (Double(dx) / trackW) * total
-                vm.scrub(to: newTime)
+                let dy = value.translation.height
+                let travel = hypot(dx, dy)
+                if travel > maxTouchTravel {
+                    maxTouchTravel = travel
+                }
+
+                // 仅需 1.5pt 微小位移即进入平滑搓轨，既过滤点击抖动又确保极慢速拖动立刻 1:1 跟随且无跳变
+                if !isDraggingTrack && abs(dx) >= 1.5 {
+                    isDraggingTrack = true
+                    dragStartTime = clock.currentTime
+                    dragAnchorX = dx
+                    lastDragTranslationX = dx
+                    lastDragVelocityX = 0
+                    vm.beginScrub()
+                }
+
+                if isDraggingTrack {
+                    let effectiveDx = dx - dragAnchorX
+                    lastDragVelocityX = Double(dx - lastDragTranslationX)
+                    lastDragTranslationX = dx
+                    let newTime = dragStartTime - (Double(effectiveDx) / max(1, trackW)) * total
+                    vm.scrub(to: newTime)
+                }
             }
-            .onEnded { _ in
+            .onEnded { value in
+                defer {
+                    isTouchActive = false
+                    isDraggingTrack = false
+                    maxTouchTravel = 0
+                }
+                guard !isPinching, activeBoundaryIndex == nil else { return }
+
                 if isDraggingTrack {
                     vm.applyInertia(velocityPxPerFrame: lastDragVelocityX)
                     vm.endScrub()
+                } else if maxTouchTravel < 6.0 {
+                    let loc = value.startLocation
+                    guard loc.y >= contentTop && loc.y <= contentTop + trackH else { return }
+                    let safeTrackW = CGFloat(max(1, trackW))
+                    let ratio = Double((loc.x - offsetX) / safeTrackW)
+                    guard ratio >= 0 && ratio <= 1 else { return }
+                    let tappedTime = ratio * total
+                    if let idx = vm.resolve(timelineTime: tappedTime)?.index {
+                        vm.toggleMarkDelete(at: idx)
+                    }
                 }
-                isDraggingTrack = false
             }
     }
 

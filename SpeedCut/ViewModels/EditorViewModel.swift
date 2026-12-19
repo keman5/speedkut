@@ -81,6 +81,7 @@ final class EditorViewModel: ObservableObject {
     @Published var exportSubtitle: String = "硬件加速无损封装中，请稍候..."
     @Published var exportFinished: Bool = false
     @Published var exportError: String?
+    @Published var exportedFileURL: URL?
 
     // 撤销 / 重做
     @Published private(set) var undoStack: [HistorySnapshot] = []
@@ -103,6 +104,7 @@ final class EditorViewModel: ObservableObject {
     private var audioTracksDisabledForScrub: Bool = false
 
     private var lastActualPlayerSec: Double = 0
+    private var lastRequestedSeekSec: Double = -1
     private var lastScrubInputSec: Double = 0
     private var lastScrubWallTime: CFAbsoluteTime = 0
     private var emaScrubSpeed: Double = 0 // 视频秒 / 真实秒
@@ -527,6 +529,17 @@ final class EditorViewModel: ObservableObject {
         lightHaptic.impactOccurred()
     }
 
+    func beginScrub() {
+        InteractionGate.shared.markActive()
+        settleWorkItem?.cancel()
+        pause()
+        cancelInertia()
+        setAudioTracksEnabled(false)
+        emaScrubSpeed = 0
+        lastScrubWallTime = CFAbsoluteTimeGetCurrent()
+        lastScrubInputSec = currentResolution?.srcTime ?? 0
+    }
+
     func scrub(to newTime: Double) {
         InteractionGate.shared.markActive()
         pause()
@@ -636,28 +649,43 @@ final class EditorViewModel: ObservableObject {
         let targetSec = res.srcTime
         let now = CFAbsoluteTimeGetCurrent()
         let wallDt = now - lastScrubWallTime
-        if wallDt > 0.003 && wallDt < 0.35 {
+        if wallDt > 0.002 && wallDt < 0.25 {
             let instSpeed = abs(targetSec - lastScrubInputSec) / wallDt
-            emaScrubSpeed = emaScrubSpeed * 0.55 + instSpeed * 0.45
-        } else if wallDt >= 0.35 {
-            emaScrubSpeed = 1.0
+            emaScrubSpeed = emaScrubSpeed * 0.5 + instSpeed * 0.5
+        } else if wallDt >= 0.25 {
+            emaScrubSpeed = 0.2
         }
         lastScrubInputSec = targetSec
         lastScrubWallTime = now
 
-        let distFromDisplayed = abs(targetSec - lastActualPlayerSec)
-        guard distFromDisplayed >= 0.016 else { return }
+        // 先始终写入最新目标时间，确保在途帧回调绝不漏掉慢速微移后的最新位置
+        let targetCM = CMTime(seconds: targetSec, preferredTimescale: 600)
+        chaseTime = targetCM
 
-        // 按真实搓轨速度选择理想容差（高速跨小时直接命中单帧 I-frame，中低速在 GOP 前段提前截断解码）
+        // 极慢速精细搓轨（< 1.0x 视频速率）：直接采用 .zero 精确逐帧跟随（合并模式，不打断在途帧），
+        // 避免 24/30fps 视频在两帧间隙内被小容差窗口卡回旧帧或因前次超前容差而原地不跟随
+        if emaScrubSpeed < 1.0 {
+            chaseTolBefore = .zero
+            chaseTolAfter = .zero
+            chaseRequiresExact = true
+            guard abs(targetSec - lastRequestedSeekSec) >= 0.006 else { return }
+            if !isSeekInProgress {
+                performSeek(to: targetCM, tolBefore: .zero, tolAfter: .zero, exact: true)
+            }
+            return
+        }
+
+        let distFromDisplayed = abs(targetSec - lastActualPlayerSec)
+        guard distFromDisplayed >= 0.04 else { return }
+
+        // 中高速搓轨：按速度分级放宽容差（跨小时高速直接命中单帧 I-frame，中速在 GOP 前段提前截断解码）
         let desiredTol: Double
         if emaScrubSpeed >= 22.0 {
             desiredTol = 1.5
         } else if emaScrubSpeed >= 6.0 {
             desiredTol = 0.68
-        } else if emaScrubSpeed >= 1.6 {
-            desiredTol = 0.26
         } else {
-            desiredTol = 0.08
+            desiredTol = 0.24
         }
 
         // 严格把已显示帧排除在 [target - tolBefore, target + tolAfter] 之外，杜绝 AVPlayer 原地不动的空操作；
@@ -673,14 +701,13 @@ final class EditorViewModel: ObservableObject {
             tolAfterSec = min(desiredTol, strictGuard)
         }
 
-        chaseTime = CMTime(seconds: targetSec, preferredTimescale: 600)
         chaseTolBefore = CMTime(seconds: tolBeforeSec, preferredTimescale: 600)
         chaseTolAfter = CMTime(seconds: tolAfterSec, preferredTimescale: 600)
         chaseRequiresExact = false
 
         if !isSeekInProgress {
             performSeek(
-                to: chaseTime,
+                to: targetCM,
                 tolBefore: chaseTolBefore,
                 tolAfter: chaseTolAfter,
                 exact: false
@@ -737,6 +764,7 @@ final class EditorViewModel: ObservableObject {
         let gen = seekGeneration
         let requestedSec = time.seconds
         let requestedExact = exact
+        lastRequestedSeekSec = requestedSec
 
         player.seek(to: time, toleranceBefore: tolBefore, toleranceAfter: tolAfter) { [weak self] finished in
             DispatchQueue.main.async { [weak self] in
@@ -750,9 +778,9 @@ final class EditorViewModel: ObservableObject {
                     return
                 }
                 let nextSec = self.chaseTime.seconds
-                let movedEnough = abs(nextSec - self.lastActualPlayerSec) > (self.chaseRequiresExact ? 0.008 : 0.025)
-                    && abs(nextSec - requestedSec) > 0.012
-                let upgradeToExact = self.chaseRequiresExact && !requestedExact && abs(nextSec - self.lastActualPlayerSec) > 0.008
+                let movedEnough = abs(nextSec - requestedSec) >= 0.005
+                    && (self.chaseRequiresExact || abs(nextSec - self.lastActualPlayerSec) > 0.02)
+                let upgradeToExact = self.chaseRequiresExact && !requestedExact
 
                 if movedEnough || upgradeToExact {
                     self.performSeek(
@@ -959,25 +987,29 @@ final class EditorViewModel: ObservableObject {
         isExporting = true
         exportFinished = false
         exportError = nil
+        exportedFileURL = nil
         exportProgress = 0
         exportTitle = "正在导出保留片段..."
         exportSubtitle = "硬件加速无损封装中，请稍候..."
 
         let url = videoURL
+        let baseName = project.originalBaseName ?? project.title
         exportTask?.cancel()
         exportTask = Task {
             do {
-                _ = try await MediaEngine.shared.exportKeptClips(
+                let outURL = try await MediaEngine.shared.exportKeptClips(
                     sourceURL: url,
+                    baseFileName: baseName,
                     keptClips: kept
                 ) { progress in
                     Task { @MainActor in
                         self.exportProgress = progress
                     }
                 }
+                exportedFileURL = outURL
                 exportFinished = true
                 exportTitle = "导出完成，已保存至相册"
-                exportSubtitle = "仅包含未标记删除的 \(kept.count) 个保留片段"
+                exportSubtitle = "\(outURL.lastPathComponent)（共 \(kept.count) 个保留片段）"
                 notifyHaptic.notificationOccurred(.success)
             } catch {
                 exportError = error.localizedDescription

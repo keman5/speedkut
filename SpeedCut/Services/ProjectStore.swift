@@ -156,6 +156,7 @@ final class ProjectStore: ObservableObject {
         let project = VideoProject(
             id: id,
             title: title,
+            originalBaseName: title,
             videoFileName: videoFileName,
             coverFileName: coverFileName,
             duration: dur,

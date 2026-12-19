@@ -3,6 +3,7 @@ import Foundation
 struct VideoProject: Identifiable, Codable, Hashable {
     var id: UUID
     var title: String
+    var originalBaseName: String? = nil // 保留导入时的原始文件名（不含扩展名）
     var videoFileName: String      // 仅保存相对文件名，避免容器路径变化失效
     var coverFileName: String?     // 相对 Covers 目录的文件名
     var duration: Double

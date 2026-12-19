@@ -348,9 +348,10 @@ actor MediaEngine {
         return ranges
     }
 
-    /// 使用 AVMutableComposition 拼接保留片段并导出到临时 MP4，随后写入相册
+    /// 使用 AVMutableComposition 拼接保留片段并导出到 `<原有文件名>_<6位随机数>.mp4`，随后以该文件名写入系统相册
     func exportKeptClips(
         sourceURL: URL,
+        baseFileName: String,
         keptClips: [ClipSegment],
         progressHandler: @escaping @Sendable (Double) -> Void
     ) async throws -> URL {
@@ -392,8 +393,11 @@ actor MediaEngine {
             cursor = cursor + dur
         }
 
+        let safeBase = Self.sanitizeBaseFileName(baseFileName)
+        let randomDigits = String(format: "%06d", Int.random(in: 100_000...999_999))
+        let exportFileName = "\(safeBase)_\(randomDigits).mp4"
         let outURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ClipFlow_\(Int(Date().timeIntervalSince1970)).mp4")
+            .appendingPathComponent(exportFileName)
         try? FileManager.default.removeItem(at: outURL)
 
         guard let exportSession = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetHighestQuality) else {
@@ -431,8 +435,25 @@ actor MediaEngine {
         guard status == .authorized || status == .limited else {
             throw MediaEngineError.photoLibraryDenied
         }
+        let targetFileName = url.lastPathComponent
         try await PHPhotoLibrary.shared().performChanges {
-            PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
+            let creationRequest = PHAssetCreationRequest.forAsset()
+            let options = PHAssetResourceCreationOptions()
+            options.originalFilename = targetFileName
+            creationRequest.addResource(with: .video, fileURL: url, options: options)
         }
+    }
+
+    nonisolated private static func sanitizeBaseFileName(_ raw: String) -> String {
+        let withoutExt = URL(fileURLWithPath: raw).deletingPathExtension().lastPathComponent
+        let candidate = withoutExt.isEmpty ? raw : withoutExt
+        let illegal = CharacterSet(charactersIn: "/:\\?%*|\"<>")
+            .union(.controlCharacters)
+            .union(.newlines)
+        let cleaned = candidate
+            .components(separatedBy: illegal)
+            .joined(separator: "_")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? "视频" : cleaned
     }
 }

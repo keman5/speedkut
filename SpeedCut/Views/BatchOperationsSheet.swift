@@ -321,20 +321,34 @@ struct BatchOperationsSheet: View {
                 .multilineTextAlignment(.center)
 
             if vm.exportFinished {
-                Button {
-                    vm.finishExportAndClose()
-                } label: {
-                    Text("完成并返回")
-                        .font(.system(size: 12.5, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 38)
-                        .background(ClipFlowTheme.bgCard)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 11)
-                                .stroke(ClipFlowTheme.borderSubtle, lineWidth: 1)
-                        )
-                        .clipShape(RoundedRectangle(cornerRadius: 11))
+                HStack(spacing: 8) {
+                    if let exportedURL = vm.exportedFileURL {
+                        ShareLink(item: exportedURL) {
+                            Label("分享 / 存到文件", systemImage: "square.and.arrow.up")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundStyle(.white)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 38)
+                                .background(ClipFlowTheme.iosBlue)
+                                .clipShape(RoundedRectangle(cornerRadius: 11))
+                        }
+                    }
+
+                    Button {
+                        vm.finishExportAndClose()
+                    } label: {
+                        Text("完成并返回")
+                            .font(.system(size: 12.5, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 38)
+                            .background(ClipFlowTheme.bgCard)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 11)
+                                    .stroke(ClipFlowTheme.borderSubtle, lineWidth: 1)
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 11))
+                    }
                 }
                 .padding(.top, 4)
             }
