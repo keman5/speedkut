@@ -6,11 +6,11 @@ struct TimelineTrackView: View {
 
     @State private var isTouchActive = false
     @State private var isDraggingTrack = false
-    @State private var dragStartTime: Double = 0
-    @State private var dragAnchorX: CGFloat = 0
+    @State private var wasCoastingOnTouchDown = false
     @State private var maxTouchTravel: CGFloat = 0
     @State private var lastDragTranslationX: CGFloat = 0
-    @State private var lastDragVelocityX: Double = 0
+    @State private var lastTouchTimestamp: CFAbsoluteTime = 0
+    @State private var emaFingerPtsPerSec: Double = 0
 
     @State private var isPinching = false
     @State private var pinchStartZoom: Double = 2.5
@@ -543,51 +543,85 @@ struct TimelineTrackView: View {
         DragGesture(minimumDistance: 0, coordinateSpace: .local)
             .onChanged { value in
                 guard !isPinching, activeBoundaryIndex == nil else { return }
+                let now = CFAbsoluteTimeGetCurrent()
+                let dx = value.translation.width
+                let dy = value.translation.height
+
                 if !isTouchActive {
                     isTouchActive = true
                     isDraggingTrack = false
                     maxTouchTravel = 0
-                    lastDragTranslationX = 0
-                    lastDragVelocityX = 0
+                    lastDragTranslationX = dx
+                    lastTouchTimestamp = now
+                    emaFingerPtsPerSec = 0
+                    wasCoastingOnTouchDown = vm.onTrackTouchDown()
                 }
 
-                let dx = value.translation.width
-                let dy = value.translation.height
                 let travel = hypot(dx, dy)
                 if travel > maxTouchTravel {
                     maxTouchTravel = travel
                 }
 
-                // 仅需 1.5pt 微小位移即进入平滑搓轨，既过滤点击抖动又确保极慢速拖动立刻 1:1 跟随且无跳变
+                // 仅需 1.5pt 微小位移即进入平滑搓轨，过滤点击抖动同时保证慢速微移 1:1 跟手
                 if !isDraggingTrack && abs(dx) >= 1.5 {
                     isDraggingTrack = true
-                    dragStartTime = clock.currentTime
-                    dragAnchorX = dx
                     lastDragTranslationX = dx
-                    lastDragVelocityX = 0
-                    vm.beginScrub()
+                    lastTouchTimestamp = now
+                    emaFingerPtsPerSec = 0
+                    vm.beginScrub(initialDx: Double(dx))
+                    return
                 }
 
                 if isDraggingTrack {
-                    let effectiveDx = dx - dragAnchorX
-                    lastDragVelocityX = Double(dx - lastDragTranslationX)
+                    let stepDx = Double(dx - lastDragTranslationX)
+                    guard abs(stepDx) > 0.005 else { return }
+                    let dt = max(0.002, min(0.1, now - lastTouchTimestamp))
+                    let instVel = stepDx / dt
+                    emaFingerPtsPerSec = abs(emaFingerPtsPerSec) < 1.0
+                        ? instVel
+                        : (emaFingerPtsPerSec * 0.45 + instVel * 0.55)
                     lastDragTranslationX = dx
-                    let newTime = dragStartTime - (Double(effectiveDx) / max(1, trackW)) * total
-                    vm.scrub(to: newTime)
+                    lastTouchTimestamp = now
+
+                    vm.scrubStep(
+                        deltaDx: stepDx,
+                        dt: dt,
+                        fingerPtsPerSec: emaFingerPtsPerSec,
+                        trackW: max(1, trackW),
+                        total: total
+                    )
                 }
             }
             .onEnded { value in
                 defer {
                     isTouchActive = false
                     isDraggingTrack = false
+                    wasCoastingOnTouchDown = false
                     maxTouchTravel = 0
                 }
                 guard !isPinching, activeBoundaryIndex == nil else { return }
 
                 if isDraggingTrack {
-                    vm.applyInertia(velocityPxPerFrame: lastDragVelocityX)
+                    let timeSinceLastMove = CFAbsoluteTimeGetCurrent() - lastTouchTimestamp
+                    let predictedVel = Double(value.predictedEndTranslation.width - value.translation.width) * 4.0
+                    let releasePtsPerSec: Double
+                    if timeSinceLastMove > 0.09 {
+                        // 手指已经按住停稳再抬起：不触发惯性滑行
+                        releasePtsPerSec = 0
+                    } else if emaFingerPtsPerSec * predictedVel > 0 && abs(predictedVel) > abs(emaFingerPtsPerSec) {
+                        releasePtsPerSec = emaFingerPtsPerSec * 0.4 + predictedVel * 0.6
+                    } else {
+                        releasePtsPerSec = emaFingerPtsPerSec
+                    }
+
+                    vm.applyInertia(releasePtsPerSec: releasePtsPerSec)
                     vm.endScrub()
                 } else if maxTouchTravel < 6.0 {
+                    if wasCoastingOnTouchDown {
+                        // 轨道正在高速滑行时轻点：仅作为刹车停稳，避免误把路过的片段标记删除
+                        vm.brakeAndSettle()
+                        return
+                    }
                     let loc = value.startLocation
                     guard loc.y >= contentTop && loc.y <= contentTop + trackH else { return }
                     let safeTrackW = CGFloat(max(1, trackW))

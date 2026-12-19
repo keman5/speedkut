@@ -91,7 +91,12 @@ final class EditorViewModel: ObservableObject {
     private var displayLink: CADisplayLink?
     private let displayLinkProxy = DisplayLinkProxy()
     private var lastDisplayTimestamp: CFTimeInterval?
-    private var inertiaVelocityPx: Double = 0
+    private var inertiaVelocityPx: Double = 0 // 每 1/60s 参考帧的像素速度
+    private var capturedCoastingVelocityPx: Double = 0
+    private var flywheelStage: Int = 0
+    private var flywheelDirection: Double = 0
+    private var lastFastFlickTimestamp: CFAbsoluteTime = 0
+    private var hasBumpedStageThisSwipe: Bool = false
     private var isCoastingInertia: Bool = false {
         didSet { updateDisplayLinkRunning() }
     }
@@ -529,24 +534,96 @@ final class EditorViewModel: ObservableObject {
         lightHaptic.impactOccurred()
     }
 
-    func beginScrub() {
+    /// 手指刚触碰轨道：若轨道正在惯性滑行，捕获当前残余速度供同向连续快滑叠加，同时立即刹停画面
+    @discardableResult
+    func onTrackTouchDown() -> Bool {
+        InteractionGate.shared.markActive()
+        settleWorkItem?.cancel()
+        let now = CFAbsoluteTimeGetCurrent()
+        let wasSliding = isCoastingInertia && abs(inertiaVelocityPx) > 2.0
+        if wasSliding {
+            capturedCoastingVelocityPx = inertiaVelocityPx
+        } else if now - lastFastFlickTimestamp > 0.48 {
+            capturedCoastingVelocityPx = 0
+            flywheelStage = 0
+        } else {
+            capturedCoastingVelocityPx = 0
+        }
+        inertiaVelocityPx = 0
+        isCoastingInertia = false
+        return wasSliding
+    }
+
+    /// 滑行中轻点轨道刹车并精确落帧（不误触发片段标删）
+    func brakeAndSettle() {
+        settleWorkItem?.cancel()
+        capturedCoastingVelocityPx = 0
+        inertiaVelocityPx = 0
+        isCoastingInertia = false
+        flywheelStage = 0
+        flywheelDirection = 0
+        requestExactSettleCoalesced()
+    }
+
+    func beginScrub(initialDx: Double) {
         InteractionGate.shared.markActive()
         settleWorkItem?.cancel()
         pause()
-        cancelInertia()
         setAudioTracksEnabled(false)
+        hasBumpedStageThisSwipe = false
+
+        let dir: Double = initialDx >= 0 ? 1.0 : -1.0
+        if (capturedCoastingVelocityPx * dir) < 0 || (flywheelDirection != 0 && flywheelDirection != dir) {
+            // 反向滑动：立即清空原有飞轮动量
+            capturedCoastingVelocityPx = 0
+            flywheelStage = 0
+        }
+        flywheelDirection = dir
         emaScrubSpeed = 0
         lastScrubWallTime = CFAbsoluteTimeGetCurrent()
         lastScrubInputSec = currentResolution?.srcTime ?? 0
     }
 
-    func scrub(to newTime: Double) {
+    func scrubStep(
+        deltaDx: Double,
+        dt: Double,
+        fingerPtsPerSec: Double,
+        trackW: Double,
+        total: Double
+    ) {
         InteractionGate.shared.markActive()
         pause()
         setAudioTracksEnabled(false)
         inertiaVelocityPx = 0
         isCoastingInertia = false
-        currentTime = max(0, min(totalDuration, newTime))
+
+        let stepDir: Double = deltaDx >= 0 ? 1.0 : -1.0
+        if abs(deltaDx) >= 1.2 && flywheelDirection != 0 && stepDir != flywheelDirection {
+            // 拖动中途折返：重置加速档位，回到 1:1 精细控制
+            capturedCoastingVelocityPx = 0
+            flywheelStage = 0
+            flywheelDirection = stepDir
+            hasBumpedStageThisSwipe = false
+        }
+
+        if abs(fingerPtsPerSec) < 110 {
+            // 慢速拖动：清空飞轮叠加，保持严格 1:1 像素跟手
+            capturedCoastingVelocityPx = 0
+            flywheelStage = 0
+        }
+
+        var effectiveStepPx = deltaDx
+        if abs(fingerPtsPerSec) >= 240 && (abs(capturedCoastingVelocityPx) > 1.5 || flywheelStage > 0) {
+            if !hasBumpedStageThisSwipe {
+                flywheelStage = min(8, flywheelStage + 1)
+                hasBumpedStageThisSwipe = true
+            }
+            let dragBoost = 1.0 + Double(flywheelStage) * 0.45
+            let carryPx = capturedCoastingVelocityPx * (dt * 60.0)
+            effectiveStepPx = carryPx + deltaDx * dragBoost
+        }
+
+        currentTime = max(0, min(total, currentTime - (effectiveStepPx / max(1, trackW)) * total))
         seekForScrub()
         scheduleFingerHoldSettle()
     }
@@ -559,20 +636,52 @@ final class EditorViewModel: ObservableObject {
         }
     }
 
-    func applyInertia(velocityPxPerFrame: Double) {
-        if abs(velocityPxPerFrame) > 2.0 {
-            inertiaVelocityPx = velocityPxPerFrame * 0.85
-            isCoastingInertia = true
-        } else {
+    /// 松手惯性：同向连续快滑在原有滑行速度基础上累加并逐档放大，反向或慢速松手则重新起算/停稳
+    func applyInertia(releasePtsPerSec: Double) {
+        let now = CFAbsoluteTimeGetCurrent()
+        let absSpeed = abs(releasePtsPerSec)
+        guard absSpeed > 130 else {
+            capturedCoastingVelocityPx = 0
             inertiaVelocityPx = 0
             isCoastingInertia = false
+            flywheelStage = 0
+            return
         }
+
+        let dir: Double = releasePtsPerSec >= 0 ? 1.0 : -1.0
+        let baseVelPer60Hz = (releasePtsPerSec / 60.0) * 0.92
+        let isSameDirCombo = (capturedCoastingVelocityPx * dir > 0 && abs(capturedCoastingVelocityPx) > 1.5)
+            || (flywheelDirection == dir && flywheelStage > 0 && (now - lastFastFlickTimestamp) < 0.48)
+
+        if isSameDirCombo && absSpeed >= 240 {
+            if !hasBumpedStageThisSwipe {
+                flywheelStage = min(8, max(1, flywheelStage + 1))
+            }
+            let stackGain = 1.0 + Double(flywheelStage) * 0.55
+            let stacked = capturedCoastingVelocityPx + baseVelPer60Hz * stackGain
+            let maxVel: Double = 960.0
+            inertiaVelocityPx = max(-maxVel, min(maxVel, stacked))
+            flywheelDirection = dir
+            lastFastFlickTimestamp = now
+        } else {
+            flywheelDirection = dir
+            flywheelStage = absSpeed >= 340 ? 1 : 0
+            inertiaVelocityPx = baseVelPer60Hz
+            if absSpeed >= 340 {
+                lastFastFlickTimestamp = now
+            }
+        }
+
+        capturedCoastingVelocityPx = 0
+        isCoastingInertia = true
     }
 
     func cancelInertia() {
         settleWorkItem?.cancel()
+        capturedCoastingVelocityPx = 0
         inertiaVelocityPx = 0
         isCoastingInertia = false
+        flywheelStage = 0
     }
 
     func setSkipMode(_ skip: Bool) {
@@ -603,16 +712,32 @@ final class EditorViewModel: ObservableObject {
         let total = totalDuration
         let tw = trackWidthPt
 
+        let frames60 = dt * 60.0
+
         if !isPlaying && abs(inertiaVelocityPx) > 0.25 {
             InteractionGate.shared.markActive()
             setAudioTracksEnabled(false)
-            currentTime = max(0, min(total, currentTime - (inertiaVelocityPx / tw) * total))
-            inertiaVelocityPx *= 0.9
+            let stepPx = inertiaVelocityPx * frames60
+            let nextTime = max(0, min(total, currentTime - (stepPx / tw) * total))
+            currentTime = nextTime
+            // ProMotion 60/120Hz 帧率无关阻尼；连续快滑高档位时采用更低飞轮阻尼以维持长距离高速滑行
+            let frictionPer60Hz = flywheelStage >= 2
+                ? min(0.972, 0.942 + Double(flywheelStage) * 0.004)
+                : 0.935
+            inertiaVelocityPx *= pow(frictionPer60Hz, frames60)
             seekForScrub()
+
+            if (nextTime <= 0.0001 && inertiaVelocityPx > 0) || (nextTime >= total - 0.0001 && inertiaVelocityPx < 0) {
+                inertiaVelocityPx = 0
+                isCoastingInertia = false
+                flywheelStage = 0
+                requestExactSettleCoalesced()
+            }
             return
         } else if !isPlaying && isCoastingInertia {
             inertiaVelocityPx = 0
             isCoastingInertia = false
+            flywheelStage = 0
             requestExactSettleCoalesced()
             return
         }
@@ -715,11 +840,13 @@ final class EditorViewModel: ObservableObject {
         }
     }
 
-    /// 手指按住停稳 140ms 或松手时：不打断正在收尾的在途帧，在途帧一完成立即补齐精确帧
+    /// 手指按住停稳 140ms 或松手时：清空飞轮残余速度并在在途帧完成后补齐精确帧
     private func scheduleFingerHoldSettle() {
         settleWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, !self.isPlaying, !self.isCoastingInertia else { return }
+            self.capturedCoastingVelocityPx = 0
+            self.flywheelStage = 0
             self.requestExactSettleCoalesced()
         }
         settleWorkItem = work
