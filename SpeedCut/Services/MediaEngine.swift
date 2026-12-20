@@ -348,7 +348,7 @@ actor MediaEngine {
         return ranges
     }
 
-    /// 使用 AVMutableComposition 拼接保留片段并导出到 `<原有文件名>_<6位随机数>.mp4`，随后以该文件名写入系统相册
+    /// 使用 AVMutableComposition 拼接保留片段并导出到 `<原有文件名>.mp4`，随后以该文件名写入系统相册
     func exportKeptClips(
         sourceURL: URL,
         baseFileName: String,
@@ -394,8 +394,7 @@ actor MediaEngine {
         }
 
         let safeBase = Self.sanitizeBaseFileName(baseFileName)
-        let randomDigits = String(format: "%06d", Int.random(in: 100_000...999_999))
-        let exportFileName = "\(safeBase)_\(randomDigits).mp4"
+        let exportFileName = "\(safeBase).mp4"
         let outURL = FileManager.default.temporaryDirectory
             .appendingPathComponent(exportFileName)
         try? FileManager.default.removeItem(at: outURL)

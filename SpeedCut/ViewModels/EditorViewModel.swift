@@ -26,7 +26,6 @@ final class EditorViewModel: ObservableObject {
     let cacheDir: URL?
     private let persist: ([ClipSegment]) -> Void
     private var persistWorkItem: DispatchWorkItem?
-    private var loadThumbsTask: Task<Void, Never>?
     private var loadWaveTask: Task<Void, Never>?
     private var loadAspectTask: Task<Void, Never>?
 
@@ -35,14 +34,8 @@ final class EditorViewModel: ObservableObject {
 
     // 媒体状态
     let asset: AVURLAsset
-    @Published var thumbnails: [Int: UIImage] = [:]
-    private(set) var thumbnailSwiftUIImages: [Int: Image] = [:]
-    private(set) var thumbnailSizes: [Int: CGSize] = [:]
-    @Published private(set) var thumbAspectRatio: CGFloat = 16.0 / 9.0
-    private var hasResolvedThumbAspect = false
     @Published var waveform: [Float] = []
     @Published var videoAspectRatio: CGFloat = 16.0 / 9.0
-    @Published var isAnalyzingThumbs: Bool = false
     @Published var isAnalyzingWave: Bool = false
     let player = AVPlayer()
 
@@ -61,7 +54,7 @@ final class EditorViewModel: ObservableObject {
         didSet { updateDisplayLinkRunning() }
     }
     @Published var skipMarked: Bool = true
-    @Published var zoom: Double = 2.5
+    @Published var zoom: Double = 1.0
     @Published var clips: [ClipSegment] {
         didSet {
             syncActiveClipState()
@@ -70,6 +63,7 @@ final class EditorViewModel: ObservableObject {
     }
 
     // UI 反馈与弹窗状态
+    @Published private(set) var markRangeAnchor: Double?
     @Published var toastMessage: String?
     @Published var showToast: Bool = false
     @Published var showZoomHud: Bool = false
@@ -118,6 +112,8 @@ final class EditorViewModel: ObservableObject {
     private var chaseTolBefore: CMTime = .zero
     private var chaseTolAfter: CMTime = .zero
     private var chaseRequiresExact: Bool = false
+    private var chaseIsInertia: Bool = false
+    private var inertiaSeekDirection: Int = 0
     private var seekGeneration: UInt64 = 0
 
     // 震动反馈
@@ -126,7 +122,7 @@ final class EditorViewModel: ObservableObject {
     private let notifyHaptic = UINotificationFeedbackGenerator()
 
     var isLoadingVideo: Bool {
-        isAnalyzingThumbs || isAnalyzingWave
+        isAnalyzingWave
     }
 
     init(
@@ -174,7 +170,6 @@ final class EditorViewModel: ObservableObject {
     deinit {
         displayLink?.invalidate()
         exportTask?.cancel()
-        loadThumbsTask?.cancel()
         loadWaveTask?.cancel()
         loadAspectTask?.cancel()
     }
@@ -204,9 +199,7 @@ final class EditorViewModel: ObservableObject {
     private func loadMedia() {
         let url = videoURL
         let duration = sourceDuration
-        let thumbCount = min(60, max(16, Int(duration / 3.0)))
         let waveBins = min(2000, max(240, Int(duration * 6)))
-        let thumbsCacheDir = cacheDir?.appendingPathComponent("thumbs_\(thumbCount)", isDirectory: true)
         let waveCacheFile = cacheDir?.appendingPathComponent("wave_\(waveBins).json")
 
         loadAspectTask?.cancel()
@@ -214,39 +207,6 @@ final class EditorViewModel: ObservableObject {
             let ratio = await MediaEngine.loadVideoAspectRatio(for: url)
             guard !Task.isCancelled, let self else { return }
             self.videoAspectRatio = ratio
-            if !self.hasResolvedThumbAspect {
-                self.thumbAspectRatio = ratio
-            }
-        }
-
-        isAnalyzingThumbs = true
-        loadThumbsTask?.cancel()
-        let onThumbBatch: @Sendable ([(Int, UIImage)]) -> Void = { [weak self] batch in
-            Task { @MainActor in
-                guard let self, !Task.isCancelled else { return }
-                for (idx, img) in batch {
-                    let sz = img.size
-                    if !self.hasResolvedThumbAspect, sz.width > 0, sz.height > 0 {
-                        self.thumbAspectRatio = sz.width / sz.height
-                        self.hasResolvedThumbAspect = true
-                    }
-                    self.thumbnailSizes[idx] = sz
-                    self.thumbnailSwiftUIImages[idx] = Image(uiImage: img)
-                    self.thumbnails[idx] = img
-                }
-            }
-        }
-        loadThumbsTask = Task.detached(priority: .utility) { [weak self] in
-            let _ = await MediaEngine.generateThumbnails(
-                for: url,
-                duration: duration,
-                count: thumbCount,
-                cacheDir: thumbsCacheDir,
-                onBatch: onThumbBatch
-            )
-            await MainActor.run { [weak self] in
-                self?.isAnalyzingThumbs = false
-            }
         }
 
         isAnalyzingWave = true
@@ -299,8 +259,6 @@ final class EditorViewModel: ObservableObject {
         displayLink = nil
         settleWorkItem?.cancel()
         settleWorkItem = nil
-        loadThumbsTask?.cancel()
-        loadThumbsTask = nil
         loadWaveTask?.cancel()
         loadWaveTask = nil
         loadAspectTask?.cancel()
@@ -309,6 +267,8 @@ final class EditorViewModel: ObservableObject {
         exportTask = nil
         isPlaying = false
         isCoastingInertia = false
+        markRangeAnchor = nil
+        inertiaSeekDirection = 0
         isSeekInProgress = false
         chaseTime = .invalid
         seekGeneration &+= 1
@@ -320,6 +280,13 @@ final class EditorViewModel: ObservableObject {
 
     var canUndo: Bool { !undoStack.isEmpty }
     var canRedo: Bool { !redoStack.isEmpty }
+    var isMarkingRange: Bool { markRangeAnchor != nil }
+
+    var hasAnyCuts: Bool {
+        clips.count > 1 || (clips.first.map {
+            $0.srcStart > 0.05 || abs($0.srcEnd - sourceDuration) > 0.1 || $0.markedDelete
+        } ?? false)
+    }
 
     var title: String { project.title }
 
@@ -407,6 +374,7 @@ final class EditorViewModel: ObservableObject {
 
     func undo() {
         guard let snap = undoStack.popLast() else { return }
+        markRangeAnchor = nil
         redoStack.append(HistorySnapshot(clips: clips, currentTime: currentTime))
         clips = snap.clips
         currentTime = min(snap.currentTime, totalDuration)
@@ -417,6 +385,7 @@ final class EditorViewModel: ObservableObject {
 
     func redo() {
         guard let snap = redoStack.popLast() else { return }
+        markRangeAnchor = nil
         undoStack.append(HistorySnapshot(clips: clips, currentTime: currentTime))
         clips = snap.clips
         currentTime = min(snap.currentTime, totalDuration)
@@ -513,6 +482,7 @@ final class EditorViewModel: ObservableObject {
     }
 
     func pause() {
+        inertiaSeekDirection = 0
         if isPlaying {
             isPlaying = false
             player.pause()
@@ -529,6 +499,7 @@ final class EditorViewModel: ObservableObject {
         pause()
         inertiaVelocityPx = 0
         isCoastingInertia = false
+        inertiaSeekDirection = 0
         currentTime = max(0, min(totalDuration, currentTime + delta))
         seekExactNow()
         lightHaptic.impactOccurred()
@@ -551,6 +522,7 @@ final class EditorViewModel: ObservableObject {
         }
         inertiaVelocityPx = 0
         isCoastingInertia = false
+        inertiaSeekDirection = 0
         return wasSliding
     }
 
@@ -560,6 +532,7 @@ final class EditorViewModel: ObservableObject {
         capturedCoastingVelocityPx = 0
         inertiaVelocityPx = 0
         isCoastingInertia = false
+        inertiaSeekDirection = 0
         flywheelStage = 0
         flywheelDirection = 0
         requestExactSettleCoalesced()
@@ -596,6 +569,7 @@ final class EditorViewModel: ObservableObject {
         setAudioTracksEnabled(false)
         inertiaVelocityPx = 0
         isCoastingInertia = false
+        inertiaSeekDirection = 0
 
         let stepDir: Double = deltaDx >= 0 ? 1.0 : -1.0
         if abs(deltaDx) >= 1.2 && flywheelDirection != 0 && stepDir != flywheelDirection {
@@ -681,6 +655,7 @@ final class EditorViewModel: ObservableObject {
         capturedCoastingVelocityPx = 0
         inertiaVelocityPx = 0
         isCoastingInertia = false
+        inertiaSeekDirection = 0
         flywheelStage = 0
     }
 
@@ -714,7 +689,7 @@ final class EditorViewModel: ObservableObject {
 
         let frames60 = dt * 60.0
 
-        if !isPlaying && abs(inertiaVelocityPx) > 0.25 {
+        if !isPlaying && abs(inertiaVelocityPx) > 0.55 {
             InteractionGate.shared.markActive()
             setAudioTracksEnabled(false)
             let stepPx = inertiaVelocityPx * frames60
@@ -725,11 +700,13 @@ final class EditorViewModel: ObservableObject {
                 ? min(0.972, 0.942 + Double(flywheelStage) * 0.004)
                 : 0.935
             inertiaVelocityPx *= pow(frictionPer60Hz, frames60)
-            seekForScrub()
+            inertiaSeekDirection = inertiaVelocityPx < 0 ? 1 : -1
+            seekForScrub(isInertia: true)
 
             if (nextTime <= 0.0001 && inertiaVelocityPx > 0) || (nextTime >= total - 0.0001 && inertiaVelocityPx < 0) {
                 inertiaVelocityPx = 0
                 isCoastingInertia = false
+                inertiaSeekDirection = 0
                 flywheelStage = 0
                 requestExactSettleCoalesced()
             }
@@ -737,6 +714,7 @@ final class EditorViewModel: ObservableObject {
         } else if !isPlaying && isCoastingInertia {
             inertiaVelocityPx = 0
             isCoastingInertia = false
+            inertiaSeekDirection = 0
             flywheelStage = 0
             requestExactSettleCoalesced()
             return
@@ -769,7 +747,55 @@ final class EditorViewModel: ObservableObject {
 
     // MARK: - 速度自适应非对称容差 AVPlayer 搓轨（彻底消除 .positiveInfinity 空操作与整段 GOP 重解卡顿）
 
-    private func seekForScrub() {
+    /// 计算非对称搓轨容差：
+    /// - 惯性减速阶段启用单调方向保护：若上一个 I-frame 已略超前于目标位置，则等待时间轴越过后再发起 seek，彻底杜绝来回乒乓；
+    /// - 仅收窄朝向已显示帧的一侧（trailingGuard），绝不压缩前进方向容差，确保快速命中最接近的单帧 I-frame。
+    private func computeScrubTolerances(targetSec: Double, isInertia: Bool) -> (tolBefore: Double, tolAfter: Double)? {
+        if isInertia {
+            if inertiaSeekDirection > 0 && targetSec <= lastActualPlayerSec + 0.08 {
+                return nil
+            }
+            if inertiaSeekDirection < 0 && targetSec >= lastActualPlayerSec - 0.08 {
+                return nil
+            }
+            let dist = abs(targetSec - lastActualPlayerSec)
+            let desiredTol: Double
+            if emaScrubSpeed >= 22.0 {
+                desiredTol = 1.5
+            } else if emaScrubSpeed >= 6.0 {
+                desiredTol = 1.0
+            } else {
+                desiredTol = 0.95
+            }
+            let trailingGuard = max(0.0, dist * 0.85)
+            if targetSec >= lastActualPlayerSec {
+                return (min(desiredTol, trailingGuard), desiredTol)
+            } else {
+                return (desiredTol, min(desiredTol, trailingGuard))
+            }
+        }
+
+        let distFromDisplayed = abs(targetSec - lastActualPlayerSec)
+        guard distFromDisplayed >= 0.04 else { return nil }
+
+        let desiredTol: Double
+        if emaScrubSpeed >= 22.0 {
+            desiredTol = 1.5
+        } else if emaScrubSpeed >= 6.0 {
+            desiredTol = 0.68
+        } else {
+            desiredTol = 0.24
+        }
+
+        let strictGuard = max(0.0, distFromDisplayed * 0.46)
+        if targetSec >= lastActualPlayerSec {
+            return (min(desiredTol, strictGuard), min(desiredTol, max(strictGuard, distFromDisplayed * 0.6)))
+        } else {
+            return (min(desiredTol * 1.35, max(strictGuard, distFromDisplayed * 0.85)), min(desiredTol, strictGuard))
+        }
+    }
+
+    private func seekForScrub(isInertia: Bool = false) {
         guard let res = currentResolution else { return }
         let targetSec = res.srcTime
         let now = CFAbsoluteTimeGetCurrent()
@@ -783,13 +809,14 @@ final class EditorViewModel: ObservableObject {
         lastScrubInputSec = targetSec
         lastScrubWallTime = now
 
-        // 先始终写入最新目标时间，确保在途帧回调绝不漏掉慢速微移后的最新位置
+        // 先始终写入最新目标时间与状态，确保在途帧回调绝不漏掉最新位置
         let targetCM = CMTime(seconds: targetSec, preferredTimescale: 600)
         chaseTime = targetCM
+        chaseIsInertia = isInertia
 
-        // 极慢速精细搓轨（< 1.0x 视频速率）：直接采用 .zero 精确逐帧跟随（合并模式，不打断在途帧），
-        // 避免 24/30fps 视频在两帧间隙内被小容差窗口卡回旧帧或因前次超前容差而原地不跟随
-        if emaScrubSpeed < 1.0 {
+        // 极慢速精细搓轨（仅手指直接拖动且 < 1.0x 视频速率）：直接采用 .zero 精确逐帧跟随；
+        // 惯性减速阶段绝不切入 .zero 逐帧 GOP 解码，避免松手减速时明显卡顿
+        if !isInertia && emaScrubSpeed < 1.0 {
             chaseTolBefore = .zero
             chaseTolAfter = .zero
             chaseRequiresExact = true
@@ -800,35 +827,13 @@ final class EditorViewModel: ObservableObject {
             return
         }
 
-        let distFromDisplayed = abs(targetSec - lastActualPlayerSec)
-        guard distFromDisplayed >= 0.04 else { return }
-
-        // 中高速搓轨：按速度分级放宽容差（跨小时高速直接命中单帧 I-frame，中速在 GOP 前段提前截断解码）
-        let desiredTol: Double
-        if emaScrubSpeed >= 22.0 {
-            desiredTol = 1.5
-        } else if emaScrubSpeed >= 6.0 {
-            desiredTol = 0.68
-        } else {
-            desiredTol = 0.24
-        }
-
-        // 严格把已显示帧排除在 [target - tolBefore, target + tolAfter] 之外，杜绝 AVPlayer 原地不动的空操作；
-        // 同时在反向拖动时向 GOP 起始关键帧方向放大 tolBefore，大幅削减 HEVC 逆向 GOP 解码帧数。
-        let strictGuard = max(0.0, distFromDisplayed * 0.46)
-        let tolBeforeSec: Double
-        let tolAfterSec: Double
-        if targetSec >= lastActualPlayerSec {
-            tolBeforeSec = min(desiredTol, strictGuard)
-            tolAfterSec = min(desiredTol, max(strictGuard, distFromDisplayed * 0.6))
-        } else {
-            tolBeforeSec = min(desiredTol * 1.35, max(strictGuard, distFromDisplayed * 0.85))
-            tolAfterSec = min(desiredTol, strictGuard)
-        }
-
-        chaseTolBefore = CMTime(seconds: tolBeforeSec, preferredTimescale: 600)
-        chaseTolAfter = CMTime(seconds: tolAfterSec, preferredTimescale: 600)
         chaseRequiresExact = false
+        guard let tols = computeScrubTolerances(targetSec: targetSec, isInertia: isInertia) else {
+            return
+        }
+
+        chaseTolBefore = CMTime(seconds: tols.tolBefore, preferredTimescale: 600)
+        chaseTolAfter = CMTime(seconds: tols.tolAfter, preferredTimescale: 600)
 
         if !isSeekInProgress {
             performSeek(
@@ -905,19 +910,42 @@ final class EditorViewModel: ObservableObject {
                     return
                 }
                 let nextSec = self.chaseTime.seconds
-                let movedEnough = abs(nextSec - requestedSec) >= 0.005
-                    && (self.chaseRequiresExact || abs(nextSec - self.lastActualPlayerSec) > 0.02)
-                let upgradeToExact = self.chaseRequiresExact && !requestedExact
-
-                if movedEnough || upgradeToExact {
-                    self.performSeek(
-                        to: self.chaseTime,
-                        tolBefore: self.chaseTolBefore,
-                        tolAfter: self.chaseTolAfter,
-                        exact: self.chaseRequiresExact
-                    )
+                if self.chaseRequiresExact {
+                    if abs(nextSec - self.lastActualPlayerSec) > 0.008 || !requestedExact {
+                        self.performSeek(
+                            to: self.chaseTime,
+                            tolBefore: .zero,
+                            tolAfter: .zero,
+                            exact: true
+                        )
+                    } else {
+                        self.isSeekInProgress = false
+                    }
+                } else if self.chaseIsInertia {
+                    // 使用最新的 lastActualPlayerSec 重新计算方向保护与非对称容差，避免陈旧容差导致反向回跳乒乓
+                    if let tols = self.computeScrubTolerances(targetSec: nextSec, isInertia: true) {
+                        self.performSeek(
+                            to: self.chaseTime,
+                            tolBefore: CMTime(seconds: tols.tolBefore, preferredTimescale: 600),
+                            tolAfter: CMTime(seconds: tols.tolAfter, preferredTimescale: 600),
+                            exact: false
+                        )
+                    } else {
+                        self.isSeekInProgress = false
+                    }
                 } else {
-                    self.isSeekInProgress = false
+                    let movedEnough = abs(nextSec - requestedSec) >= 0.005
+                        && abs(nextSec - self.lastActualPlayerSec) > 0.02
+                    if movedEnough {
+                        self.performSeek(
+                            to: self.chaseTime,
+                            tolBefore: self.chaseTolBefore,
+                            tolAfter: self.chaseTolAfter,
+                            exact: false
+                        )
+                    } else {
+                        self.isSeekInProgress = false
+                    }
                 }
             }
         }
@@ -930,7 +958,111 @@ final class EditorViewModel: ObservableObject {
         case right
     }
 
+    /// 一键区间标删：
+    /// - 首次点击：记录当前播放头位置为起点，滑动轨道时实时高亮待删区间
+    /// - 再次点击：自动将 [起点, 终点] 区间切分并标记为待删（支持正反向滑动、跨多段切分、自动合并相邻连续待删段，且一步可撤销）
+    func toggleRangeMark() {
+        if let anchor = markRangeAnchor {
+            markRangeAnchor = nil
+            let startTl = max(0, min(anchor, currentTime))
+            let endTl = min(totalDuration, max(anchor, currentTime))
+            guard endTl - startTl >= 0.15 else {
+                lightHaptic.impactOccurred()
+                toast("已取消标记（区间过短）")
+                return
+            }
+            applyMarkDeleteRange(startTl: startTl, endTl: endTl)
+        } else {
+            markRangeAnchor = currentTime
+            mediumHaptic.impactOccurred()
+            toast("已设标记起点 \(ClipFlowTheme.fmtShort(currentTime))，滑动后再次点击结束标记")
+        }
+    }
+
+    func cancelRangeMark() {
+        guard markRangeAnchor != nil else { return }
+        markRangeAnchor = nil
+        lightHaptic.impactOccurred()
+        toast("已取消区间标记")
+    }
+
+    private func applyMarkDeleteRange(startTl: Double, endTl: Double) {
+        let minSliver = 0.15
+        var splitClips: [ClipSegment] = []
+        var acc = 0.0
+
+        for clip in clips {
+            let dur = clip.duration
+            let cStart = acc
+            let cEnd = acc + dur
+            acc = cEnd
+
+            if cEnd <= startTl + 0.001 || cStart >= endTl - 0.001 {
+                splitClips.append(clip)
+                continue
+            }
+
+            let leftDur = max(cStart, startTl) - cStart
+            let rightDur = cEnd - min(cEnd, endTl)
+
+            let midStart = ((clip.srcStart + (leftDur < minSliver ? 0 : leftDur)) * 100).rounded() / 100
+            let midEnd = ((clip.srcEnd - (rightDur < minSliver ? 0 : rightDur)) * 100).rounded() / 100
+
+            if midStart - clip.srcStart >= minSliver {
+                splitClips.append(ClipSegment(
+                    id: clip.id,
+                    srcStart: clip.srcStart,
+                    srcEnd: midStart,
+                    markedDelete: clip.markedDelete,
+                    tag: ""
+                ))
+            }
+
+            if midEnd - midStart >= 0.1 {
+                splitClips.append(ClipSegment(
+                    id: ClipSegment.newID(),
+                    srcStart: midStart,
+                    srcEnd: midEnd,
+                    markedDelete: true,
+                    tag: ""
+                ))
+            }
+
+            if clip.srcEnd - midEnd >= minSliver {
+                splitClips.append(ClipSegment(
+                    id: ClipSegment.newID(),
+                    srcStart: midEnd,
+                    srcEnd: clip.srcEnd,
+                    markedDelete: clip.markedDelete,
+                    tag: ""
+                ))
+            }
+        }
+
+        // 合并相邻连续的「已标记删除」片段
+        var merged: [ClipSegment] = []
+        for seg in splitClips {
+            if var last = merged.last,
+               last.markedDelete && seg.markedDelete && abs(last.srcEnd - seg.srcStart) < 0.05 {
+                last.srcEnd = seg.srcEnd
+                last.tag = ""
+                merged[merged.count - 1] = last
+            } else {
+                merged.append(seg)
+            }
+        }
+
+        guard !merged.isEmpty else { return }
+        pushHistory()
+        clips = merged
+        currentTime = min(currentTime, totalDuration)
+        cutFlashToken += 1
+        notifyHaptic.notificationOccurred(.success)
+        toast("已标删区间 \(ClipFlowTheme.fmtShort(startTl)) – \(ClipFlowTheme.fmtShort(endTl))（\(String(format: "%.1fs", endTl - startTl))）")
+    }
+
     func splitAtPlayhead(markSide: MarkSide? = nil) {
+        markRangeAnchor = nil
         guard let res = currentResolution else { return }
         if res.localOffset < 0.4 || res.duration - res.localOffset < 0.4 {
             toast("请将播放头搓离片段边界 0.4s 再切割")
@@ -972,6 +1104,7 @@ final class EditorViewModel: ObservableObject {
 
     func mergeAdjacentClips(at index: Int) {
         guard index >= 0 && index < clips.count - 1 else { return }
+        markRangeAnchor = nil
         pushHistory()
         clips[index].srcEnd = clips[index + 1].srcEnd
         clips[index].markedDelete = clips[index].markedDelete && clips[index + 1].markedDelete
@@ -1040,6 +1173,7 @@ final class EditorViewModel: ObservableObject {
         }
 
         guard !newClips.isEmpty else { return }
+        markRangeAnchor = nil
         pushHistory()
         clips = newClips
         currentTime = min(currentTime, totalDuration)
@@ -1069,6 +1203,37 @@ final class EditorViewModel: ObservableObject {
         toast("已清空所有标删标记")
     }
 
+    func resetAllCuts() {
+        guard hasAnyCuts else {
+            toast("当前没有可撤销的切割点")
+            return
+        }
+        let keepSrc = currentResolution?.srcTime ?? 0
+        pushHistory()
+        clips = [
+            ClipSegment(
+                id: ClipSegment.newID(),
+                srcStart: 0,
+                srcEnd: sourceDuration,
+                markedDelete: false,
+                tag: ""
+            )
+        ]
+        currentTime = min(keepSrc, totalDuration)
+        seekExactNow()
+        mediumHaptic.impactOccurred()
+        toast("已撤销所有切割点，恢复完整原片")
+    }
+
+    func exportKeptDirect() {
+        guard keptCount > 0 else {
+            toast("至少需要保留 1 个片段")
+            return
+        }
+        showBatchModal = true
+        startExport()
+    }
+
     func executeBatchDelete() {
         let delClips = clips.filter { $0.markedDelete }
         let keptClips = clips.filter { !$0.markedDelete }
@@ -1082,6 +1247,7 @@ final class EditorViewModel: ObservableObject {
             return
         }
         let delDur = delClips.reduce(0.0) { $0 + $1.duration }
+        markRangeAnchor = nil
         pushHistory()
         clips = keptClips
         currentTime = min(currentTime, totalDuration)

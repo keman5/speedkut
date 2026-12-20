@@ -159,11 +159,6 @@
 			attributes = {
 				BuildIndependentTargetsInParallel = YES;
 				LastUpgradeCheck = 1600;
-				TargetAttributes = {
-					C52E04DF7642332E596A7D9B = {
-						ProvisioningStyle = Automatic;
-					};
-				};
 			};
 			buildConfigurationList = 541B3DA1A489551F99944777 /* Build configuration list for PBXProject "SpeedCut" */;
 			developmentRegion = en;
@@ -227,8 +222,9 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
-				CODE_SIGN_STYLE = Automatic;
-				DEVELOPMENT_TEAM = B3ZTS6G82B;
+				CODE_SIGN_STYLE = Manual;
+				DEVELOPMENT_TEAM = "";
+				"DEVELOPMENT_TEAM[sdk=iphoneos*]" = B3ZTS6G82B;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = SpeedCut/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -237,6 +233,8 @@
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.speedcut.clipflow;
 				PRODUCT_NAME = SpeedCut;
+				PROVISIONING_PROFILE_SPECIFIER = "";
+				"PROVISIONING_PROFILE_SPECIFIER[sdk=iphoneos*]" = "AuvPlayer Sen Reference 7plus 20261027";
 				SDKROOT = iphoneos;
 				SWIFT_EMIT_LOC_STRINGS = NO;
 				TARGETED_DEVICE_FAMILY = "1,2";
@@ -373,8 +371,9 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
-				CODE_SIGN_STYLE = Automatic;
-				DEVELOPMENT_TEAM = B3ZTS6G82B;
+				CODE_SIGN_STYLE = Manual;
+				DEVELOPMENT_TEAM = "";
+				"DEVELOPMENT_TEAM[sdk=iphoneos*]" = B3ZTS6G82B;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = SpeedCut/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -383,6 +382,8 @@
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.speedcut.clipflow;
 				PRODUCT_NAME = SpeedCut;
+				PROVISIONING_PROFILE_SPECIFIER = "";
+				"PROVISIONING_PROFILE_SPECIFIER[sdk=iphoneos*]" = "AuvPlayer Sen Reference 7plus 20261027";
 				SDKROOT = iphoneos;
 				SWIFT_EMIT_LOC_STRINGS = NO;
 				TARGETED_DEVICE_FAMILY = "1,2";

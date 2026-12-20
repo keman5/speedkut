@@ -156,8 +156,6 @@ struct PreviewStageView: View {
     }
 
     private var analysisStatusText: String {
-        if vm.isAnalyzingThumbs && vm.isAnalyzingWave { return "解析缩略图与波形…" }
-        if vm.isAnalyzingThumbs { return "解析缩略图…" }
         return "解析波形…"
     }
 }

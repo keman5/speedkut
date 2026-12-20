@@ -112,6 +112,9 @@ struct BatchOperationsSheet: View {
 
                 quickBtn("反选标记") { vm.invertAllMarks() }
                 quickBtn("清空标记") { vm.clearAllMarks() }
+                quickBtn("撤销全切") { vm.resetAllCuts() }
+                    .disabled(!vm.hasAnyCuts)
+                    .opacity(vm.hasAnyCuts ? 1.0 : 0.35)
 
                 Spacer()
                 Text("点击条目跳转预览")

@@ -53,12 +53,12 @@ struct EditorRootView: View {
                         portraitSubBar
                     }
 
-                    // 底部 100% 全宽一体化轨道
+                    // 底部 100% 全宽一体化轨道（操作条位于最底部，方便单手大拇指操作）
                     VStack(spacing: 0) {
-                        TrackToolbarView(vm: vm, isLandscape: isLandscape)
                         TimelineTrackView(vm: vm, clock: vm.clock)
+                        TrackToolbarView(vm: vm, isLandscape: isLandscape)
                     }
-                    .frame(height: isLandscape ? 152 : 204)
+                    .frame(height: isLandscape ? 162 : 228)
                     .background(ClipFlowTheme.bgTrack)
                     .overlay(alignment: .top) {
                         Rectangle()

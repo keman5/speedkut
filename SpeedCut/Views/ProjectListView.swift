@@ -17,7 +17,6 @@ struct ProjectListView: View {
     @State private var showRenameAlert = false
 
     @State private var deletingProject: VideoProject?
-    @State private var showDeleteConfirm = false
 
     @State private var errorMessage: String?
     @State private var showErrorAlert = false
@@ -89,23 +88,6 @@ struct ProjectListView: View {
                 }
                 renamingProject = nil
             }
-        }
-        .confirmationDialog(
-            "确定删除该项目？",
-            isPresented: $showDeleteConfirm,
-            titleVisibility: .visible
-        ) {
-            Button("删除", role: .destructive) {
-                if let p = deletingProject {
-                    store.delete(p.id)
-                }
-                deletingProject = nil
-            }
-            Button("取消", role: .cancel) {
-                deletingProject = nil
-            }
-        } message: {
-            Text("删除后无法恢复（不影响系统相册原视频）")
         }
         .alert("导入失败", isPresented: $showErrorAlert) {
             Button("知道了", role: .cancel) {}
@@ -222,16 +204,36 @@ struct ProjectListView: View {
                         guard exists else { return }
                         editingProject = project
                     }
+                    .confirmationDialog(
+                        "确定删除「\(project.title)」？",
+                        isPresented: Binding(
+                            get: { deletingProject?.id == project.id },
+                            set: { if !$0 && deletingProject?.id == project.id { deletingProject = nil } }
+                        ),
+                        titleVisibility: .visible
+                    ) {
+                        Button("删除", role: .destructive) {
+                            deletingProject = nil
+                            withAnimation {
+                                store.delete(project.id)
+                            }
+                        }
+                        Button("取消", role: .cancel) {
+                            deletingProject = nil
+                        }
+                    } message: {
+                        Text("删除后无法恢复（不影响系统相册原视频）")
+                    }
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
                     .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
-                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                        Button(role: .destructive) {
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        Button {
                             deletingProject = project
-                            showDeleteConfirm = true
                         } label: {
                             Label("删除", systemImage: "trash")
                         }
+                        .tint(ClipFlowTheme.iosRed)
                     }
                     .contextMenu {
                         Button {
@@ -243,7 +245,6 @@ struct ProjectListView: View {
                         }
                         Button(role: .destructive) {
                             deletingProject = project
-                            showDeleteConfirm = true
                         } label: {
                             Label("删除", systemImage: "trash")
                         }

@@ -59,6 +59,11 @@ struct HeaderBarView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 7))
                 }
                 .fixedSize()
+
+                iconButton(systemName: "arrow.counterclockwise", disabled: !vm.hasAnyCuts) {
+                    vm.resetAllCuts()
+                }
+                .accessibilityLabel("撤销所有切割点")
             }
 
             Spacer(minLength: 4)

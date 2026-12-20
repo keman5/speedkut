@@ -7,20 +7,34 @@ struct TrackToolbarView: View {
     var body: some View {
         Group {
             if isLandscape {
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     leftControls
+                    Spacer(minLength: 4)
+                    rangeMarkButton
                     Spacer(minLength: 4)
                     rightControls
                 }
                 .padding(.horizontal, 10)
-                .frame(height: 38)
+                .frame(height: 42)
             } else {
                 VStack(spacing: 6) {
-                    HStack {
-                        leftControls
-                    }
                     HStack(spacing: 6) {
-                        rightControls
+                        leftControls
+                        Spacer(minLength: 0)
+                        exportButton
+                    }
+                    HStack(spacing: 4) {
+                        compactButton(title: "◀切左") {
+                            vm.splitAtPlayhead(markSide: .left)
+                        }
+                        markCurrentButton(shortTitle: true)
+                        Spacer(minLength: 4)
+                        rangeMarkButton
+                        Spacer(minLength: 4)
+                        cutButton
+                        compactButton(title: "切右▶") {
+                            vm.splitAtPlayhead(markSide: .right)
+                        }
                     }
                 }
                 .padding(.horizontal, 10)
@@ -28,11 +42,46 @@ struct TrackToolbarView: View {
             }
         }
         .background(ClipFlowTheme.bgSurface)
-        .overlay(alignment: .bottom) {
+        .overlay(alignment: .top) {
             Rectangle()
                 .fill(ClipFlowTheme.borderSubtle)
                 .frame(height: 1)
         }
+    }
+
+    // MARK: - 居中核心按钮：一键区间标记 / 结束标记
+
+    private var rangeMarkButton: some View {
+        let isMarking = vm.isMarkingRange
+        return Button {
+            vm.toggleRangeMark()
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: isMarking ? "stop.circle.fill" : "flag.fill")
+                    .font(.system(size: 12, weight: .bold))
+                Text(isMarking ? "结束标记" : "标记")
+                    .font(.system(size: 12.5, weight: isMarking ? .heavy : .bold))
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, isLandscape ? 16 : 14)
+            .frame(height: isLandscape ? 32 : 34)
+            .background(
+                Group {
+                    if isMarking {
+                        ClipFlowTheme.iosRed
+                    } else {
+                        ClipFlowTheme.deleteGradient
+                    }
+                }
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .stroke(isMarking ? Color.white : Color.clear, lineWidth: 1.5)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .shadow(color: ClipFlowTheme.iosRed.opacity(isMarking ? 0.65 : 0.42), radius: 8, y: 2)
+        }
+        .fixedSize()
     }
 
     private var leftControls: some View {
@@ -74,7 +123,7 @@ struct TrackToolbarView: View {
                     step: 0.1
                 )
                 .tint(ClipFlowTheme.iosBlue)
-                .frame(width: isLandscape ? 78 : 110)
+                .frame(width: isLandscape ? 72 : 96)
             }
             .padding(.horizontal, 8)
             .frame(height: 25)
@@ -84,69 +133,92 @@ struct TrackToolbarView: View {
                     .stroke(ClipFlowTheme.borderSubtle, lineWidth: 1)
             )
             .clipShape(RoundedRectangle(cornerRadius: 7))
-
-            if !isLandscape {
-                Spacer(minLength: 0)
-            }
         }
     }
 
     private var rightControls: some View {
-        let isMarkedDelete = vm.activeClipMarkedDelete
-
-        return HStack(spacing: 6) {
-            compactButton(title: "◀ 切并标删左") {
+        HStack(spacing: 5) {
+            compactButton(title: "◀切左") {
                 vm.splitAtPlayhead(markSide: .left)
             }
-            compactButton(title: "切并标删右 ▶") {
+            compactButton(title: "切右▶") {
                 vm.splitAtPlayhead(markSide: .right)
             }
-
-            if !isLandscape {
-                Spacer(minLength: 0)
-            }
-
-            // 标记删除 / 取消标删
-            Button {
-                vm.toggleCurrentMarkDelete()
-            } label: {
-                HStack(spacing: 3) {
-                    Image(systemName: isMarkedDelete ? "arrow.uturn.left" : "trash")
-                        .font(.system(size: 10, weight: .bold))
-                    Text(isMarkedDelete ? "取消标删" : "标记删除")
-                        .font(.system(size: 11, weight: .bold))
-                }
-                .foregroundStyle(isMarkedDelete ? ClipFlowTheme.iosGreen : ClipFlowTheme.iosRed)
-                .padding(.horizontal, 9)
-                .frame(height: 26)
-                .background((isMarkedDelete ? ClipFlowTheme.iosGreen : ClipFlowTheme.iosRed).opacity(0.16))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 7)
-                        .stroke((isMarkedDelete ? ClipFlowTheme.iosGreen : ClipFlowTheme.iosRed).opacity(0.55), lineWidth: 1)
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 7))
-            }
-            .fixedSize()
-
-            // 主按钮：荧光橙 切割
-            Button {
-                vm.splitAtPlayhead(markSide: nil)
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "scissors")
-                        .font(.system(size: 12, weight: .bold))
-                    Text("切割")
-                        .font(.system(size: 12, weight: .heavy))
-                }
-                .foregroundStyle(.white)
-                .padding(.horizontal, 13)
-                .frame(height: 28)
-                .background(ClipFlowTheme.cutGradient)
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-                .shadow(color: ClipFlowTheme.accentOrange.opacity(0.45), radius: 8, y: 2)
-            }
-            .fixedSize()
+            markCurrentButton(shortTitle: true)
+            cutButton
+            exportButton
         }
+    }
+
+    private func markCurrentButton(shortTitle: Bool) -> some View {
+        let isMarkedDelete = vm.activeClipMarkedDelete
+        let labelText = isMarkedDelete
+            ? (shortTitle ? "取消" : "取消标删")
+            : (shortTitle ? "标删" : "标记删除")
+
+        return Button {
+            vm.toggleCurrentMarkDelete()
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: isMarkedDelete ? "arrow.uturn.left" : "trash")
+                    .font(.system(size: 10, weight: .bold))
+                Text(labelText)
+                    .font(.system(size: 10.5, weight: .bold))
+            }
+            .foregroundStyle(isMarkedDelete ? ClipFlowTheme.iosGreen : ClipFlowTheme.iosRed)
+            .padding(.horizontal, 7)
+            .frame(height: 26)
+            .background((isMarkedDelete ? ClipFlowTheme.iosGreen : ClipFlowTheme.iosRed).opacity(0.16))
+            .overlay(
+                RoundedRectangle(cornerRadius: 7)
+                    .stroke((isMarkedDelete ? ClipFlowTheme.iosGreen : ClipFlowTheme.iosRed).opacity(0.55), lineWidth: 1)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 7))
+        }
+        .fixedSize()
+    }
+
+    private var cutButton: some View {
+        Button {
+            vm.splitAtPlayhead(markSide: nil)
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: "scissors")
+                    .font(.system(size: 11, weight: .bold))
+                Text("切割")
+                    .font(.system(size: 11.5, weight: .heavy))
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, isLandscape ? 10 : 9)
+            .frame(height: 28)
+            .background(ClipFlowTheme.cutGradient)
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .shadow(color: ClipFlowTheme.accentOrange.opacity(0.45), radius: 8, y: 2)
+        }
+        .fixedSize()
+    }
+
+    private var exportButton: some View {
+        let disabled = vm.keptCount == 0
+        return Button {
+            vm.exportKeptDirect()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "square.and.arrow.up")
+                    .font(.system(size: 11, weight: .bold))
+                Text("导出")
+                    .font(.system(size: 11.5, weight: .bold))
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 10)
+            .frame(height: isLandscape ? 28 : 26)
+            .background(ClipFlowTheme.batchGradient)
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .shadow(color: ClipFlowTheme.iosBlue.opacity(0.38), radius: 6, y: 2)
+        }
+        .disabled(disabled)
+        .opacity(disabled ? 0.35 : 1.0)
+        .fixedSize()
     }
 
     private func stepButton(systemName: String, action: @escaping () -> Void) -> some View {
@@ -169,7 +241,7 @@ struct TrackToolbarView: View {
             Text(title)
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(ClipFlowTheme.textSecondary)
-                .padding(.horizontal, 7)
+                .padding(.horizontal, 6)
                 .frame(height: 26)
                 .background(ClipFlowTheme.bgCard)
                 .overlay(
