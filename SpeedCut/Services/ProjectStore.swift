@@ -340,6 +340,14 @@ final class ProjectStore: ObservableObject {
         saveIndex()
     }
 
+    func toggleCompleted(_ id: UUID) {
+        guard let idx = projects.firstIndex(where: { $0.id == id }) else { return }
+        projects[idx].isCompleted = !projects[idx].completed
+        let updated = projects[idx]
+        savedProjectsByFile[updated.videoFileName] = updated
+        saveIndex()
+    }
+
     func delete(_ id: UUID) {
         guard let idx = projects.firstIndex(where: { $0.id == id }) else { return }
         let project = projects.remove(at: idx)

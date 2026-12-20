@@ -362,6 +362,16 @@ struct ProjectListView: View {
                             }
                             .contextMenu {
                                 Button {
+                                    withAnimation(.easeOut(duration: 0.16)) {
+                                        store.toggleCompleted(project.id)
+                                    }
+                                } label: {
+                                    Label(
+                                        L10n.t(project.completed ? "list.action.unmark_completed" : "list.action.mark_completed"),
+                                        systemImage: project.completed ? "checkmark.circle" : "checkmark.circle.fill"
+                                    )
+                                }
+                                Button {
                                     renamingProject = project
                                     renameText = project.title
                                     showRenameAlert = true
@@ -424,6 +434,16 @@ struct ProjectListView: View {
                             }
                             .contextMenu {
                                 Button {
+                                    withAnimation(.easeOut(duration: 0.16)) {
+                                        store.toggleCompleted(project.id)
+                                    }
+                                } label: {
+                                    Label(
+                                        L10n.t(project.completed ? "list.action.unmark_completed" : "list.action.mark_completed"),
+                                        systemImage: project.completed ? "checkmark.circle" : "checkmark.circle.fill"
+                                    )
+                                }
+                                Button {
                                     renamingProject = project
                                     renameText = project.title
                                     showRenameAlert = true
@@ -456,6 +476,23 @@ struct ProjectListView: View {
                     .frame(width: 112, height: 63)
                     .background(ClipFlowTheme.bgSurface)
                     .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .overlay(alignment: .topLeading) {
+                        if project.completed {
+                            HStack(spacing: 2.5) {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.system(size: 8.5, weight: .bold))
+                                Text(L10n.t("list.card.completed"))
+                                    .font(.system(size: 8.5, weight: .bold))
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(ClipFlowTheme.iosGreen.opacity(0.92))
+                            .clipShape(Capsule())
+                            .shadow(color: .black.opacity(0.45), radius: 3, y: 1)
+                            .padding(4)
+                        }
+                    }
 
                 Text(ClipFlowTheme.fmtShort(project.duration))
                     .font(ClipFlowTheme.mono(9, weight: .bold))
@@ -603,6 +640,23 @@ private struct GridProjectCardView: View {
                     }
                 }
                 .clipped()
+                .overlay(alignment: .topLeading) {
+                    if project.completed {
+                        HStack(spacing: 3) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 9.5, weight: .bold))
+                            Text(L10n.t("list.card.completed"))
+                                .font(.system(size: 9.5, weight: .bold))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2.5)
+                        .background(ClipFlowTheme.iosGreen.opacity(0.92))
+                        .clipShape(Capsule())
+                        .shadow(color: .black.opacity(0.45), radius: 3, y: 1)
+                        .padding(6)
+                    }
+                }
                 .overlay(alignment: .topTrailing) {
                     if exists && project.markedCount > 0 {
                         Text(L10n.f("list.card.marked", project.markedCount))

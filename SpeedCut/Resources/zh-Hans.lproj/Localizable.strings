@@ -27,8 +27,11 @@
 "list.delete.confirm.message" = "将同时删除所选文件夹中的原视频文件，且无法恢复。";
 "list.card.stats" = "%d 段 · 保留 %@";
 "list.card.marked" = "待删 %d";
+"list.card.completed" = "已完成";
 "list.card.missing" = "文件丢失";
 "list.card.edited" = "%@编辑";
+"list.action.mark_completed" = "标记为已完成";
+"list.action.unmark_completed" = "取消完成标记";
 "list.importing" = "正在导入…";
 "list.importing.progress" = "正在导入 %d/%d…";
 

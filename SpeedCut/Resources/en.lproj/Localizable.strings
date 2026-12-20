@@ -27,8 +27,11 @@
 "list.delete.confirm.message" = "This will permanently delete the original video file from the selected folder.";
 "list.card.stats" = "%d clips · Keep %@";
 "list.card.marked" = "Del %d";
+"list.card.completed" = "Done";
 "list.card.missing" = "File Missing";
 "list.card.edited" = "Edited %@";
+"list.action.mark_completed" = "Mark as Completed";
+"list.action.unmark_completed" = "Remove Completed Mark";
 "list.importing" = "Importing…";
 "list.importing.progress" = "Importing %d/%d…";
 
