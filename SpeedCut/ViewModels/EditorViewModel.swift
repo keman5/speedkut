@@ -43,6 +43,7 @@ final class EditorViewModel: ObservableObject {
 
     // 媒体状态
     let asset: AVURLAsset
+    private let scrubAudio: ScrubAudioEngine
     @Published var waveform: [Float] = []
     @Published var videoAspectRatio: CGFloat = 16.0 / 9.0
     @Published var isAnalyzingWave: Bool = false
@@ -113,7 +114,6 @@ final class EditorViewModel: ObservableObject {
     private var zoomHudWorkItem: DispatchWorkItem?
     private var settleWorkItem: DispatchWorkItem?
     private var exportTask: Task<Void, Never>?
-    private var audioTracksDisabledForScrub: Bool = false
 
     private var lastActualPlayerSec: Double = 0
     private var lastRequestedSeekSec: Double = -1
@@ -170,6 +170,7 @@ final class EditorViewModel: ObservableObject {
             options: [AVURLAssetPreferPreciseDurationAndTimingKey: false]
         )
         self.asset = sharedAsset
+        self.scrubAudio = ScrubAudioEngine(asset: sharedAsset)
 
         self.player.automaticallyWaitsToMinimizeStalling = false
         self.player.actionAtItemEnd = .pause
@@ -248,6 +249,11 @@ final class EditorViewModel: ObservableObject {
             self.videoAspectRatio = ratio
         }
 
+        // 异步预加载实时搓轨音轨（不阻塞界面）
+        Task { [scrubAudio] in
+            await scrubAudio.prepare()
+        }
+
         isAnalyzingWave = true
         loadWaveTask?.cancel()
         loadWaveTask = Task.detached(priority: .utility) { [weak self] in
@@ -316,6 +322,7 @@ final class EditorViewModel: ObservableObject {
         isSeekInProgress = false
         chaseTime = .invalid
         seekGeneration &+= 1
+        scrubAudio.teardown()
         player.pause()
         player.replaceCurrentItem(with: nil)
     }
@@ -475,27 +482,12 @@ final class EditorViewModel: ObservableObject {
         }
     }
 
-    // MARK: - 音频轨道开关（搓轨期间关闭音轨解码，避免 2 小时大文件音轨样本表检索与 AAC 预热延迟）
-
-    private func setAudioTracksEnabled(_ enabled: Bool) {
-        let targetDisabled = !enabled
-        guard audioTracksDisabledForScrub != targetDisabled else { return }
-        audioTracksDisabledForScrub = targetDisabled
-        player.isMuted = targetDisabled
-        if let item = player.currentItem {
-            for track in item.tracks {
-                if track.assetTrack?.mediaType == .audio {
-                    track.isEnabled = enabled
-                }
-            }
-        }
-    }
-
-    // MARK: - 播放与搓轨（以 AVPlayer 时钟驱动）
+    // MARK: - 播放与搓轨（以 AVPlayer 时钟驱动，搓轨时同步通过 ScrubAudioEngine 输出音频）
 
     func togglePlay() {
         InteractionGate.shared.markActive(duration: 0.5)
         settleWorkItem?.cancel()
+        scrubAudio.stop()
         inertiaVelocityPx = 0
         if isPlaying {
             pause()
@@ -517,7 +509,8 @@ final class EditorViewModel: ObservableObject {
             }
         }
 
-        setAudioTracksEnabled(true)
+        player.isMuted = false
+        scrubAudio.stop()
         isCoastingInertia = false
         isPlaying = true
         seekExactNow()
@@ -527,6 +520,7 @@ final class EditorViewModel: ObservableObject {
 
     func pause() {
         inertiaSeekDirection = 0
+        scrubAudio.stop()
         if isPlaying {
             isPlaying = false
             player.pause()
@@ -540,12 +534,16 @@ final class EditorViewModel: ObservableObject {
     func step(by delta: Double) {
         InteractionGate.shared.markActive()
         settleWorkItem?.cancel()
-        pause()
+        if isPlaying { pause() }
+        scrubAudio.stop()
         inertiaVelocityPx = 0
         isCoastingInertia = false
         inertiaSeekDirection = 0
         currentTime = max(0, min(totalDuration, currentTime + delta))
         seekExactNow()
+        if let srcSec = currentResolution?.srcTime {
+            scrubAudio.playSingleGrain(at: srcSec)
+        }
         haptics.light()
     }
 
@@ -573,6 +571,7 @@ final class EditorViewModel: ObservableObject {
     /// 滑行中轻点轨道刹车并精确落帧（不误触发片段标删）
     func brakeAndSettle() {
         settleWorkItem?.cancel()
+        scrubAudio.scheduleStop()
         capturedCoastingVelocityPx = 0
         inertiaVelocityPx = 0
         isCoastingInertia = false
@@ -585,8 +584,7 @@ final class EditorViewModel: ObservableObject {
     func beginScrub(initialDx: Double) {
         InteractionGate.shared.markActive()
         settleWorkItem?.cancel()
-        pause()
-        setAudioTracksEnabled(false)
+        if isPlaying { pause() }
         hasBumpedStageThisSwipe = false
 
         let dir: Double = initialDx >= 0 ? 1.0 : -1.0
@@ -609,8 +607,7 @@ final class EditorViewModel: ObservableObject {
         total: Double
     ) {
         InteractionGate.shared.markActive()
-        pause()
-        setAudioTracksEnabled(false)
+        if isPlaying { pause() }
         inertiaVelocityPx = 0
         isCoastingInertia = false
         inertiaSeekDirection = 0
@@ -643,6 +640,9 @@ final class EditorViewModel: ObservableObject {
 
         currentTime = max(0, min(total, currentTime - (effectiveStepPx / max(1, trackW)) * total))
         seekForScrub()
+        if let srcSec = currentResolution?.srcTime {
+            scrubAudio.scrub(to: srcSec)
+        }
         scheduleFingerHoldSettle()
     }
 
@@ -650,6 +650,7 @@ final class EditorViewModel: ObservableObject {
         settleWorkItem?.cancel()
         // 松手且无惯性滑行时，合并或触发最终精确落帧（不强行打断即将完成的在途帧）
         if !isCoastingInertia {
+            scrubAudio.scheduleStop()
             requestExactSettleCoalesced()
         }
     }
@@ -735,7 +736,6 @@ final class EditorViewModel: ObservableObject {
 
         if !isPlaying && abs(inertiaVelocityPx) > 0.55 {
             InteractionGate.shared.markActive()
-            setAudioTracksEnabled(false)
             let stepPx = inertiaVelocityPx * frames60
             let nextTime = max(0, min(total, currentTime - (stepPx / tw) * total))
             currentTime = nextTime
@@ -746,12 +746,16 @@ final class EditorViewModel: ObservableObject {
             inertiaVelocityPx *= pow(frictionPer60Hz, frames60)
             inertiaSeekDirection = inertiaVelocityPx < 0 ? 1 : -1
             seekForScrub(isInertia: true)
+            if let srcSec = currentResolution?.srcTime {
+                scrubAudio.scrub(to: srcSec)
+            }
 
             if (nextTime <= 0.0001 && inertiaVelocityPx > 0) || (nextTime >= total - 0.0001 && inertiaVelocityPx < 0) {
                 inertiaVelocityPx = 0
                 isCoastingInertia = false
                 inertiaSeekDirection = 0
                 flywheelStage = 0
+                scrubAudio.scheduleStop()
                 requestExactSettleCoalesced()
             }
             return
@@ -760,6 +764,7 @@ final class EditorViewModel: ObservableObject {
             isCoastingInertia = false
             inertiaSeekDirection = 0
             flywheelStage = 0
+            scrubAudio.scheduleStop()
             requestExactSettleCoalesced()
             return
         }

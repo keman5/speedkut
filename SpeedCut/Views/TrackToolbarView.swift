@@ -3,6 +3,9 @@ import SwiftUI
 struct TrackToolbarView: View {
     @ObservedObject var vm: EditorViewModel
     let isLandscape: Bool
+    #if os(macOS)
+    @ObservedObject private var shortcutStore = ShortcutStore.shared
+    #endif
 
     var body: some View {
         Group {
@@ -47,6 +50,7 @@ struct TrackToolbarView: View {
                 .fill(ClipFlowTheme.borderSubtle)
                 .frame(height: 1)
         }
+        .focusEffectDisabled()
     }
 
     // MARK: - 居中核心按钮：一键区间标记 / 结束标记
@@ -61,6 +65,9 @@ struct TrackToolbarView: View {
                     .font(.system(size: 12, weight: .bold))
                 Text(isMarking ? L10n.t("toolbar.range_mark.end") : L10n.t("toolbar.range_mark.start"))
                     .font(.system(size: 12.5, weight: isMarking ? .heavy : .bold))
+                #if os(macOS)
+                keycapBadge(shortcutStore.key(for: .rangeMark).displayLabel, inverted: true)
+                #endif
             }
             .foregroundStyle(.white)
             .padding(.horizontal, isLandscape ? 16 : 14)
@@ -83,6 +90,9 @@ struct TrackToolbarView: View {
         }
         .buttonStyle(.plain)
         .fixedSize()
+        #if os(macOS)
+        .help("\(L10n.t("shortcut.action.range_mark")) (\(shortcutStore.key(for: .rangeMark).displayLabel))")
+        #endif
     }
 
     private var leftControls: some View {
@@ -100,14 +110,23 @@ struct TrackToolbarView: View {
                     .clipShape(Circle())
             }
             .buttonStyle(.plain)
+            #if os(macOS)
+            .help("\(L10n.t("shortcut.action.play_pause")) (\(shortcutStore.key(for: .playPause).displayLabel))")
+            #endif
 
             // 后退 / 前进微调 ±0.1s
             stepButton(systemName: "chevron.left") {
                 vm.step(by: -0.1)
             }
+            #if os(macOS)
+            .help("\(L10n.t("shortcut.action.step_back")) (\(shortcutStore.key(for: .stepBack).displayLabel))")
+            #endif
             stepButton(systemName: "chevron.right") {
                 vm.step(by: 0.1)
             }
+            #if os(macOS)
+            .help("\(L10n.t("shortcut.action.step_forward")) (\(shortcutStore.key(for: .stepForward).displayLabel))")
+            #endif
 
             // 无级缩放控制条 (0.5x - 8.0x)
             HStack(spacing: 6) {
@@ -143,9 +162,15 @@ struct TrackToolbarView: View {
             compactButton(title: L10n.t("toolbar.cut_left")) {
                 vm.splitAtPlayhead(markSide: .left)
             }
+            #if os(macOS)
+            .help("\(L10n.t("shortcut.action.cut_left")) (\(shortcutStore.key(for: .cutMarkLeft).displayLabel))")
+            #endif
             compactButton(title: L10n.t("toolbar.cut_right")) {
                 vm.splitAtPlayhead(markSide: .right)
             }
+            #if os(macOS)
+            .help("\(L10n.t("shortcut.action.cut_right")) (\(shortcutStore.key(for: .cutMarkRight).displayLabel))")
+            #endif
             markCurrentButton(shortTitle: true)
             cutButton
             exportButton
@@ -166,6 +191,9 @@ struct TrackToolbarView: View {
                     .font(.system(size: 10, weight: .bold))
                 Text(labelText)
                     .font(.system(size: 10.5, weight: .bold))
+                #if os(macOS)
+                keycapBadge(shortcutStore.key(for: .toggleMark).displayLabel, inverted: false)
+                #endif
             }
             .foregroundStyle(isMarkedDelete ? ClipFlowTheme.iosGreen : ClipFlowTheme.iosRed)
             .padding(.horizontal, 7)
@@ -179,6 +207,9 @@ struct TrackToolbarView: View {
         }
         .buttonStyle(.plain)
         .fixedSize()
+        #if os(macOS)
+        .help("\(L10n.t("shortcut.action.toggle_mark")) (\(shortcutStore.key(for: .toggleMark).displayLabel))")
+        #endif
     }
 
     private var cutButton: some View {
@@ -190,6 +221,9 @@ struct TrackToolbarView: View {
                     .font(.system(size: 11, weight: .bold))
                 Text(L10n.t("toolbar.cut"))
                     .font(.system(size: 11.5, weight: .heavy))
+                #if os(macOS)
+                keycapBadge(shortcutStore.key(for: .cut).displayLabel, inverted: true)
+                #endif
             }
             .foregroundStyle(.white)
             .padding(.horizontal, isLandscape ? 10 : 9)
@@ -200,6 +234,9 @@ struct TrackToolbarView: View {
         }
         .buttonStyle(.plain)
         .fixedSize()
+        #if os(macOS)
+        .help("\(L10n.t("shortcut.action.cut")) (\(shortcutStore.key(for: .cut).displayLabel))")
+        #endif
     }
 
     private var exportButton: some View {
@@ -273,4 +310,16 @@ struct TrackToolbarView: View {
         .buttonStyle(.plain)
         .fixedSize()
     }
+
+    #if os(macOS)
+    private func keycapBadge(_ label: String, inverted: Bool) -> some View {
+        Text(label)
+            .font(ClipFlowTheme.mono(8.5, weight: .bold))
+            .foregroundStyle(inverted ? Color.white.opacity(0.92) : ClipFlowTheme.textPrimary)
+            .padding(.horizontal, 4)
+            .padding(.vertical, 1)
+            .background(inverted ? Color.black.opacity(0.28) : Color.white.opacity(0.10))
+            .clipShape(RoundedRectangle(cornerRadius: 4))
+    }
+    #endif
 }

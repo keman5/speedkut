@@ -160,6 +160,8 @@ struct ProjectListView: View {
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 #endif
+                .fixedSize()
+                .focusEffectDisabled()
                 .accessibilityLabel(L10n.t("lang.menu.title"))
 
                 if store.selectedFolderURL != nil {
@@ -178,6 +180,8 @@ struct ProjectListView: View {
                             .clipShape(Circle())
                     }
                     .buttonStyle(.plain)
+                    .fixedSize()
+                    .focusEffectDisabled()
                     .accessibilityLabel(L10n.t("list.refresh"))
                 }
 
@@ -193,12 +197,15 @@ struct ProjectListView: View {
                         .shadow(color: ClipFlowTheme.accentOrange.opacity(0.45), radius: 8, y: 2)
                 }
                 .buttonStyle(.plain)
+                .fixedSize()
+                .focusEffectDisabled()
                 .accessibilityLabel(L10n.t(store.selectedFolderURL == nil ? "list.select_folder" : "list.change_folder"))
             }
         }
         .padding(.horizontal, 16)
         .padding(.top, 12)
         .padding(.bottom, 10)
+        .focusEffectDisabled()
     }
 
     // MARK: - 未选择文件夹空状态
@@ -301,66 +308,143 @@ struct ProjectListView: View {
     // MARK: - 项目列表
 
     private var projectList: some View {
-        List {
-            ForEach(store.projects) { project in
-                let exists = store.videoExists(project)
-                projectCard(project: project, exists: exists)
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        guard exists else { return }
-                        editingProject = project
-                    }
-                    .confirmationDialog(
-                        L10n.f("list.delete.confirm.title", project.title),
-                        isPresented: Binding(
-                            get: { deletingProject?.id == project.id },
-                            set: { if !$0 && deletingProject?.id == project.id { deletingProject = nil } }
-                        ),
-                        titleVisibility: .visible
-                    ) {
-                        Button(L10n.t("common.delete"), role: .destructive) {
-                            deletingProject = nil
-                            withAnimation {
-                                store.delete(project.id)
+        GeometryReader { geo in
+            #if os(macOS)
+            let useGrid = true
+            #else
+            let useGrid = geo.size.width >= 640
+            #endif
+
+            if useGrid {
+                let horizPad: CGFloat = 16
+                let spacing: CGFloat = 14
+                let availW = max(240, geo.size.width - horizPad * 2)
+                let colCount = max(2, min(6, Int((availW + spacing) / 240)))
+                let columns = Array(
+                    repeating: GridItem(.flexible(minimum: 120), spacing: spacing, alignment: .top),
+                    count: colCount
+                )
+
+                ScrollView {
+                    LazyVGrid(columns: columns, spacing: spacing) {
+                        ForEach(store.projects) { project in
+                            let exists = store.videoExists(project)
+                            GridProjectCardView(
+                                project: project,
+                                exists: exists,
+                                coverURL: store.coverURL(for: project),
+                                editedText: relativeEditedText(for: project.updatedAt)
+                            )
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                guard exists else { return }
+                                editingProject = project
+                            }
+                            .confirmationDialog(
+                                L10n.f("list.delete.confirm.title", project.title),
+                                isPresented: Binding(
+                                    get: { deletingProject?.id == project.id },
+                                    set: { if !$0 && deletingProject?.id == project.id { deletingProject = nil } }
+                                ),
+                                titleVisibility: .visible
+                            ) {
+                                Button(L10n.t("common.delete"), role: .destructive) {
+                                    deletingProject = nil
+                                    withAnimation {
+                                        store.delete(project.id)
+                                    }
+                                }
+                                Button(L10n.t("common.cancel"), role: .cancel) {
+                                    deletingProject = nil
+                                }
+                            } message: {
+                                Text(L10n.t("list.delete.confirm.message"))
+                            }
+                            .contextMenu {
+                                Button {
+                                    renamingProject = project
+                                    renameText = project.title
+                                    showRenameAlert = true
+                                } label: {
+                                    Label(L10n.t("common.rename"), systemImage: "pencil")
+                                }
+                                Button(role: .destructive) {
+                                    deletingProject = project
+                                } label: {
+                                    Label(L10n.t("common.delete"), systemImage: "trash")
+                                }
                             }
                         }
-                        Button(L10n.t("common.cancel"), role: .cancel) {
-                            deletingProject = nil
-                        }
-                    } message: {
-                        Text(L10n.t("list.delete.confirm.message"))
                     }
-                    .listRowBackground(Color.clear)
-                    .listRowSeparator(.hidden)
-                    .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
-                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                        Button {
-                            deletingProject = project
-                        } label: {
-                            Label(L10n.t("common.delete"), systemImage: "trash")
-                        }
-                        .tint(ClipFlowTheme.iosRed)
+                    .padding(.horizontal, horizPad)
+                    .padding(.vertical, 10)
+                }
+                .scrollContentBackground(.hidden)
+                .frame(width: geo.size.width, height: geo.size.height)
+            } else {
+                List {
+                    ForEach(store.projects) { project in
+                        let exists = store.videoExists(project)
+                        projectCard(project: project, exists: exists)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                guard exists else { return }
+                                editingProject = project
+                            }
+                            .confirmationDialog(
+                                L10n.f("list.delete.confirm.title", project.title),
+                                isPresented: Binding(
+                                    get: { deletingProject?.id == project.id },
+                                    set: { if !$0 && deletingProject?.id == project.id { deletingProject = nil } }
+                                ),
+                                titleVisibility: .visible
+                            ) {
+                                Button(L10n.t("common.delete"), role: .destructive) {
+                                    deletingProject = nil
+                                    withAnimation {
+                                        store.delete(project.id)
+                                    }
+                                }
+                                Button(L10n.t("common.cancel"), role: .cancel) {
+                                    deletingProject = nil
+                                }
+                            } message: {
+                                Text(L10n.t("list.delete.confirm.message"))
+                            }
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
+                            .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                Button {
+                                    deletingProject = project
+                                } label: {
+                                    Label(L10n.t("common.delete"), systemImage: "trash")
+                                }
+                                .tint(ClipFlowTheme.iosRed)
+                            }
+                            .contextMenu {
+                                Button {
+                                    renamingProject = project
+                                    renameText = project.title
+                                    showRenameAlert = true
+                                } label: {
+                                    Label(L10n.t("common.rename"), systemImage: "pencil")
+                                }
+                                Button(role: .destructive) {
+                                    deletingProject = project
+                                } label: {
+                                    Label(L10n.t("common.delete"), systemImage: "trash")
+                                }
+                            }
                     }
-                    .contextMenu {
-                        Button {
-                            renamingProject = project
-                            renameText = project.title
-                            showRenameAlert = true
-                        } label: {
-                            Label(L10n.t("common.rename"), systemImage: "pencil")
-                        }
-                        Button(role: .destructive) {
-                            deletingProject = project
-                        } label: {
-                            Label(L10n.t("common.delete"), systemImage: "trash")
-                        }
-                    }
+                }
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
+                .refreshable {
+                    await store.refreshFolder()
+                }
+                .frame(width: geo.size.width, height: geo.size.height)
             }
-        }
-        .listStyle(.plain)
-        .scrollContentBackground(.hidden)
-        .refreshable {
-            await store.refreshFolder()
         }
     }
 
@@ -489,5 +573,99 @@ struct ProjectListView: View {
     private func presentError(_ message: String) {
         errorMessage = message
         showErrorAlert = true
+    }
+}
+
+private struct GridProjectCardView: View {
+    let project: VideoProject
+    let exists: Bool
+    let coverURL: URL?
+    let editedText: String
+
+    @State private var isHovered = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            // 顶部 16:9 封面缩略图（独立布局，避免撑破 LazyVGrid 列宽）
+            Color.clear
+                .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                .background(ClipFlowTheme.bgSurface)
+                .overlay {
+                    if let coverURL,
+                       let image = PlatformImage(contentsOfFile: coverURL.path) {
+                        Image(platformImage: image)
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                    } else {
+                        Image(systemName: "film")
+                            .font(.system(size: 24, weight: .regular))
+                            .foregroundStyle(ClipFlowTheme.textMuted)
+                    }
+                }
+                .clipped()
+                .overlay(alignment: .topTrailing) {
+                    if exists && project.markedCount > 0 {
+                        Text(L10n.f("list.card.marked", project.markedCount))
+                            .font(ClipFlowTheme.mono(9.5, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(ClipFlowTheme.iosRed)
+                            .clipShape(Capsule())
+                            .padding(6)
+                    }
+                }
+                .overlay(alignment: .bottomTrailing) {
+                    Text(ClipFlowTheme.fmtShort(project.duration))
+                        .font(ClipFlowTheme.mono(9.5, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(Color.black.opacity(0.74))
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                        .padding(6)
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .padding([.top, .horizontal], 8)
+
+            // 底部文字信息
+            VStack(alignment: .leading, spacing: 4) {
+                Text(project.title)
+                    .font(.system(size: 13.5, weight: .bold))
+                    .foregroundStyle(exists ? .white : ClipFlowTheme.textMuted)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                if exists {
+                    Text(L10n.f("list.card.stats", project.clipCount, ClipFlowTheme.fmtShort(project.keptDuration)))
+                        .font(ClipFlowTheme.mono(10.5, weight: .medium))
+                        .foregroundStyle(ClipFlowTheme.textSecondary)
+                        .lineLimit(1)
+                } else {
+                    Text(L10n.t("list.card.missing"))
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(ClipFlowTheme.iosRed)
+                }
+
+                Text(editedText)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(ClipFlowTheme.textMuted)
+                    .lineLimit(1)
+            }
+            .padding(10)
+        }
+        .background(isHovered && exists ? ClipFlowTheme.bgCardHover : ClipFlowTheme.bgCard)
+        .overlay(
+            RoundedRectangle(cornerRadius: 14)
+                .stroke(isHovered && exists ? ClipFlowTheme.borderStrong : ClipFlowTheme.borderSubtle, lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+        .opacity(exists ? 1.0 : 0.72)
+        #if os(macOS)
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .animation(.easeOut(duration: 0.12), value: isHovered)
+        #endif
     }
 }

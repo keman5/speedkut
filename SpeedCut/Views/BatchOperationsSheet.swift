@@ -24,8 +24,8 @@ struct BatchOperationsSheet: View {
                 }
             }
             .padding(16)
-            .frame(maxWidth: isLandscape ? 540 : 370)
-            .frame(maxHeight: isLandscape ? 330 : 620)
+            .frame(maxWidth: vm.isExporting ? 320 : (isLandscape ? 540 : 370))
+            .frame(maxHeight: vm.isExporting ? nil : (isLandscape ? 330 : 620))
             .background(Color(hex: 0x18181E, opacity: 0.96))
             .overlay(
                 RoundedRectangle(cornerRadius: 20)
@@ -35,6 +35,7 @@ struct BatchOperationsSheet: View {
             .shadow(color: .black.opacity(0.65), radius: 28, y: 12)
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
+            .focusEffectDisabled()
         }
     }
 
@@ -343,39 +344,25 @@ struct BatchOperationsSheet: View {
                 .multilineTextAlignment(.center)
 
             if vm.exportFinished {
-                HStack(spacing: 8) {
-                    if let exportedURL = vm.exportedFileURL {
-                        ShareLink(item: exportedURL) {
-                            Label(L10n.t("batch.export.share"), systemImage: "square.and.arrow.up")
-                                .font(.system(size: 12, weight: .bold))
-                                .foregroundStyle(.white)
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 38)
-                                .background(ClipFlowTheme.iosBlue)
-                                .clipShape(RoundedRectangle(cornerRadius: 11))
-                        }
-                    }
-
-                    Button {
-                        vm.finishExportAndClose()
-                    } label: {
-                        Text(L10n.t("batch.export.done"))
-                            .font(.system(size: 12.5, weight: .bold))
-                            .foregroundStyle(.white)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 38)
-                            .background(ClipFlowTheme.bgCard)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 11)
-                                    .stroke(ClipFlowTheme.borderSubtle, lineWidth: 1)
-                            )
-                            .clipShape(RoundedRectangle(cornerRadius: 11))
-                    }
-                    .buttonStyle(.plain)
+                Button {
+                    vm.finishExportAndClose()
+                } label: {
+                    Text(L10n.t("batch.export.done"))
+                        .font(.system(size: 12.5, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 38)
+                        .background(ClipFlowTheme.bgCard)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 11)
+                                .stroke(ClipFlowTheme.borderSubtle, lineWidth: 1)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 11))
                 }
+                .buttonStyle(.plain)
                 .padding(.top, 4)
             }
         }
-        .padding(.vertical, 12)
+        .padding(.vertical, 2)
     }
 }

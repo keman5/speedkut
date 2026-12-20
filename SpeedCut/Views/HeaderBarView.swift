@@ -5,6 +5,8 @@ struct HeaderBarView: View {
     let isLandscape: Bool
     let title: String
     let onBack: () -> Void
+    var onOpenShortcuts: (() -> Void)? = nil
+    @ObservedObject private var shortcutStore = ShortcutStore.shared
 
     var body: some View {
         HStack(spacing: 8) {
@@ -36,9 +38,15 @@ struct HeaderBarView: View {
                 iconButton(systemName: "arrow.uturn.backward", disabled: !vm.canUndo) {
                     vm.undo()
                 }
+                #if os(macOS)
+                .help("\(L10n.t("shortcut.action.undo")) (\(shortcutStore.key(for: .undo).displayLabel))")
+                #endif
                 iconButton(systemName: "arrow.uturn.forward", disabled: !vm.canRedo) {
                     vm.redo()
                 }
+                #if os(macOS)
+                .help("\(L10n.t("shortcut.action.redo")) (\(shortcutStore.key(for: .redo).displayLabel))")
+                #endif
 
                 Button {
                     vm.smartMarkWaste()
@@ -61,11 +69,17 @@ struct HeaderBarView: View {
                 }
                 .buttonStyle(.plain)
                 .fixedSize()
+                #if os(macOS)
+                .help("\(L10n.t("header.smart_mark")) (\(shortcutStore.key(for: .smartMark).displayLabel))")
+                #endif
 
                 iconButton(systemName: "arrow.counterclockwise", disabled: !vm.hasAnyCuts) {
                     vm.resetAllCuts()
                 }
                 .accessibilityLabel(L10n.t("header.reset_cuts_a11y"))
+                #if os(macOS)
+                .help("\(L10n.t("shortcut.action.reset_cuts")) (\(shortcutStore.key(for: .resetCuts).displayLabel))")
+                #endif
             }
 
             Spacer(minLength: 4)
@@ -79,14 +93,38 @@ struct HeaderBarView: View {
                 Spacer(minLength: 4)
             }
 
-            // 右侧：切竖屏/切横屏（仅 iOS） + 批量操作（带角标）
+            // 右侧：切竖屏/切横屏（仅 iOS 手机/iPad） + 快捷键设置（macOS / Designed for iPad / iPad） + 批量操作（带角标）
             HStack(spacing: 6) {
                 #if os(iOS)
-                Button {
-                    vm.toggleOrientation(currentlyLandscape: isLandscape)
-                } label: {
-                    Text(isLandscape ? L10n.t("header.to_portrait") : L10n.t("header.to_landscape"))
-                        .font(.system(size: 11, weight: .semibold))
+                if !ProcessInfo.processInfo.isiOSAppOnMac {
+                    Button {
+                        vm.toggleOrientation(currentlyLandscape: isLandscape)
+                    } label: {
+                        Text(isLandscape ? L10n.t("header.to_portrait") : L10n.t("header.to_landscape"))
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(ClipFlowTheme.textPrimary)
+                            .padding(.horizontal, 8)
+                            .frame(height: 26)
+                            .background(ClipFlowTheme.bgSurface)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 7)
+                                    .stroke(ClipFlowTheme.borderSubtle, lineWidth: 1)
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 7))
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                }
+                #endif
+
+                if PlatformSupport.isDesktopOrPad, let onOpenShortcuts {
+                    Button(action: onOpenShortcuts) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "keyboard")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text(L10n.t("header.shortcuts"))
+                                .font(.system(size: 10.5, weight: .semibold))
+                        }
                         .foregroundStyle(ClipFlowTheme.textPrimary)
                         .padding(.horizontal, 8)
                         .frame(height: 26)
@@ -96,10 +134,13 @@ struct HeaderBarView: View {
                                 .stroke(ClipFlowTheme.borderSubtle, lineWidth: 1)
                         )
                         .clipShape(RoundedRectangle(cornerRadius: 7))
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    #if os(macOS)
+                    .help(L10n.t("shortcut.title"))
+                    #endif
                 }
-                .buttonStyle(.plain)
-                .fixedSize()
-                #endif
 
                 Button {
                     vm.pause()
@@ -127,6 +168,9 @@ struct HeaderBarView: View {
                 }
                 .buttonStyle(.plain)
                 .fixedSize()
+                #if os(macOS)
+                .help("\(L10n.t("header.batch")) (\(shortcutStore.key(for: .openBatch).displayLabel))")
+                #endif
             }
         }
         .padding(.horizontal, 10)
@@ -137,6 +181,7 @@ struct HeaderBarView: View {
                 .fill(ClipFlowTheme.borderSubtle)
                 .frame(height: 1)
         }
+        .focusEffectDisabled()
     }
 
     var timecodeLabel: some View {

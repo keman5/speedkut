@@ -59,7 +59,7 @@
 "toolbar.range_mark.end" = "结束标记";
 "toolbar.unmark.short" = "取消";
 "toolbar.unmark.full" = "取消标删";
-"toolbar.mark.short" = "标删";
+"toolbar.mark.short" = "标记删除";
 "toolbar.mark.full" = "标记删除";
 "toolbar.cut" = "切割";
 "toolbar.export" = "导出";
@@ -128,16 +128,16 @@
 "toast.rotate_device" = "请旋转设备切换横竖屏";
 
 /* Export & Media Errors */
-"export.dest.folder" = "导出到原文件夹 (v1/v2)";
+"export.dest.folder" = "导出到原路径";
 "export.dest.photos" = "导出到相册";
 "export.title.running" = "正在导出保留片段...";
 "export.subtitle.running" = "硬件加速无损封装中，请稍候...";
 "export.title.done" = "导出完成，已保存至相册";
-"export.title.done_folder" = "导出完成，已保存至原文件夹";
+"export.title.done_folder" = "导出完成，已保存至原路径";
 "export.subtitle.done" = "%@（共 %d 个保留片段）";
 "export.title.failed" = "导出未完成";
 "export.toast.done" = "保留片段已导出至相册";
-"export.toast.done_folder" = "保留片段已导出至原文件夹";
+"export.toast.done_folder" = "保留片段已导出至原路径";
 "media.default_video_name" = "视频";
 "store.default_video_prefix" = "视频 ";
 "error.invalid_duration" = "无法读取视频时长";
@@ -148,3 +148,31 @@
 "error.export_cancelled" = "已取消导出";
 "error.photo_denied" = "没有相册写入权限，请在系统设置中允许";
 "error.unknown" = "未知错误";
+
+/* Keyboard Shortcuts (macOS) */
+"header.shortcuts" = "快捷键";
+"shortcut.title" = "快捷键设置";
+"shortcut.subtitle" = "点击按键即可录入新的单个快捷键（支持字母、数字、空格、方向键等，按 Esc 取消）";
+"shortcut.recording" = "请按键…";
+"shortcut.reset" = "恢复默认";
+"shortcut.done" = "完成";
+"shortcut.notice.reset" = "已恢复全部默认快捷键";
+"shortcut.notice.updated" = "「%@」已设为 %@";
+"shortcut.notice.swapped" = "%@ 已设为「%@」，并自动与「%@」互换";
+"shortcut.action.toggle_mark" = "标记删除 / 取消标记删除";
+"shortcut.action.cut" = "切割";
+"shortcut.action.play_pause" = "播放 / 暂停";
+"shortcut.action.range_mark" = "标记 / 结束标记";
+"shortcut.action.cut_left" = "切并标删左";
+"shortcut.action.cut_right" = "切并标删右";
+"shortcut.action.step_back" = "后退 0.1s";
+"shortcut.action.step_forward" = "前进 0.1s";
+"shortcut.action.zoom_in" = "放大时间轴";
+"shortcut.action.zoom_out" = "缩小时间轴";
+"shortcut.action.toggle_skip" = "原片 / 跳删预览";
+"shortcut.action.smart_mark" = "智能标删";
+"shortcut.action.undo" = "撤销";
+"shortcut.action.redo" = "重做";
+"shortcut.action.reset_cuts" = "撤销全切";
+"shortcut.action.open_batch" = "批量操作面板";
+"shortcut.action.export" = "快速导出";

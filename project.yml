@@ -15,6 +15,7 @@ settings:
     SWIFT_VERSION: "5.0"
     MARKETING_VERSION: "1.0.0"
     CURRENT_PROJECT_VERSION: "1"
+    DEVELOPMENT_TEAM: B3ZTS6G82B
 targets:
   SpeedCut:
     type: application
@@ -85,3 +86,12 @@ targets:
         LD_RUNPATH_SEARCH_PATHS:
           - "$(inherited)"
           - "@executable_path/../Frameworks"
+schemes:
+  SpeedCut:
+    build:
+      targets:
+        SpeedCut: all
+  SpeedCutMac:
+    build:
+      targets:
+        SpeedCutMac: all

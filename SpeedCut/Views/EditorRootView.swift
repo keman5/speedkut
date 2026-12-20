@@ -3,6 +3,11 @@ import SwiftUI
 struct EditorRootView: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var vm: EditorViewModel
+    @ObservedObject private var shortcutStore = ShortcutStore.shared
+    @State private var showShortcutSettings = false
+    #if os(macOS)
+    @StateObject private var keyMonitor = MacKeyMonitor()
+    #endif
     let onClose: () -> Void
 
     init(
@@ -42,8 +47,13 @@ struct EditorRootView: View {
                 ClipFlowTheme.bgPhone
                     .ignoresSafeArea()
 
-                #if os(macOS)
-                macKeyboardShortcuts
+                #if os(iOS)
+                HardwareKeyCatcher(
+                    isEnabled: !showShortcutSettings,
+                    onKeyDown: handleIOSKeyEvent
+                )
+                .frame(width: 0, height: 0)
+                .allowsHitTesting(false)
                 #endif
 
                 VStack(spacing: 0) {
@@ -55,6 +65,10 @@ struct EditorRootView: View {
                         onBack: {
                             vm.teardown()
                             onClose()
+                        },
+                        onOpenShortcuts: {
+                            vm.pause()
+                            showShortcutSettings = true
                         }
                     )
 
@@ -92,8 +106,17 @@ struct EditorRootView: View {
                     BatchOperationsSheet(vm: vm, isLandscape: isLandscape)
                         .transition(.opacity.combined(with: .scale(scale: 0.96)))
                 }
+
+                // 快捷键设置弹窗
+                if showShortcutSettings {
+                    ShortcutSettingsSheet(store: shortcutStore) {
+                        showShortcutSettings = false
+                    }
+                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                }
             }
             .animation(.easeOut(duration: 0.18), value: vm.showBatchModal)
+            .animation(.easeOut(duration: 0.18), value: showShortcutSettings)
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background {
@@ -101,6 +124,18 @@ struct EditorRootView: View {
                 vm.pause()
             }
         }
+        #if os(macOS)
+        .onAppear {
+            keyMonitor.isEnabled = !showShortcutSettings
+            keyMonitor.start { handleMacKeyEvent($0) }
+        }
+        .onDisappear {
+            keyMonitor.stop()
+        }
+        .onChange(of: showShortcutSettings) { _, open in
+            keyMonitor.isEnabled = !open
+        }
+        #endif
     }
 
     private var portraitSubBar: some View {
@@ -146,44 +181,133 @@ struct EditorRootView: View {
         .background(ClipFlowTheme.bgPhone)
     }
 
-    #if os(macOS)
-    private var macKeyboardShortcuts: some View {
-        ZStack {
-            Button("") { vm.togglePlay() }
-                .keyboardShortcut(.space, modifiers: [])
-            Button("") { vm.splitAtPlayhead(markSide: nil) }
-                .keyboardShortcut("s", modifiers: [])
-            Button("") { vm.splitAtPlayhead(markSide: nil) }
-                .keyboardShortcut(.return, modifiers: [])
-            Button("") { vm.toggleCurrentMarkDelete() }
-                .keyboardShortcut("d", modifiers: [])
-            Button("") { vm.toggleCurrentMarkDelete() }
-                .keyboardShortcut(.delete, modifiers: [])
-            Button("") { vm.toggleRangeMark() }
-                .keyboardShortcut("m", modifiers: [])
-            Button("") { vm.step(by: -0.1) }
-                .keyboardShortcut(.leftArrow, modifiers: [])
-            Button("") { vm.step(by: 0.1) }
-                .keyboardShortcut(.rightArrow, modifiers: [])
-            Button("") { vm.setZoom(vm.zoom * 1.2, showHud: true) }
-                .keyboardShortcut("=", modifiers: [])
-            Button("") { vm.setZoom(vm.zoom / 1.2, showHud: true) }
-                .keyboardShortcut("-", modifiers: [])
-            Button("") { vm.undo() }
-                .keyboardShortcut("z", modifiers: [.command])
-            Button("") { vm.redo() }
-                .keyboardShortcut("z", modifiers: [.command, .shift])
-            Button("") {
-                if vm.showBatchModal && !vm.isExporting {
-                    vm.showBatchModal = false
-                }
+    #if os(iOS)
+    private func handleIOSKeyEvent(_ key: UIKey) -> Bool {
+        // Escape 关闭弹窗
+        if key.keyCode == .keyboardEscape {
+            if vm.showBatchModal && !vm.isExporting {
+                vm.showBatchModal = false
+                return true
             }
-            .keyboardShortcut(.escape, modifiers: [])
+            return false
         }
-        .frame(width: 0, height: 0)
-        .opacity(0)
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
+
+        // 保留 ⌘Z / ⇧⌘Z 桌面撤销重做习惯
+        let mods = key.modifierFlags.intersection([.command, .shift, .alternate, .control])
+        if mods == [.command], key.keyCode == .keyboardZ {
+            vm.undo()
+            return true
+        }
+        if mods == [.command, .shift], key.keyCode == .keyboardZ {
+            vm.redo()
+            return true
+        }
+
+        guard let shortcutKey = ShortcutKey.from(uiKey: key),
+              let action = shortcutStore.action(for: shortcutKey) else {
+            return false
+        }
+
+        performShortcutAction(action)
+        return true
     }
     #endif
+
+    #if os(macOS)
+    private func handleMacKeyEvent(_ event: NSEvent) -> Bool {
+        // 文本框激活时不拦截
+        if let responder = event.window?.firstResponder, responder is NSTextView {
+            return false
+        }
+
+        // Escape 关闭弹窗
+        if event.keyCode == 53 {
+            if vm.showBatchModal && !vm.isExporting {
+                vm.showBatchModal = false
+                return true
+            }
+            return false
+        }
+
+        // 保留 ⌘Z / ⇧⌘Z 桌面撤销重做习惯（兼容中文输入法物理 keyCode == 6）
+        let mods = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        let isZKey = event.keyCode == 6 || event.charactersIgnoringModifiers?.lowercased() == "z"
+        if mods == [.command], isZKey {
+            vm.undo()
+            return true
+        }
+        if mods == [.command, .shift], isZKey {
+            vm.redo()
+            return true
+        }
+
+        // 单键自定义快捷键
+        guard let key = ShortcutKey.from(event: event),
+              let action = shortcutStore.action(for: key) else {
+            return false
+        }
+
+        // 仅连续微调与缩放允许长按连发，其余离散/切换操作消费重复事件防止误闪
+        if event.isARepeat {
+            switch action {
+            case .stepBack, .stepForward, .zoomIn, .zoomOut:
+                break
+            default:
+                return true
+            }
+        }
+
+        performShortcutAction(action)
+        return true
+    }
+    #endif
+
+    private func performShortcutAction(_ action: ShortcutAction) {
+        switch action {
+        case .toggleMark:
+            vm.toggleCurrentMarkDelete()
+        case .cut:
+            vm.splitAtPlayhead(markSide: nil)
+        case .playPause:
+            vm.togglePlay()
+        case .rangeMark:
+            vm.toggleRangeMark()
+        case .cutMarkLeft:
+            vm.splitAtPlayhead(markSide: .left)
+        case .cutMarkRight:
+            vm.splitAtPlayhead(markSide: .right)
+        case .stepBack:
+            vm.step(by: -0.1)
+        case .stepForward:
+            vm.step(by: 0.1)
+        case .zoomIn:
+            vm.setZoom(vm.zoom * 1.2, showHud: true)
+        case .zoomOut:
+            vm.setZoom(vm.zoom / 1.2, showHud: true)
+        case .toggleSkipMode:
+            vm.setSkipMode(!vm.skipMarked)
+        case .smartMark:
+            vm.smartMarkWaste()
+        case .undo:
+            vm.undo()
+        case .redo:
+            vm.redo()
+        case .resetCuts:
+            if vm.hasAnyCuts {
+                vm.resetAllCuts()
+            }
+        case .openBatch:
+            vm.pause()
+            vm.showBatchModal.toggle()
+        case .exportVideo:
+            if vm.keptCount > 0 {
+                if let folder = vm.sourceFolderURL {
+                    vm.exportKeptDirect(to: .originalFolder(folder))
+                } else {
+                    vm.pause()
+                    vm.showBatchModal = true
+                }
+            }
+        }
+    }
 }

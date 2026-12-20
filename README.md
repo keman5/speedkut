@@ -27,10 +27,13 @@
   - **「批量操作 · 片段管理」毛玻璃弹窗**：统计总段数/保留/待删，支持快捷标删废片、反选、清空、一键批量删除并无缝拼接，以及通过 `AVMutableComposition` + `AVAssetExportSession` 导出保留片段至系统相册。
 - **横竖屏自适应与 macOS 桌面端**：
   - iOS 支持横屏主编辑布局与竖屏布局（含独立时间码与跳删切换子条）。
-  - macOS（`SpeedCutMac` target）共享同一套核心代码与暗黑极速剪辑布局，针对鼠标与键盘做了原生适配：
+  - 双端均内置独立 `ScrubAudioEngine` 实时搓轨音频引擎：滑动或惯性滑行轨道时按播放头位置播放带淡入/淡出的原声片段，松手或开始正常播放自动无缝切换回 `AVPlayer`。
+  - macOS（`SpeedCutMac` target）共享同一套核心代码与暗黑极速剪辑布局，针对桌面端做了原生适配：
+    - 文件列表采用自适应**多列网格卡片**（1 行多个，16:9 封面、悬停高亮、右上角待删角标）。
     - 鼠标按住滑轨拖拽即可 1:1 搓轨（带 `openHand` / `closedHand` / `resizeLeftRight` 光标反馈），松手支持惯性滑行与轻点切换标删。
     - 鼠标滚轮 / 触控板双指滚动沿时间轴搓轨；按住 `⌥` 或 `⌘` 滚动无级缩放时间轴。
-    - 键盘快捷键：`Space` 播放/暂停、`S` / `Enter` 切割、`D` / `Delete` 标记删除、`M` 开始/结束区间标记、`←` / `→` ±0.1s 微调、`=` / `-` 缩放、`⌘Z` / `⇧⌘Z` 撤销/重做、`Esc` 关闭弹窗。
+    - **全单键可自定义快捷键**（点击顶部「快捷键」按钮可实时录入修改并自动处理按键冲突，持久化于 `UserDefaults`）：
+      - 默认：`Space` 标记/取消标记、`X` 切割、`Tab` 播放/暂停、`M` 区间标记/结束标记、`Q` 切并标删左、`E` 切并标删右、`←`/`→` ±0.1s 微调、`=`/`-` 缩放、`V` 原片/跳删预览、`A` 智能标删、`Z` 撤销、`Y` 重做、`R` 撤销全切、`B` 批量操作面板、`O` 快速导出（同时保留 `⌘Z`/`⇧⌘Z` 与 `Esc` 关闭弹窗）。
 
 ## 项目结构
 
@@ -51,19 +54,22 @@ SpeedCut/
     │   └── VideoProject.swift           # 项目元数据模型（仅存相对文件名）
     ├── Services/
     │   ├── PlatformSupport.swift        # iOS / macOS 跨平台图像与触觉兼容层
+    │   ├── ScrubAudioEngine.swift       # 双端实时搓轨音频引擎（AVAudioEngine）
+    │   ├── ShortcutStore.swift          # macOS 单键自定义快捷键存储与冲突互换
     │   ├── ProjectStore.swift           # 本地文件夹扫描与安全书签持久化
     │   └── MediaEngine.swift            # 封面/缩略图、PTS 波形提取、静音检测、AVFoundation 导出
     ├── ViewModels/
     │   ├── PlayheadClock.swift          # 独立高频播放头时钟
     │   └── EditorViewModel.swift        # 真实视频播放、搓轨、剪辑、自动保存与导出状态机
     └── Views/
-        ├── ProjectListView.swift        # 文件列表首页（文件夹选择、重命名、删除）
-        ├── EditorRootView.swift         # 编辑器根视图（双端布局 + macOS 快捷键）
-        ├── HeaderBarView.swift          # 顶部导航栏（返回、标题、撤销重做、智能标删、批量角标）
+        ├── ProjectListView.swift        # 文件列表首页（iOS 单列 / macOS 多列网格）
+        ├── EditorRootView.swift         # 编辑器根视图（双端布局 + macOS 快捷键监听）
+        ├── HeaderBarView.swift          # 顶部导航栏（返回、标题、撤销重做、智能标删、快捷键、批量角标）
         ├── PreviewStageView.swift       # AVPlayer 视频预览画布（UIView / NSView 双端）
         ├── TrackToolbarView.swift       # 贴轨操作条（播放、微调、缩放、区间标记、切割、导出）
         ├── TimelineTrackView.swift      # 视口窗口 Canvas 时间轴、鼠标/滚轮搓轨、手柄、手势
         ├── BatchOperationsSheet.swift   # 批量操作与导出进度毛玻璃弹窗
+        ├── ShortcutSettingsSheet.swift  # macOS 快捷键录入与设置弹窗
         └── ToastOverlayView.swift       # 轻提示胶囊
 ```
 

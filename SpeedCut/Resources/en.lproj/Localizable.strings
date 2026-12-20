@@ -128,16 +128,16 @@
 "toast.rotate_device" = "Rotate device to switch orientation";
 
 /* Export & Media Errors */
-"export.dest.folder" = "Export to Original Folder (v1/v2)";
+"export.dest.folder" = "Export to Original Path";
 "export.dest.photos" = "Export to Photos";
 "export.title.running" = "Exporting kept clips...";
 "export.subtitle.running" = "Hardware-accelerated remuxing, please wait...";
 "export.title.done" = "Export complete, saved to Photos";
-"export.title.done_folder" = "Export complete, saved to original folder";
+"export.title.done_folder" = "Export complete, saved to original path";
 "export.subtitle.done" = "%@ (%d kept clips)";
 "export.title.failed" = "Export failed";
 "export.toast.done" = "Kept clips saved to Photos";
-"export.toast.done_folder" = "Kept clips saved to original folder";
+"export.toast.done_folder" = "Kept clips saved to original path";
 "media.default_video_name" = "Video";
 "store.default_video_prefix" = "Video ";
 "error.invalid_duration" = "Unable to read video duration";
@@ -148,3 +148,31 @@
 "error.export_cancelled" = "Export cancelled";
 "error.photo_denied" = "Photo Library access denied. Enable it in Settings.";
 "error.unknown" = "Unknown error";
+
+/* Keyboard Shortcuts (macOS) */
+"header.shortcuts" = "Shortcuts";
+"shortcut.title" = "Keyboard Shortcuts";
+"shortcut.subtitle" = "Click a keycap to record a new single key (letters, numbers, Space, arrows; Esc to cancel)";
+"shortcut.recording" = "Press key…";
+"shortcut.reset" = "Reset Defaults";
+"shortcut.done" = "Done";
+"shortcut.notice.reset" = "Restored all default shortcuts";
+"shortcut.notice.updated" = "Set \"%@\" to %@";
+"shortcut.notice.swapped" = "Bound %@ to \"%@\" and swapped with \"%@\"";
+"shortcut.action.toggle_mark" = "Mark / Unmark Delete";
+"shortcut.action.cut" = "Cut";
+"shortcut.action.play_pause" = "Play / Pause";
+"shortcut.action.range_mark" = "Mark / End Mark";
+"shortcut.action.cut_left" = "Cut & Mark Left";
+"shortcut.action.cut_right" = "Cut & Mark Right";
+"shortcut.action.step_back" = "Step Back 0.1s";
+"shortcut.action.step_forward" = "Step Forward 0.1s";
+"shortcut.action.zoom_in" = "Zoom In";
+"shortcut.action.zoom_out" = "Zoom Out";
+"shortcut.action.toggle_skip" = "Raw / Skip Preview";
+"shortcut.action.smart_mark" = "Smart Mark";
+"shortcut.action.undo" = "Undo";
+"shortcut.action.redo" = "Redo";
+"shortcut.action.reset_cuts" = "Reset All Cuts";
+"shortcut.action.open_batch" = "Batch Operations";
+"shortcut.action.export" = "Quick Export";
