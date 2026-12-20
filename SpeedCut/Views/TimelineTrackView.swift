@@ -20,6 +20,10 @@ struct TimelineTrackView: View {
 
     @State private var cutFlashOpacity: Double = 0
     @State private var cutFlashScaleX: CGFloat = 1
+    #if os(macOS)
+    @State private var isHoveringTrack = false
+    @State private var isHoveringHandle = false
+    #endif
 
     var body: some View {
         GeometryReader { geo in
@@ -59,6 +63,38 @@ struct TimelineTrackView: View {
                     )
                 )
                 .simultaneousGesture(pinchGesture)
+                #if os(macOS)
+                .onHover { hovering in
+                    isHoveringTrack = hovering
+                    updateTrackCursor()
+                }
+                .overlay(
+                    MacTrackScrollMonitor(
+                        onScroll: { deltaX, deltaY, isZoom in
+                            if isZoom {
+                                vm.pause()
+                                vm.cancelInertia()
+                                let factor = exp(deltaY * 0.015)
+                                vm.setZoom(vm.zoom * factor, showHud: true)
+                            } else {
+                                let rawDelta = abs(deltaX) > abs(deltaY) ? deltaX : -deltaY
+                                guard abs(rawDelta) > 0.1 else { return }
+                                vm.scrubStep(
+                                    deltaDx: rawDelta,
+                                    dt: 1.0 / 60.0,
+                                    fingerPtsPerSec: rawDelta * 60.0,
+                                    trackW: max(1, Double(trackW)),
+                                    total: total
+                                )
+                            }
+                        },
+                        onScrollEnded: {
+                            vm.brakeAndSettle()
+                        }
+                    )
+                    .allowsHitTesting(false)
+                )
+                #endif
 
                 // 仅挂载可见范围内的连续切分点拖拽手柄
                 visibleSplitHandles(
@@ -511,6 +547,7 @@ struct TimelineTrackView: View {
                         .shadow(color: .black.opacity(0.7), radius: 3, y: 1)
                 }
                 .offset(y: -6)
+                .buttonStyle(.plain)
 
                 Rectangle()
                     .fill(Color.white)
@@ -528,6 +565,12 @@ struct TimelineTrackView: View {
         }
         .frame(width: 26, height: trackH)
         .contentShape(Rectangle())
+        #if os(macOS)
+        .onHover { hovering in
+            isHoveringHandle = hovering
+            updateTrackCursor()
+        }
+        #endif
         .highPriorityGesture(
             DragGesture(minimumDistance: 2)
                 .onChanged { value in
@@ -577,6 +620,7 @@ struct TimelineTrackView: View {
                     .clipShape(Circle())
             }
             .padding(.bottom, 1)
+            .buttonStyle(.plain)
         }
         .frame(height: height)
     }
@@ -615,6 +659,9 @@ struct TimelineTrackView: View {
                 // 仅需 1.5pt 微小位移即进入平滑搓轨，过滤点击抖动同时保证慢速微移 1:1 跟手
                 if !isDraggingTrack && abs(dx) >= 1.5 {
                     isDraggingTrack = true
+                    #if os(macOS)
+                    updateTrackCursor()
+                    #endif
                     lastDragTranslationX = dx
                     lastTouchTimestamp = now
                     emaFingerPtsPerSec = 0
@@ -648,6 +695,9 @@ struct TimelineTrackView: View {
                     isDraggingTrack = false
                     wasCoastingOnTouchDown = false
                     maxTouchTravel = 0
+                    #if os(macOS)
+                    updateTrackCursor()
+                    #endif
                 }
                 guard !isPinching, activeBoundaryIndex == nil else { return }
 
@@ -738,4 +788,117 @@ struct TimelineTrackView: View {
         }
         return String(format: "%02ds", totalSec)
     }
+
+    #if os(macOS)
+    private func updateTrackCursor() {
+        if isDraggingTrack {
+            NSCursor.closedHand.set()
+        } else if isHoveringHandle || activeBoundaryIndex != nil {
+            NSCursor.resizeLeftRight.set()
+        } else if isHoveringTrack {
+            NSCursor.openHand.set()
+        } else {
+            NSCursor.arrow.set()
+        }
+    }
+    #endif
 }
+
+#if os(macOS)
+import AppKit
+
+/// 监听 macOS 鼠标滚轮与触控板双指滚动：
+/// - 普通滚动：沿时间轴丝滑搓轨（横滚优先，无横滚时纵滚映射为横向移动）
+/// - 按住 ⌥ / ⌘ 滚动：无级缩放时间轴
+private struct MacTrackScrollMonitor: NSViewRepresentable {
+    let onScroll: (_ deltaX: Double, _ deltaY: Double, _ isZoom: Bool) -> Void
+    let onScrollEnded: () -> Void
+
+    func makeNSView(context: Context) -> ScrollMonitorView {
+        let view = ScrollMonitorView()
+        view.onScroll = onScroll
+        view.onScrollEnded = onScrollEnded
+        return view
+    }
+
+    func updateNSView(_ nsView: ScrollMonitorView, context: Context) {
+        nsView.onScroll = onScroll
+        nsView.onScrollEnded = onScrollEnded
+    }
+
+    static func dismantleNSView(_ nsView: ScrollMonitorView, coordinator: ()) {
+        nsView.stopMonitoring()
+    }
+
+    final class ScrollMonitorView: NSView {
+        var onScroll: ((_ deltaX: Double, _ deltaY: Double, _ isZoom: Bool) -> Void)?
+        var onScrollEnded: (() -> Void)?
+        private var monitor: Any?
+        private var settleWorkItem: DispatchWorkItem?
+
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            nil
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window != nil {
+                startMonitoring()
+            } else {
+                stopMonitoring()
+            }
+        }
+
+        deinit {
+            stopMonitoring()
+        }
+
+        private func startMonitoring() {
+            guard monitor == nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+                guard let self,
+                      let window = self.window,
+                      event.window === window else {
+                    return event
+                }
+                let localPoint = self.convert(event.locationInWindow, from: nil)
+                guard self.bounds.contains(localPoint) else {
+                    return event
+                }
+
+                let isZoom = event.modifierFlags.contains(.option) || event.modifierFlags.contains(.command)
+                let scale: Double = event.hasPreciseScrollingDeltas ? 1.0 : 8.0
+                let dx = Double(event.scrollingDeltaX) * scale
+                let dy = Double(event.scrollingDeltaY) * scale
+
+                if isZoom || abs(dx) > 0.01 || abs(dy) > 0.01 {
+                    self.onScroll?(dx, dy, isZoom)
+                    if !isZoom {
+                        self.scheduleSettle()
+                    }
+                    return nil
+                }
+                return event
+            }
+        }
+
+        func stopMonitoring() {
+            settleWorkItem?.cancel()
+            settleWorkItem = nil
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+                self.monitor = nil
+            }
+        }
+
+        private func scheduleSettle() {
+            settleWorkItem?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                self?.onScrollEnded?()
+            }
+            settleWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.14, execute: work)
+        }
+    }
+}
+#endif

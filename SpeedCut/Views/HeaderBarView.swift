@@ -22,6 +22,7 @@ struct HeaderBarView: View {
                         )
                         .clipShape(RoundedRectangle(cornerRadius: 7))
                 }
+                .buttonStyle(.plain)
 
                 if isLandscape {
                     Text(title)
@@ -58,6 +59,7 @@ struct HeaderBarView: View {
                     )
                     .clipShape(RoundedRectangle(cornerRadius: 7))
                 }
+                .buttonStyle(.plain)
                 .fixedSize()
 
                 iconButton(systemName: "arrow.counterclockwise", disabled: !vm.hasAnyCuts) {
@@ -77,8 +79,9 @@ struct HeaderBarView: View {
                 Spacer(minLength: 4)
             }
 
-            // 右侧：切竖屏/切横屏 + 批量操作（带角标）
+            // 右侧：切竖屏/切横屏（仅 iOS） + 批量操作（带角标）
             HStack(spacing: 6) {
+                #if os(iOS)
                 Button {
                     vm.toggleOrientation(currentlyLandscape: isLandscape)
                 } label: {
@@ -94,7 +97,9 @@ struct HeaderBarView: View {
                         )
                         .clipShape(RoundedRectangle(cornerRadius: 7))
                 }
+                .buttonStyle(.plain)
                 .fixedSize()
+                #endif
 
                 Button {
                     vm.pause()
@@ -120,6 +125,7 @@ struct HeaderBarView: View {
                     .clipShape(Capsule())
                     .shadow(color: ClipFlowTheme.iosBlue.opacity(0.4), radius: 6, y: 2)
                 }
+                .buttonStyle(.plain)
                 .fixedSize()
             }
         }
@@ -150,6 +156,7 @@ struct HeaderBarView: View {
                     .background(!vm.skipMarked ? ClipFlowTheme.bgCardHover : .clear)
                     .clipShape(Capsule())
             }
+            .buttonStyle(.plain)
 
             Button {
                 vm.setSkipMode(true)
@@ -162,6 +169,7 @@ struct HeaderBarView: View {
                     .background(vm.skipMarked ? ClipFlowTheme.iosGreen.opacity(0.22) : .clear)
                     .clipShape(Capsule())
             }
+            .buttonStyle(.plain)
         }
         .padding(2)
         .background(ClipFlowTheme.bgSurface)
@@ -185,6 +193,7 @@ struct HeaderBarView: View {
                 )
                 .clipShape(RoundedRectangle(cornerRadius: 7))
         }
+        .buttonStyle(.plain)
         .disabled(disabled)
         .opacity(disabled ? 0.34 : 1.0)
     }

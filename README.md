@@ -1,8 +1,8 @@
-# 轻剪 ClipFlow (SpeedCut iOS)
+# 轻剪 ClipFlow (SpeedCut iOS & macOS)
 
-参照原型 `轻剪 ClipFlow - 极速搓轨与批量删段模式.html` 实现的原生 iOS 极速搓轨剪辑应用（SwiftUI + AVFoundation，最低支持 iOS 17.0）。
+参照原型 `轻剪 ClipFlow - 极速搓轨与批量删段模式.html` 实现的原生 iOS / macOS 极速搓轨剪辑应用（SwiftUI + AVFoundation，最低支持 iOS 17.0 / macOS 14.0）。
 
-已完全移除演示模式，启动即进入**视频文件列表（项目库）**，支持多选导入真实视频并逐项目自动保存剪辑进度。
+已完全移除演示模式，启动即进入**视频文件列表（项目库）**，支持选择文件夹扫描本地视频并逐项目自动保存剪辑进度。
 
 ## 核心功能
 
@@ -25,53 +25,67 @@
   - **智能标删** 基于真实音轨能量自动识别静音停顿区间并切出标删。
   - 最多 40 步 **撤销 / 重做**。
   - **「批量操作 · 片段管理」毛玻璃弹窗**：统计总段数/保留/待删，支持快捷标删废片、反选、清空、一键批量删除并无缝拼接，以及通过 `AVMutableComposition` + `AVAssetExportSession` 导出保留片段至系统相册。
-- **横竖屏自适应**：支持横屏主编辑布局与竖屏布局（含独立时间码与跳删切换子条）。
+- **横竖屏自适应与 macOS 桌面端**：
+  - iOS 支持横屏主编辑布局与竖屏布局（含独立时间码与跳删切换子条）。
+  - macOS（`SpeedCutMac` target）共享同一套核心代码与暗黑极速剪辑布局，针对鼠标与键盘做了原生适配：
+    - 鼠标按住滑轨拖拽即可 1:1 搓轨（带 `openHand` / `closedHand` / `resizeLeftRight` 光标反馈），松手支持惯性滑行与轻点切换标删。
+    - 鼠标滚轮 / 触控板双指滚动沿时间轴搓轨；按住 `⌥` 或 `⌘` 滚动无级缩放时间轴。
+    - 键盘快捷键：`Space` 播放/暂停、`S` / `Enter` 切割、`D` / `Delete` 标记删除、`M` 开始/结束区间标记、`←` / `→` ±0.1s 微调、`=` / `-` 缩放、`⌘Z` / `⇧⌘Z` 撤销/重做、`Esc` 关闭弹窗。
 
 ## 项目结构
 
 ```text
 SpeedCut/
-├── project.yml                          # XcodeGen 工程配置
+├── project.yml                          # XcodeGen 工程配置（iOS + macOS 双 Target）
 ├── SpeedCut.xcodeproj                   # 生成的 Xcode 工程
 └── SpeedCut/
-    ├── Info.plist
-    ├── SpeedCutApp.swift                # 应用入口（音频会话 + 深色模式）
+    ├── Info.plist                       # iOS Info.plist
+    ├── macOS/
+    │   ├── Info.plist                   # macOS Info.plist
+    │   └── SpeedCutMac.entitlements     # macOS 沙盒、文件夹书签与相册权限
+    ├── SpeedCutApp.swift                # 应用入口（双端窗口尺寸 / iOS 音频会话 + 深色模式）
     ├── Theme/
     │   └── ClipFlowTheme.swift          # 颜色变量、等宽字体、斜纹遮罩
     ├── Models/
     │   ├── ClipSegment.swift            # 片段模型、时间轴映射、历史快照
     │   └── VideoProject.swift           # 项目元数据模型（仅存相对文件名）
     ├── Services/
-    │   ├── ProjectStore.swift           # 本地视频库管理与 JSON 持久化
+    │   ├── PlatformSupport.swift        # iOS / macOS 跨平台图像与触觉兼容层
+    │   ├── ProjectStore.swift           # 本地文件夹扫描与安全书签持久化
     │   └── MediaEngine.swift            # 封面/缩略图、PTS 波形提取、静音检测、AVFoundation 导出
     ├── ViewModels/
+    │   ├── PlayheadClock.swift          # 独立高频播放头时钟
     │   └── EditorViewModel.swift        # 真实视频播放、搓轨、剪辑、自动保存与导出状态机
     └── Views/
-        ├── ProjectListView.swift        # 文件列表首页（多选导入、重命名、删除）
-        ├── EditorRootView.swift         # 编辑器根视图（横竖屏自适应 + 退后台落盘）
+        ├── ProjectListView.swift        # 文件列表首页（文件夹选择、重命名、删除）
+        ├── EditorRootView.swift         # 编辑器根视图（双端布局 + macOS 快捷键）
         ├── HeaderBarView.swift          # 顶部导航栏（返回、标题、撤销重做、智能标删、批量角标）
-        ├── PreviewStageView.swift       # AVPlayer 视频预览画布与标删遮罩
-        ├── TrackToolbarView.swift       # 贴轨操作条（播放、微调、缩放、切割、标删）
-        ├── TimelineTrackView.swift      # 视口窗口 Canvas 时间轴、播放头、手柄、手势
+        ├── PreviewStageView.swift       # AVPlayer 视频预览画布（UIView / NSView 双端）
+        ├── TrackToolbarView.swift       # 贴轨操作条（播放、微调、缩放、区间标记、切割、导出）
+        ├── TimelineTrackView.swift      # 视口窗口 Canvas 时间轴、鼠标/滚轮搓轨、手柄、手势
         ├── BatchOperationsSheet.swift   # 批量操作与导出进度毛玻璃弹窗
         └── ToastOverlayView.swift       # 轻提示胶囊
 ```
 
 ## 构建与运行
 
-环境要求：Xcode 16+（支持 iOS 17.0+ SDK）、[XcodeGen](https://github.com/yonaskolb/XcodeGen)。
+环境要求：Xcode 16+（支持 iOS 17.0+ / macOS 14.0+ SDK）、[XcodeGen](https://github.com/yonaskolb/XcodeGen)。
 
 ```bash
 # 重新生成 Xcode 工程（如修改了 project.yml 或增删文件）
 xcodegen generate
 
-# 命令行验证模拟器构建（免签名）
+# 验证 macOS 构建（免签名）
+xcodebuild -project SpeedCut.xcodeproj -scheme SpeedCutMac \
+  -destination "platform=macOS" \
+  -configuration Debug CODE_SIGNING_ALLOWED=NO build
+
+# 验证 iOS 模拟器构建（免签名）
 xcodebuild -project SpeedCut.xcodeproj -scheme SpeedCut \
   -destination "generic/platform=iOS Simulator" \
   -configuration Debug CODE_SIGNING_ALLOWED=NO build
 ```
 
-**真机运行步骤**：
-1. 打开 `SpeedCut.xcodeproj`。
-2. 在 Target `SpeedCut` → **Signing & Capabilities** 中选择你的 Apple Developer **Team**（必要时调整 Bundle Identifier）。
-3. 连接 iPhone，选择真机目标后点击 Run。
+**运行步骤**：
+- **macOS**：打开 `SpeedCut.xcodeproj`，选择 Scheme `SpeedCutMac` → `My Mac`；在 **Signing & Capabilities** 中选择你的 Team（或本地开发签名）后直接 Run。
+- **iOS 真机**：打开 `SpeedCut.xcodeproj`，选择 Scheme `SpeedCut`，在 **Signing & Capabilities** 中选择你的 Apple Developer **Team**（必要时调整 Bundle Identifier），连接 iPhone 后点击 Run。

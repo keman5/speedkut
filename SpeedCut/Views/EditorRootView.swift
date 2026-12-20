@@ -32,11 +32,19 @@ struct EditorRootView: View {
 
     var body: some View {
         GeometryReader { geo in
+            #if os(macOS)
+            let isLandscape = geo.size.width >= 680
+            #else
             let isLandscape = geo.size.width > geo.size.height
+            #endif
 
             ZStack {
                 ClipFlowTheme.bgPhone
                     .ignoresSafeArea()
+
+                #if os(macOS)
+                macKeyboardShortcuts
+                #endif
 
                 VStack(spacing: 0) {
                     // 顶部导航栏
@@ -113,6 +121,7 @@ struct EditorRootView: View {
                         .background(!vm.skipMarked ? ClipFlowTheme.bgCardHover : .clear)
                         .clipShape(Capsule())
                 }
+                .buttonStyle(.plain)
 
                 Button {
                     vm.setSkipMode(true)
@@ -125,6 +134,7 @@ struct EditorRootView: View {
                         .background(vm.skipMarked ? ClipFlowTheme.iosGreen.opacity(0.22) : .clear)
                         .clipShape(Capsule())
                 }
+                .buttonStyle(.plain)
             }
             .padding(2)
             .background(ClipFlowTheme.bgSurface)
@@ -135,4 +145,45 @@ struct EditorRootView: View {
         .padding(.bottom, 6)
         .background(ClipFlowTheme.bgPhone)
     }
+
+    #if os(macOS)
+    private var macKeyboardShortcuts: some View {
+        ZStack {
+            Button("") { vm.togglePlay() }
+                .keyboardShortcut(.space, modifiers: [])
+            Button("") { vm.splitAtPlayhead(markSide: nil) }
+                .keyboardShortcut("s", modifiers: [])
+            Button("") { vm.splitAtPlayhead(markSide: nil) }
+                .keyboardShortcut(.return, modifiers: [])
+            Button("") { vm.toggleCurrentMarkDelete() }
+                .keyboardShortcut("d", modifiers: [])
+            Button("") { vm.toggleCurrentMarkDelete() }
+                .keyboardShortcut(.delete, modifiers: [])
+            Button("") { vm.toggleRangeMark() }
+                .keyboardShortcut("m", modifiers: [])
+            Button("") { vm.step(by: -0.1) }
+                .keyboardShortcut(.leftArrow, modifiers: [])
+            Button("") { vm.step(by: 0.1) }
+                .keyboardShortcut(.rightArrow, modifiers: [])
+            Button("") { vm.setZoom(vm.zoom * 1.2, showHud: true) }
+                .keyboardShortcut("=", modifiers: [])
+            Button("") { vm.setZoom(vm.zoom / 1.2, showHud: true) }
+                .keyboardShortcut("-", modifiers: [])
+            Button("") { vm.undo() }
+                .keyboardShortcut("z", modifiers: [.command])
+            Button("") { vm.redo() }
+                .keyboardShortcut("z", modifiers: [.command, .shift])
+            Button("") {
+                if vm.showBatchModal && !vm.isExporting {
+                    vm.showBatchModal = false
+                }
+            }
+            .keyboardShortcut(.escape, modifiers: [])
+        }
+        .frame(width: 0, height: 0)
+        .opacity(0)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+    #endif
 }

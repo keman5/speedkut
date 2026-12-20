@@ -67,6 +67,7 @@ struct BatchOperationsSheet: View {
                         )
                         .clipShape(RoundedRectangle(cornerRadius: 7))
                 }
+                .buttonStyle(.plain)
             }
 
             // 3 列统计卡片
@@ -109,6 +110,7 @@ struct BatchOperationsSheet: View {
                     )
                     .clipShape(RoundedRectangle(cornerRadius: 7))
                 }
+                .buttonStyle(.plain)
 
                 quickBtn(L10n.t("batch.quick.invert")) { vm.invertAllMarks() }
                 quickBtn(L10n.t("batch.quick.clear")) { vm.clearAllMarks() }
@@ -191,6 +193,7 @@ struct BatchOperationsSheet: View {
                 )
                 .clipShape(RoundedRectangle(cornerRadius: 7))
         }
+        .buttonStyle(.plain)
     }
 
     private func clipRow(index: Int, clip: ClipSegment) -> some View {
@@ -269,6 +272,7 @@ struct BatchOperationsSheet: View {
             .clipShape(RoundedRectangle(cornerRadius: 11))
             .shadow(color: ClipFlowTheme.iosRed.opacity(0.38), radius: 8, y: 3)
         }
+        .buttonStyle(.plain)
         .disabled(disabled)
         .opacity(disabled ? 0.35 : 1.0)
     }
@@ -299,6 +303,10 @@ struct BatchOperationsSheet: View {
             .clipShape(RoundedRectangle(cornerRadius: 11))
             .shadow(color: ClipFlowTheme.iosBlue.opacity(0.35), radius: 8, y: 3)
         }
+        #if os(macOS)
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        #endif
         .disabled(disabled)
         .opacity(disabled ? 0.35 : 1.0)
     }
@@ -363,6 +371,7 @@ struct BatchOperationsSheet: View {
                             )
                             .clipShape(RoundedRectangle(cornerRadius: 11))
                     }
+                    .buttonStyle(.plain)
                 }
                 .padding(.top, 4)
             }

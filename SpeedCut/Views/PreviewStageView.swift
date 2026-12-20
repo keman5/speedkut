@@ -160,6 +160,7 @@ struct PreviewStageView: View {
     }
 }
 
+#if os(iOS)
 private struct AVPlayerLayerView: UIViewRepresentable {
     let player: AVPlayer
 
@@ -185,3 +186,41 @@ private struct AVPlayerLayerView: UIViewRepresentable {
         var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
     }
 }
+#elseif os(macOS)
+import AppKit
+
+private struct AVPlayerLayerView: NSViewRepresentable {
+    let player: AVPlayer
+
+    func makeNSView(context: Context) -> PlayerContainerView {
+        let view = PlayerContainerView()
+        view.playerLayer.player = player
+        view.playerLayer.videoGravity = .resizeAspect
+        return view
+    }
+
+    func updateNSView(_ nsView: PlayerContainerView, context: Context) {
+        if nsView.playerLayer.player !== player {
+            nsView.playerLayer.player = player
+        }
+    }
+
+    final class PlayerContainerView: NSView {
+        let playerLayer = AVPlayerLayer()
+
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            wantsLayer = true
+            layer = playerLayer
+            playerLayer.backgroundColor = NSColor.black.cgColor
+            playerLayer.cornerRadius = 10
+            playerLayer.cornerCurve = .continuous
+            playerLayer.masksToBounds = true
+        }
+
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+    }
+}
+#endif

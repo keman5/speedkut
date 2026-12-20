@@ -1,6 +1,10 @@
 import AVFoundation
 import Foundation
+#if os(iOS)
 import UIKit
+#elseif os(macOS)
+import AppKit
+#endif
 import UniformTypeIdentifiers
 
 enum ProjectStoreError: LocalizedError {
@@ -104,6 +108,22 @@ final class ProjectStore: ObservableObject {
 
     // MARK: - 安全书签与文件夹管理
 
+    private static var bookmarkCreationOptions: URL.BookmarkCreationOptions {
+        #if os(macOS)
+        [.withSecurityScope]
+        #else
+        []
+        #endif
+    }
+
+    private static var bookmarkResolutionOptions: URL.BookmarkResolutionOptions {
+        #if os(macOS)
+        [.withSecurityScope]
+        #else
+        []
+        #endif
+    }
+
     private func restoreFolderBookmark() {
         guard let data = try? Data(contentsOf: bookmarkURL) else {
             selectedFolderURL = nil
@@ -113,7 +133,7 @@ final class ProjectStore: ObservableObject {
         var isStale = false
         guard let url = try? URL(
             resolvingBookmarkData: data,
-            options: [],
+            options: Self.bookmarkResolutionOptions,
             relativeTo: nil,
             bookmarkDataIsStale: &isStale
         ) else {
@@ -126,7 +146,7 @@ final class ProjectStore: ObservableObject {
         activeScopedURL = accessed ? url : nil
         selectedFolderURL = url
 
-        if isStale, let refreshed = try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) {
+        if isStale, let refreshed = try? url.bookmarkData(options: Self.bookmarkCreationOptions, includingResourceValuesForKeys: nil, relativeTo: nil) {
             try? refreshed.write(to: bookmarkURL, options: [.atomic])
         }
 
@@ -149,7 +169,7 @@ final class ProjectStore: ObservableObject {
         activeScopedURL = url
         selectedFolderURL = url
 
-        if let bookmark = try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) {
+        if let bookmark = try? url.bookmarkData(options: Self.bookmarkCreationOptions, includingResourceValuesForKeys: nil, relativeTo: nil) {
             try? bookmark.write(to: bookmarkURL, options: [.atomic])
         }
 

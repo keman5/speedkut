@@ -1,5 +1,9 @@
 import SwiftUI
+#if os(iOS)
 import UIKit
+#elseif os(macOS)
+import AppKit
+#endif
 import UniformTypeIdentifiers
 
 struct ProjectListView: View {
@@ -46,6 +50,16 @@ struct ProjectListView: View {
             if store.isScanning {
                 scanningOverlay
             }
+
+            #if os(macOS)
+            if let project = editingProject {
+                EditorRootView(project: project, store: store) {
+                    editingProject = nil
+                }
+                .id(project.id)
+                .transition(.opacity)
+            }
+            #endif
         }
         .preferredColorScheme(.dark)
         .fileImporter(
@@ -61,11 +75,13 @@ struct ProjectListView: View {
                 presentError(error.localizedDescription)
             }
         }
+        #if os(iOS)
         .fullScreenCover(item: $editingProject) { project in
             EditorRootView(project: project, store: store) {
                 editingProject = nil
             }
         }
+        #endif
         .alert(L10n.t("list.rename.title"), isPresented: $showRenameAlert) {
             TextField(L10n.t("list.rename.placeholder"), text: $renameText)
             Button(L10n.t("common.cancel"), role: .cancel) {
@@ -140,6 +156,10 @@ struct ProjectListView: View {
                         )
                         .clipShape(Circle())
                 }
+                #if os(macOS)
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                #endif
                 .accessibilityLabel(L10n.t("lang.menu.title"))
 
                 if store.selectedFolderURL != nil {
@@ -157,6 +177,7 @@ struct ProjectListView: View {
                             )
                             .clipShape(Circle())
                     }
+                    .buttonStyle(.plain)
                     .accessibilityLabel(L10n.t("list.refresh"))
                 }
 
@@ -171,6 +192,7 @@ struct ProjectListView: View {
                         .clipShape(Circle())
                         .shadow(color: ClipFlowTheme.accentOrange.opacity(0.45), radius: 8, y: 2)
                 }
+                .buttonStyle(.plain)
                 .accessibilityLabel(L10n.t(store.selectedFolderURL == nil ? "list.select_folder" : "list.change_folder"))
             }
         }
@@ -210,6 +232,7 @@ struct ProjectListView: View {
                     .background(ClipFlowTheme.iosBlue)
                     .clipShape(RoundedRectangle(cornerRadius: 11))
             }
+            .buttonStyle(.plain)
             .padding(.top, 4)
 
             Spacer()
@@ -249,6 +272,7 @@ struct ProjectListView: View {
                         .background(ClipFlowTheme.iosBlue)
                         .clipShape(RoundedRectangle(cornerRadius: 11))
                 }
+                .buttonStyle(.plain)
 
                 Button {
                     Task { await store.refreshFolder() }
@@ -265,6 +289,7 @@ struct ProjectListView: View {
                         )
                         .clipShape(RoundedRectangle(cornerRadius: 11))
                 }
+                .buttonStyle(.plain)
             }
             .padding(.top, 4)
 
@@ -409,8 +434,8 @@ struct ProjectListView: View {
     @ViewBuilder
     private func coverImage(for project: VideoProject) -> some View {
         if let url = store.coverURL(for: project),
-           let uiImage = UIImage(contentsOfFile: url.path) {
-            Image(uiImage: uiImage)
+           let image = PlatformImage(contentsOfFile: url.path) {
+            Image(platformImage: image)
                 .resizable()
                 .aspectRatio(contentMode: .fill)
         } else {

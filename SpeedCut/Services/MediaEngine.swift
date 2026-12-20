@@ -1,7 +1,11 @@
 import AVFoundation
 import CoreImage
 import Photos
+#if os(iOS)
 import UIKit
+#elseif os(macOS)
+import AppKit
+#endif
 
 /// 交互优先门控：用户正在搓轨/缩放/播放时，后台缩略图硬解与长视频波形磁盘扫描自动让路，
 /// 确保 100% VideoToolbox 解码器与闪存 I/O 带宽留给实时预览。
@@ -66,7 +70,7 @@ actor MediaEngine {
     static let shared = MediaEngine()
 
     /// 生成项目列表封面图（480×270，取 min(1.0, duration * 0.3)）
-    func generateCover(for url: URL, duration: Double) async -> UIImage? {
+    func generateCover(for url: URL, duration: Double) async -> PlatformImage? {
         let asset = AVURLAsset(url: url)
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
@@ -79,7 +83,7 @@ actor MediaEngine {
         guard let (cgImage, _) = try? await generator.image(at: time) else {
             return nil
         }
-        return UIImage(cgImage: cgImage)
+        return PlatformImage(cgImage: cgImage)
     }
 
     /// 读取视频显示宽高比（已应用 preferredTransform 旋转修正）
@@ -105,8 +109,8 @@ actor MediaEngine {
         duration: Double,
         count: Int,
         cacheDir: URL? = nil,
-        onBatch: @escaping @Sendable ([(Int, UIImage)]) -> Void
-    ) async -> [Int: UIImage] {
+        onBatch: @escaping @Sendable ([(Int, PlatformImage)]) -> Void
+    ) async -> [Int: PlatformImage] {
         let safeCount = max(1, count)
         let fm = FileManager.default
         if let cacheDir {
@@ -114,14 +118,14 @@ actor MediaEngine {
         }
 
         // 先尝试从磁盘缓存秒读（并在后台线程完成位图预解码，避免主线程 Canvas 绘制时再解 JPEG）
-        var results: [Int: UIImage] = [:]
+        var results: [Int: PlatformImage] = [:]
         var missingIndices: [Int] = []
         if let cacheDir {
-            var cachedBatch: [(Int, UIImage)] = []
+            var cachedBatch: [(Int, PlatformImage)] = []
             for idx in 0..<safeCount {
                 if Task.isCancelled { return results }
                 let fileURL = cacheDir.appendingPathComponent("\(idx).jpg")
-                if let rawImg = UIImage(contentsOfFile: fileURL.path) {
+                if let rawImg = PlatformImage(contentsOfFile: fileURL.path) {
                     let img = rawImg.preparingForDisplay() ?? rawImg
                     results[idx] = img
                     cachedBatch.append((idx, img))
@@ -153,7 +157,7 @@ actor MediaEngine {
         // 逐帧协作式解码（绝不一次性向 mediaserverd 塞入 60 个 4K 解码请求阻塞 AVPlayer.seek）：
         // 用户一旦触摸轨道，立即在当前 1 帧结束后挂起让路
         let step = duration / Double(safeCount)
-        var pendingBatch: [(Int, UIImage)] = []
+        var pendingBatch: [(Int, PlatformImage)] = []
 
         for idx in missingIndices {
             if Task.isCancelled { break }
@@ -163,7 +167,7 @@ actor MediaEngine {
             let sec = min(duration, (Double(idx) + 0.5) * step)
             let cm = CMTime(seconds: sec, preferredTimescale: 600)
             if let (cgImage, _) = try? await generator.image(at: cm) {
-                let rawImg = UIImage(cgImage: cgImage)
+                let rawImg = PlatformImage(cgImage: cgImage)
                 if let cacheDir, let data = rawImg.jpegData(compressionQuality: 0.65) {
                     let dst = cacheDir.appendingPathComponent("\(idx).jpg")
                     try? data.write(to: dst, options: [.atomic])

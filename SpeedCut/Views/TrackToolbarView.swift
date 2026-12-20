@@ -81,6 +81,7 @@ struct TrackToolbarView: View {
             .clipShape(RoundedRectangle(cornerRadius: 10))
             .shadow(color: ClipFlowTheme.iosRed.opacity(isMarking ? 0.65 : 0.42), radius: 8, y: 2)
         }
+        .buttonStyle(.plain)
         .fixedSize()
     }
 
@@ -98,6 +99,7 @@ struct TrackToolbarView: View {
                     .background(Color.white)
                     .clipShape(Circle())
             }
+            .buttonStyle(.plain)
 
             // 后退 / 前进微调 ±0.1s
             stepButton(systemName: "chevron.left") {
@@ -175,6 +177,7 @@ struct TrackToolbarView: View {
             )
             .clipShape(RoundedRectangle(cornerRadius: 7))
         }
+        .buttonStyle(.plain)
         .fixedSize()
     }
 
@@ -195,6 +198,7 @@ struct TrackToolbarView: View {
             .clipShape(RoundedRectangle(cornerRadius: 8))
             .shadow(color: ClipFlowTheme.accentOrange.opacity(0.45), radius: 8, y: 2)
         }
+        .buttonStyle(.plain)
         .fixedSize()
     }
 
@@ -227,6 +231,10 @@ struct TrackToolbarView: View {
             .clipShape(RoundedRectangle(cornerRadius: 8))
             .shadow(color: ClipFlowTheme.iosBlue.opacity(0.38), radius: 6, y: 2)
         }
+        #if os(macOS)
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        #endif
         .disabled(disabled)
         .opacity(disabled ? 0.35 : 1.0)
         .fixedSize()
@@ -245,6 +253,7 @@ struct TrackToolbarView: View {
                 )
                 .clipShape(RoundedRectangle(cornerRadius: 6))
         }
+        .buttonStyle(.plain)
     }
 
     private func compactButton(title: String, action: @escaping () -> Void) -> some View {
@@ -261,6 +270,7 @@ struct TrackToolbarView: View {
                 )
                 .clipShape(RoundedRectangle(cornerRadius: 7))
         }
+        .buttonStyle(.plain)
         .fixedSize()
     }
 }

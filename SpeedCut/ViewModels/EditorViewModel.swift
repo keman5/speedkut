@@ -1,8 +1,13 @@
 import AVFoundation
 import QuartzCore
 import SwiftUI
+#if os(iOS)
 import UIKit
+#elseif os(macOS)
+import AppKit
+#endif
 
+#if os(iOS)
 /// 轻量弱引用桥接，避免 CADisplayLink 强持有 ViewModel 造成循环引用
 @MainActor
 private final class DisplayLinkProxy: NSObject {
@@ -12,6 +17,7 @@ private final class DisplayLinkProxy: NSObject {
         target?.onDisplayLinkTick(timestamp: link.timestamp)
     }
 }
+#endif
 
 @MainActor
 final class EditorViewModel: ObservableObject {
@@ -85,8 +91,12 @@ final class EditorViewModel: ObservableObject {
     @Published private(set) var redoStack: [HistorySnapshot] = []
 
     // VSync 帧循环与惯性（平时完全暂停，0 空闲开销）
+    #if os(iOS)
     private var displayLink: CADisplayLink?
     private let displayLinkProxy = DisplayLinkProxy()
+    #elseif os(macOS)
+    private var macFrameTimer: Timer?
+    #endif
     private var lastDisplayTimestamp: CFTimeInterval?
     private var inertiaVelocityPx: Double = 0 // 每 1/60s 参考帧的像素速度
     private var capturedCoastingVelocityPx: Double = 0
@@ -120,9 +130,7 @@ final class EditorViewModel: ObservableObject {
     private var seekGeneration: UInt64 = 0
 
     // 震动反馈
-    private let lightHaptic = UIImpactFeedbackGenerator(style: .light)
-    private let mediumHaptic = UIImpactFeedbackGenerator(style: .medium)
-    private let notifyHaptic = UINotificationFeedbackGenerator()
+    private let haptics = PlatformHaptics()
 
     var isLoadingVideo: Bool {
         isAnalyzingWave
@@ -175,7 +183,11 @@ final class EditorViewModel: ObservableObject {
     }
 
     deinit {
+        #if os(iOS)
         displayLink?.invalidate()
+        #elseif os(macOS)
+        macFrameTimer?.invalidate()
+        #endif
         exportTask?.cancel()
         loadWaveTask?.cancel()
         loadAspectTask?.cancel()
@@ -184,21 +196,41 @@ final class EditorViewModel: ObservableObject {
     // MARK: - VSync DisplayLink（仅在播放或惯性滑行时激活）
 
     private func setupDisplayLink() {
+        #if os(iOS)
         displayLinkProxy.target = self
         let link = CADisplayLink(target: displayLinkProxy, selector: #selector(DisplayLinkProxy.onFrame(_:)))
         link.isPaused = true
         link.add(to: .main, forMode: .common)
         displayLink = link
+        #endif
     }
 
     private func updateDisplayLinkRunning() {
         let shouldRun = isPlaying || isCoastingInertia
+        #if os(iOS)
         if displayLink?.isPaused == shouldRun {
             if shouldRun {
                 lastDisplayTimestamp = nil
             }
             displayLink?.isPaused = !shouldRun
         }
+        #elseif os(macOS)
+        if shouldRun {
+            if macFrameTimer == nil {
+                lastDisplayTimestamp = nil
+                let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        self?.onDisplayLinkTick(timestamp: CACurrentMediaTime())
+                    }
+                }
+                RunLoop.main.add(timer, forMode: .common)
+                macFrameTimer = timer
+            }
+        } else {
+            macFrameTimer?.invalidate()
+            macFrameTimer = nil
+        }
+        #endif
     }
 
     // MARK: - 媒体加载与生命周期
@@ -262,8 +294,13 @@ final class EditorViewModel: ObservableObject {
 
     func teardown() {
         flushPersist()
+        #if os(iOS)
         displayLink?.invalidate()
         displayLink = nil
+        #elseif os(macOS)
+        macFrameTimer?.invalidate()
+        macFrameTimer = nil
+        #endif
         settleWorkItem?.cancel()
         settleWorkItem = nil
         loadWaveTask?.cancel()
@@ -386,7 +423,7 @@ final class EditorViewModel: ObservableObject {
         clips = snap.clips
         currentTime = min(snap.currentTime, totalDuration)
         seekExactNow()
-        lightHaptic.impactOccurred()
+        haptics.light()
         toast(L10n.t("toast.undo"))
     }
 
@@ -397,7 +434,7 @@ final class EditorViewModel: ObservableObject {
         clips = snap.clips
         currentTime = min(snap.currentTime, totalDuration)
         seekExactNow()
-        lightHaptic.impactOccurred()
+        haptics.light()
         toast(L10n.t("toast.redo"))
     }
 
@@ -462,7 +499,7 @@ final class EditorViewModel: ObservableObject {
         inertiaVelocityPx = 0
         if isPlaying {
             pause()
-            lightHaptic.impactOccurred()
+            haptics.light()
             return
         }
 
@@ -475,7 +512,7 @@ final class EditorViewModel: ObservableObject {
                 currentTime = timelineStart(forClipAt: nextIdx) + 0.001
             } else {
                 toast(L10n.t("toast.no_playable_clips"))
-                notifyHaptic.notificationOccurred(.warning)
+                haptics.notifyWarning()
                 return
             }
         }
@@ -485,7 +522,7 @@ final class EditorViewModel: ObservableObject {
         isPlaying = true
         seekExactNow()
         player.play()
-        lightHaptic.impactOccurred()
+        haptics.light()
     }
 
     func pause() {
@@ -509,7 +546,7 @@ final class EditorViewModel: ObservableObject {
         inertiaSeekDirection = 0
         currentTime = max(0, min(totalDuration, currentTime + delta))
         seekExactNow()
-        lightHaptic.impactOccurred()
+        haptics.light()
     }
 
     /// 手指刚触碰轨道：若轨道正在惯性滑行，捕获当前残余速度供同向连续快滑叠加，同时立即刹停画面
@@ -668,7 +705,7 @@ final class EditorViewModel: ObservableObject {
 
     func setSkipMode(_ skip: Bool) {
         skipMarked = skip
-        lightHaptic.impactOccurred()
+        haptics.light()
         toast(skip ? L10n.t("toast.mode.skip") : L10n.t("toast.mode.raw"))
     }
 
@@ -974,14 +1011,14 @@ final class EditorViewModel: ObservableObject {
             let startTl = max(0, min(anchor, currentTime))
             let endTl = min(totalDuration, max(anchor, currentTime))
             guard endTl - startTl >= 0.15 else {
-                lightHaptic.impactOccurred()
+                haptics.light()
                 toast(L10n.t("toast.range.too_short"))
                 return
             }
             applyMarkDeleteRange(startTl: startTl, endTl: endTl)
         } else {
             markRangeAnchor = currentTime
-            mediumHaptic.impactOccurred()
+            haptics.medium()
             toast(L10n.f("toast.range.started", ClipFlowTheme.fmtShort(currentTime)))
         }
     }
@@ -989,7 +1026,7 @@ final class EditorViewModel: ObservableObject {
     func cancelRangeMark() {
         guard markRangeAnchor != nil else { return }
         markRangeAnchor = nil
-        lightHaptic.impactOccurred()
+        haptics.light()
         toast(L10n.t("toast.range.cancelled"))
     }
 
@@ -1064,7 +1101,7 @@ final class EditorViewModel: ObservableObject {
         clips = merged
         currentTime = min(currentTime, totalDuration)
         cutFlashToken += 1
-        notifyHaptic.notificationOccurred(.success)
+        haptics.notifySuccess()
         toast(L10n.f("toast.range.marked", ClipFlowTheme.fmtShort(startTl), ClipFlowTheme.fmtShort(endTl), endTl - startTl))
     }
 
@@ -1073,7 +1110,7 @@ final class EditorViewModel: ObservableObject {
         guard let res = currentResolution else { return }
         if res.localOffset < 0.4 || res.duration - res.localOffset < 0.4 {
             toast(L10n.t("toast.split.too_close"))
-            notifyHaptic.notificationOccurred(.warning)
+            haptics.notifyWarning()
             return
         }
 
@@ -1098,7 +1135,7 @@ final class EditorViewModel: ObservableObject {
 
         clips.replaceSubrange(res.index...res.index, with: [leftClip, rightClip])
         cutFlashToken += 1
-        mediumHaptic.impactOccurred()
+        haptics.medium()
 
         if markSide == .left {
             toast(L10n.t("toast.split.left"))
@@ -1117,7 +1154,7 @@ final class EditorViewModel: ObservableObject {
         clips[index].markedDelete = clips[index].markedDelete && clips[index + 1].markedDelete
         clips[index].tag = ""
         clips.remove(at: index + 1)
-        mediumHaptic.impactOccurred()
+        haptics.medium()
         toast(L10n.t("toast.merged"))
     }
 
@@ -1142,7 +1179,7 @@ final class EditorViewModel: ObservableObject {
         pushHistory()
         clips[index].markedDelete.toggle()
         syncActiveClipState()
-        lightHaptic.impactOccurred()
+        haptics.light()
         let msgKey = clips[index].markedDelete ? "toast.clip.marked" : "toast.clip.unmarked"
         toast(L10n.f(msgKey, index + 1))
     }
@@ -1186,7 +1223,7 @@ final class EditorViewModel: ObservableObject {
         currentTime = min(currentTime, totalDuration)
         seekExactNow()
         let saved = newClips.filter { $0.markedDelete }.reduce(0.0) { $0 + $1.duration }
-        notifyHaptic.notificationOccurred(.success)
+        haptics.notifySuccess()
         toast(L10n.f("toast.smart.done", silentRanges.count, saved))
     }
 
@@ -1196,7 +1233,7 @@ final class EditorViewModel: ObservableObject {
             clips[i].markedDelete.toggle()
         }
         syncActiveClipState()
-        lightHaptic.impactOccurred()
+        haptics.light()
         toast(L10n.t("toast.inverted"))
     }
 
@@ -1206,7 +1243,7 @@ final class EditorViewModel: ObservableObject {
             clips[i].markedDelete = false
         }
         syncActiveClipState()
-        lightHaptic.impactOccurred()
+        haptics.light()
         toast(L10n.t("toast.cleared"))
     }
 
@@ -1228,7 +1265,7 @@ final class EditorViewModel: ObservableObject {
         ]
         currentTime = min(keepSrc, totalDuration)
         seekExactNow()
-        mediumHaptic.impactOccurred()
+        haptics.medium()
         toast(L10n.t("toast.reset_cuts.done"))
     }
 
@@ -1250,7 +1287,7 @@ final class EditorViewModel: ObservableObject {
         }
         guard !keptClips.isEmpty else {
             toast(L10n.t("toast.keep_at_least_one"))
-            notifyHaptic.notificationOccurred(.warning)
+            haptics.notifyWarning()
             return
         }
         let delDur = delClips.reduce(0.0) { $0 + $1.duration }
@@ -1260,7 +1297,7 @@ final class EditorViewModel: ObservableObject {
         currentTime = min(currentTime, totalDuration)
         showBatchModal = false
         seekExactNow()
-        notifyHaptic.notificationOccurred(.success)
+        haptics.notifySuccess()
         toast(L10n.f("toast.batch.deleted", delClips.count, delDur))
     }
 
@@ -1270,7 +1307,7 @@ final class EditorViewModel: ObservableObject {
         let dur = clips[index].duration
         currentTime = start + min(0.2, dur / 2)
         seekExactNow()
-        lightHaptic.impactOccurred()
+        haptics.light()
         toast(L10n.f("toast.jumped_to_clip", index + 1))
     }
 
@@ -1322,13 +1359,13 @@ final class EditorViewModel: ObservableObject {
                 if isToFolder {
                     onExportedToFolder?()
                 }
-                notifyHaptic.notificationOccurred(.success)
+                haptics.notifySuccess()
             } catch {
                 exportError = error.localizedDescription
                 exportTitle = L10n.t("export.title.failed")
                 exportSubtitle = error.localizedDescription
                 exportFinished = true
-                notifyHaptic.notificationOccurred(.error)
+                haptics.notifyError()
             }
         }
     }
@@ -1346,6 +1383,7 @@ final class EditorViewModel: ObservableObject {
     // MARK: - 横竖屏切换
 
     func toggleOrientation(currentlyLandscape: Bool) {
+        #if os(iOS)
         guard let windowScene = UIApplication.shared.connectedScenes
             .compactMap({ $0 as? UIWindowScene })
             .first else { return }
@@ -1357,5 +1395,6 @@ final class EditorViewModel: ObservableObject {
                 _ = error
             }
         }
+        #endif
     }
 }
