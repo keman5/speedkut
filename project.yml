@@ -5,6 +5,10 @@ options:
     iOS: "17.0"
   xcodeVersion: "16.0"
   createIntermediateGroups: true
+  developmentLanguage: zh-Hans
+  knownRegions:
+    - zh-Hans
+    - en
 settings:
   base:
     SWIFT_VERSION: "5.0"

@@ -1,0 +1,150 @@
+/* App & Project List */
+"app.name" = "SpeedCut";
+"app.subtitle" = "Fast Scrubbing · Batch Trim";
+"lang.menu.title" = "Language";
+"lang.system" = "System Default";
+"lang.zh_hans" = "简体中文";
+"lang.en" = "English";
+
+"list.import.photos" = "Import from Photos";
+"list.import.files" = "Import from Files";
+"list.select_folder" = "Select Folder";
+"list.change_folder" = "Change Folder";
+"list.refresh" = "Refresh";
+"list.scanning" = "Scanning folder…";
+"list.scanning.progress" = "Scanning %d/%d…";
+"list.empty.no_folder.title" = "No Video Folder Selected";
+"list.empty.no_folder.subtitle" = "Choose a folder of videos to edit directly in place with zero duplicate storage";
+"list.empty.folder_subtitle" = "No video files found in this folder. Refresh or pick another folder.";
+"list.folder.failed.title" = "Unable to Open Folder";
+"list.empty.title" = "No Videos Yet";
+"list.empty.subtitle" = "Import a video to start fast scrubbing and batch trimming";
+"list.rename.title" = "Rename Project";
+"list.rename.placeholder" = "Enter new name";
+"list.import.failed.title" = "Import Failed";
+"list.import.failed.unknown" = "An unknown error occurred";
+"list.delete.confirm.title" = "Delete \"%@\"?";
+"list.delete.confirm.message" = "This will permanently delete the original video file from the selected folder.";
+"list.card.stats" = "%d clips · Keep %@";
+"list.card.marked" = "Del %d";
+"list.card.missing" = "File Missing";
+"list.card.edited" = "Edited %@";
+"list.importing" = "Importing…";
+"list.importing.progress" = "Importing %d/%d…";
+
+/* Common Actions */
+"common.cancel" = "Cancel";
+"common.save" = "Save";
+"common.ok" = "OK";
+"common.delete" = "Delete";
+"common.rename" = "Rename";
+
+/* Header & Preview */
+"header.smart_mark" = "Smart Mark";
+"header.reset_cuts_a11y" = "Reset All Cuts";
+"header.to_portrait" = "Portrait";
+"header.to_landscape" = "Landscape";
+"header.batch" = "Batch";
+"header.mode.raw" = "Full";
+"header.mode.skip" = "Skip Del";
+"preview.marked_banner" = "🗑 Marked to Delete · Remove in Batch";
+"preview.clip_status.delete" = "Clip #%d · Delete";
+"preview.clip_status.keep" = "Clip #%d · Keep";
+"preview.analyzing_wave" = "Analyzing audio…";
+
+/* Track Toolbar & Timeline */
+"toolbar.cut_left" = "◀Cut L";
+"toolbar.cut_right" = "Cut R▶";
+"toolbar.range_mark.start" = "Mark";
+"toolbar.range_mark.end" = "End Mark";
+"toolbar.unmark.short" = "Keep";
+"toolbar.unmark.full" = "Unmark";
+"toolbar.mark.short" = "Del";
+"toolbar.mark.full" = "Mark Del";
+"toolbar.cut" = "Split";
+"toolbar.export" = "Export";
+"timeline.badge.delete_dur" = "🗑 Del · %@";
+"timeline.badge.delete" = "🗑 Del";
+"timeline.range.span" = "Delete Range · %.1fs";
+"timeline.range.anchor" = "Start";
+"timeline.toast.trimmed" = "Split point adjusted";
+
+/* Batch Operations Sheet */
+"batch.title" = "Batch · Clip Manager";
+"batch.subtitle" = "Mark clips to delete and remove them seamlessly, or export kept clips directly";
+"batch.stat.total" = "Total Clips";
+"batch.stat.kept" = "Kept";
+"batch.stat.deleted" = "Marked Delete";
+"batch.stat.value" = "%d · %.1fs";
+"batch.quick.smart" = "Smart Mark";
+"batch.quick.invert" = "Invert";
+"batch.quick.clear" = "Clear";
+"batch.quick.reset_cuts" = "Reset Cuts";
+"batch.tip.jump" = "Tap row to preview";
+"batch.row.delete" = "🗑 Delete";
+"batch.row.keep" = "✓ Keep";
+"batch.action.delete" = "🗑 Delete Marked Clips (%d)";
+"batch.action.export" = "🚀 Export Kept Clips";
+"batch.export.share" = "Share / Save to Files";
+"batch.export.done" = "Done";
+
+/* Zoom Labels */
+"zoom.overview" = "Overview";
+"zoom.rough" = "Rough Cut";
+"zoom.standard" = "Standard";
+"zoom.frame" = "Frame-Precise";
+
+/* Clips & Toasts */
+"clip.default_label" = "Clip %@ – %@";
+"clip.tag.keep" = "Kept";
+"clip.tag.silence" = "Silence";
+"toast.undo" = "Undone";
+"toast.redo" = "Redone";
+"toast.no_playable_clips" = "No kept clips to play";
+"toast.mode.skip" = "Skip Preview: automatically skips deleted clips";
+"toast.mode.raw" = "Full Preview: plays all clips";
+"toast.range.too_short" = "Mark cancelled (range too short)";
+"toast.range.started" = "Start set at %@ — scrub and tap again to finish";
+"toast.range.cancelled" = "Range mark cancelled";
+"toast.range.marked" = "Marked range %@ – %@ (%.1fs)";
+"toast.split.too_close" = "Move playhead at least 0.4s away from clip edge";
+"toast.split.left" = "Split and marked left clip for deletion";
+"toast.split.right" = "Split and marked right clip for deletion";
+"toast.split.at" = "Split at %@";
+"toast.merged" = "Merged adjacent clips";
+"toast.clip.marked" = "Clip #%d marked for deletion";
+"toast.clip.unmarked" = "Clip #%d unmarked";
+"toast.wave.analyzing" = "Analyzing audio waveform, please wait";
+"toast.smart.none" = "No obvious silent pauses detected";
+"toast.smart.done" = "⚡ Auto-marked %d silent clips (%.1fs total)";
+"toast.inverted" = "Inverted all clip marks";
+"toast.cleared" = "Cleared all delete marks";
+"toast.reset_cuts.none" = "No split points to reset";
+"toast.reset_cuts.done" = "Reset all split points to full video";
+"toast.keep_at_least_one" = "At least 1 clip must be kept";
+"toast.batch.none_marked" = "No clips marked for deletion";
+"toast.batch.deleted" = "Deleted %d clips, saved %.1fs (undoable)";
+"toast.jumped_to_clip" = "Jumped to Clip #%d";
+"toast.rotate_device" = "Rotate device to switch orientation";
+
+/* Export & Media Errors */
+"export.dest.folder" = "Export to Original Folder (v1/v2)";
+"export.dest.photos" = "Export to Photos";
+"export.title.running" = "Exporting kept clips...";
+"export.subtitle.running" = "Hardware-accelerated remuxing, please wait...";
+"export.title.done" = "Export complete, saved to Photos";
+"export.title.done_folder" = "Export complete, saved to original folder";
+"export.subtitle.done" = "%@ (%d kept clips)";
+"export.title.failed" = "Export failed";
+"export.toast.done" = "Kept clips saved to Photos";
+"export.toast.done_folder" = "Kept clips saved to original folder";
+"media.default_video_name" = "Video";
+"store.default_video_prefix" = "Video ";
+"error.invalid_duration" = "Unable to read video duration";
+"error.folder_denied" = "Unable to access the selected folder. Please select it again.";
+"error.no_kept_clips" = "At least 1 clip must be kept";
+"error.export_session" = "Unable to create video export session";
+"error.export_failed" = "Export failed: %@";
+"error.export_cancelled" = "Export cancelled";
+"error.photo_denied" = "Photo Library access denied. Enable it in Settings.";
+"error.unknown" = "Unknown error";

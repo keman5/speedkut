@@ -24,7 +24,7 @@ struct TrackToolbarView: View {
                         exportButton
                     }
                     HStack(spacing: 4) {
-                        compactButton(title: "◀切左") {
+                        compactButton(title: L10n.t("toolbar.cut_left")) {
                             vm.splitAtPlayhead(markSide: .left)
                         }
                         markCurrentButton(shortTitle: true)
@@ -32,7 +32,7 @@ struct TrackToolbarView: View {
                         rangeMarkButton
                         Spacer(minLength: 4)
                         cutButton
-                        compactButton(title: "切右▶") {
+                        compactButton(title: L10n.t("toolbar.cut_right")) {
                             vm.splitAtPlayhead(markSide: .right)
                         }
                     }
@@ -59,7 +59,7 @@ struct TrackToolbarView: View {
             HStack(spacing: 5) {
                 Image(systemName: isMarking ? "stop.circle.fill" : "flag.fill")
                     .font(.system(size: 12, weight: .bold))
-                Text(isMarking ? "结束标记" : "标记")
+                Text(isMarking ? L10n.t("toolbar.range_mark.end") : L10n.t("toolbar.range_mark.start"))
                     .font(.system(size: 12.5, weight: isMarking ? .heavy : .bold))
             }
             .foregroundStyle(.white)
@@ -138,10 +138,10 @@ struct TrackToolbarView: View {
 
     private var rightControls: some View {
         HStack(spacing: 5) {
-            compactButton(title: "◀切左") {
+            compactButton(title: L10n.t("toolbar.cut_left")) {
                 vm.splitAtPlayhead(markSide: .left)
             }
-            compactButton(title: "切右▶") {
+            compactButton(title: L10n.t("toolbar.cut_right")) {
                 vm.splitAtPlayhead(markSide: .right)
             }
             markCurrentButton(shortTitle: true)
@@ -153,8 +153,8 @@ struct TrackToolbarView: View {
     private func markCurrentButton(shortTitle: Bool) -> some View {
         let isMarkedDelete = vm.activeClipMarkedDelete
         let labelText = isMarkedDelete
-            ? (shortTitle ? "取消" : "取消标删")
-            : (shortTitle ? "标删" : "标记删除")
+            ? L10n.t(shortTitle ? "toolbar.unmark.short" : "toolbar.unmark.full")
+            : L10n.t(shortTitle ? "toolbar.mark.short" : "toolbar.mark.full")
 
         return Button {
             vm.toggleCurrentMarkDelete()
@@ -185,7 +185,7 @@ struct TrackToolbarView: View {
             HStack(spacing: 3) {
                 Image(systemName: "scissors")
                     .font(.system(size: 11, weight: .bold))
-                Text("切割")
+                Text(L10n.t("toolbar.cut"))
                     .font(.system(size: 11.5, weight: .heavy))
             }
             .foregroundStyle(.white)
@@ -200,13 +200,24 @@ struct TrackToolbarView: View {
 
     private var exportButton: some View {
         let disabled = vm.keptCount == 0
-        return Button {
-            vm.exportKeptDirect()
+        return Menu {
+            if let folder = vm.sourceFolderURL {
+                Button {
+                    vm.exportKeptDirect(to: .originalFolder(folder))
+                } label: {
+                    Label(L10n.t("export.dest.folder"), systemImage: "folder.badge.plus")
+                }
+            }
+            Button {
+                vm.exportKeptDirect(to: .photos)
+            } label: {
+                Label(L10n.t("export.dest.photos"), systemImage: "photo.on.rectangle")
+            }
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: "square.and.arrow.up")
                     .font(.system(size: 11, weight: .bold))
-                Text("导出")
+                Text(L10n.t("toolbar.export"))
                     .font(.system(size: 11.5, weight: .bold))
             }
             .foregroundStyle(.white)

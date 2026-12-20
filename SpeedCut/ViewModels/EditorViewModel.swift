@@ -23,8 +23,11 @@ final class EditorViewModel: ObservableObject {
     // 项目与持久化
     let project: VideoProject
     let videoURL: URL
+    let sourceFolderURL: URL?
     let cacheDir: URL?
     private let persist: ([ClipSegment]) -> Void
+    private let onExportedToFolder: (() -> Void)?
+    private var lastExportedToFolder: Bool = false
     private var persistWorkItem: DispatchWorkItem?
     private var loadWaveTask: Task<Void, Never>?
     private var loadAspectTask: Task<Void, Never>?
@@ -71,8 +74,8 @@ final class EditorViewModel: ObservableObject {
     @Published var showBatchModal: Bool = false
     @Published var isExporting: Bool = false
     @Published var exportProgress: Double = 0
-    @Published var exportTitle: String = "正在导出保留片段..."
-    @Published var exportSubtitle: String = "硬件加速无损封装中，请稍候..."
+    @Published var exportTitle: String = L10n.t("export.title.running")
+    @Published var exportSubtitle: String = L10n.t("export.subtitle.running")
     @Published var exportFinished: Bool = false
     @Published var exportError: String?
     @Published var exportedFileURL: URL?
@@ -128,13 +131,17 @@ final class EditorViewModel: ObservableObject {
     init(
         project: VideoProject,
         videoURL: URL,
+        sourceFolderURL: URL? = nil,
         cacheDir: URL? = nil,
-        persist: @escaping ([ClipSegment]) -> Void
+        persist: @escaping ([ClipSegment]) -> Void,
+        onExportedToFolder: (() -> Void)? = nil
     ) {
         self.project = project
         self.videoURL = videoURL
+        self.sourceFolderURL = sourceFolderURL
         self.cacheDir = cacheDir
         self.persist = persist
+        self.onExportedToFolder = onExportedToFolder
 
         if project.clips.isEmpty {
             self.clips = [
@@ -314,10 +321,10 @@ final class EditorViewModel: ObservableObject {
     }
 
     var zoomLabel: String {
-        if zoom < 1.0 { return "全景总览" }
-        if zoom < 2.2 { return "快速粗剪" }
-        if zoom < 4.5 { return "标准剪辑" }
-        return "精细帧级"
+        if zoom < 1.0 { return L10n.t("zoom.overview") }
+        if zoom < 2.2 { return L10n.t("zoom.rough") }
+        if zoom < 4.5 { return L10n.t("zoom.standard") }
+        return L10n.t("zoom.frame")
     }
 
     var currentResolution: TimelineResolution? {
@@ -361,7 +368,7 @@ final class EditorViewModel: ObservableObject {
 
     func label(for clip: ClipSegment) -> String {
         if !clip.tag.isEmpty { return clip.tag }
-        return "片段 \(ClipFlowTheme.fmtShort(clip.srcStart)) – \(ClipFlowTheme.fmtShort(clip.srcEnd))"
+        return L10n.f("clip.default_label", ClipFlowTheme.fmtShort(clip.srcStart), ClipFlowTheme.fmtShort(clip.srcEnd))
     }
 
     // MARK: - 历史记录
@@ -380,7 +387,7 @@ final class EditorViewModel: ObservableObject {
         currentTime = min(snap.currentTime, totalDuration)
         seekExactNow()
         lightHaptic.impactOccurred()
-        toast("已撤销上一步操作")
+        toast(L10n.t("toast.undo"))
     }
 
     func redo() {
@@ -391,7 +398,7 @@ final class EditorViewModel: ObservableObject {
         currentTime = min(snap.currentTime, totalDuration)
         seekExactNow()
         lightHaptic.impactOccurred()
-        toast("已重做")
+        toast(L10n.t("toast.redo"))
     }
 
     // MARK: - Toast 与 HUD
@@ -467,7 +474,7 @@ final class EditorViewModel: ObservableObject {
             if let nextIdx = nextPlayableIndex(after: cur.index) {
                 currentTime = timelineStart(forClipAt: nextIdx) + 0.001
             } else {
-                toast("没有可播放的保留片段")
+                toast(L10n.t("toast.no_playable_clips"))
                 notifyHaptic.notificationOccurred(.warning)
                 return
             }
@@ -662,7 +669,7 @@ final class EditorViewModel: ObservableObject {
     func setSkipMode(_ skip: Bool) {
         skipMarked = skip
         lightHaptic.impactOccurred()
-        toast(skip ? "跳删预览：自动跳过已标删片段" : "原片预览：完整播放所有片段")
+        toast(skip ? L10n.t("toast.mode.skip") : L10n.t("toast.mode.raw"))
     }
 
     private func nextPlayableIndex(after index: Int) -> Int? {
@@ -968,14 +975,14 @@ final class EditorViewModel: ObservableObject {
             let endTl = min(totalDuration, max(anchor, currentTime))
             guard endTl - startTl >= 0.15 else {
                 lightHaptic.impactOccurred()
-                toast("已取消标记（区间过短）")
+                toast(L10n.t("toast.range.too_short"))
                 return
             }
             applyMarkDeleteRange(startTl: startTl, endTl: endTl)
         } else {
             markRangeAnchor = currentTime
             mediumHaptic.impactOccurred()
-            toast("已设标记起点 \(ClipFlowTheme.fmtShort(currentTime))，滑动后再次点击结束标记")
+            toast(L10n.f("toast.range.started", ClipFlowTheme.fmtShort(currentTime)))
         }
     }
 
@@ -983,7 +990,7 @@ final class EditorViewModel: ObservableObject {
         guard markRangeAnchor != nil else { return }
         markRangeAnchor = nil
         lightHaptic.impactOccurred()
-        toast("已取消区间标记")
+        toast(L10n.t("toast.range.cancelled"))
     }
 
     private func applyMarkDeleteRange(startTl: Double, endTl: Double) {
@@ -1058,14 +1065,14 @@ final class EditorViewModel: ObservableObject {
         currentTime = min(currentTime, totalDuration)
         cutFlashToken += 1
         notifyHaptic.notificationOccurred(.success)
-        toast("已标删区间 \(ClipFlowTheme.fmtShort(startTl)) – \(ClipFlowTheme.fmtShort(endTl))（\(String(format: "%.1fs", endTl - startTl))）")
+        toast(L10n.f("toast.range.marked", ClipFlowTheme.fmtShort(startTl), ClipFlowTheme.fmtShort(endTl), endTl - startTl))
     }
 
     func splitAtPlayhead(markSide: MarkSide? = nil) {
         markRangeAnchor = nil
         guard let res = currentResolution else { return }
         if res.localOffset < 0.4 || res.duration - res.localOffset < 0.4 {
-            toast("请将播放头搓离片段边界 0.4s 再切割")
+            toast(L10n.t("toast.split.too_close"))
             notifyHaptic.notificationOccurred(.warning)
             return
         }
@@ -1094,11 +1101,11 @@ final class EditorViewModel: ObservableObject {
         mediumHaptic.impactOccurred()
 
         if markSide == .left {
-            toast("已切割并标记删除左侧片段")
+            toast(L10n.t("toast.split.left"))
         } else if markSide == .right {
-            toast("已切割并标记删除右侧片段")
+            toast(L10n.t("toast.split.right"))
         } else {
-            toast("已在 \(ClipFlowTheme.fmtShort(currentTime)) 切割")
+            toast(L10n.f("toast.split.at", ClipFlowTheme.fmtShort(currentTime)))
         }
     }
 
@@ -1111,7 +1118,7 @@ final class EditorViewModel: ObservableObject {
         clips[index].tag = ""
         clips.remove(at: index + 1)
         mediumHaptic.impactOccurred()
-        toast("已合并相邻片段")
+        toast(L10n.t("toast.merged"))
     }
 
     func beginTrimBoundary() {
@@ -1136,8 +1143,8 @@ final class EditorViewModel: ObservableObject {
         clips[index].markedDelete.toggle()
         syncActiveClipState()
         lightHaptic.impactOccurred()
-        let suffix = clips[index].markedDelete ? " 已标记删除" : " 已取消标删"
-        toast("片段 #\(index + 1)\(suffix)")
+        let msgKey = clips[index].markedDelete ? "toast.clip.marked" : "toast.clip.unmarked"
+        toast(L10n.f(msgKey, index + 1))
     }
 
     func toggleCurrentMarkDelete() {
@@ -1147,13 +1154,13 @@ final class EditorViewModel: ObservableObject {
 
     func smartMarkWaste() {
         guard !waveform.isEmpty else {
-            toast("波形分析中，请稍候再试")
+            toast(L10n.t("toast.wave.analyzing"))
             return
         }
         let duration = sourceDuration
         let silentRanges = MediaEngine.detectSilentRanges(waveform: waveform, duration: duration)
         guard !silentRanges.isEmpty else {
-            toast("未检测到明显静音停顿片段")
+            toast(L10n.t("toast.smart.none"))
             return
         }
 
@@ -1161,15 +1168,15 @@ final class EditorViewModel: ObservableObject {
         var cursor = 0.0
         for (start, end) in silentRanges {
             if start - cursor >= 0.4 {
-                newClips.append(ClipSegment(id: ClipSegment.newID(), srcStart: cursor, srcEnd: start, markedDelete: false, tag: "保留画面"))
+                newClips.append(ClipSegment(id: ClipSegment.newID(), srcStart: cursor, srcEnd: start, markedDelete: false, tag: L10n.t("clip.tag.keep")))
             }
             if end - start >= 0.4 {
-                newClips.append(ClipSegment(id: ClipSegment.newID(), srcStart: start, srcEnd: end, markedDelete: true, tag: "静音停顿"))
+                newClips.append(ClipSegment(id: ClipSegment.newID(), srcStart: start, srcEnd: end, markedDelete: true, tag: L10n.t("clip.tag.silence")))
             }
             cursor = end
         }
         if duration - cursor >= 0.4 {
-            newClips.append(ClipSegment(id: ClipSegment.newID(), srcStart: cursor, srcEnd: duration, markedDelete: false, tag: "保留画面"))
+            newClips.append(ClipSegment(id: ClipSegment.newID(), srcStart: cursor, srcEnd: duration, markedDelete: false, tag: L10n.t("clip.tag.keep")))
         }
 
         guard !newClips.isEmpty else { return }
@@ -1180,7 +1187,7 @@ final class EditorViewModel: ObservableObject {
         seekExactNow()
         let saved = newClips.filter { $0.markedDelete }.reduce(0.0) { $0 + $1.duration }
         notifyHaptic.notificationOccurred(.success)
-        toast("⚡ 已自动切出并标删 \(silentRanges.count) 段静音废片（共 \(String(format: "%.1f", saved))s）")
+        toast(L10n.f("toast.smart.done", silentRanges.count, saved))
     }
 
     func invertAllMarks() {
@@ -1190,7 +1197,7 @@ final class EditorViewModel: ObservableObject {
         }
         syncActiveClipState()
         lightHaptic.impactOccurred()
-        toast("已反选全部片段标记")
+        toast(L10n.t("toast.inverted"))
     }
 
     func clearAllMarks() {
@@ -1200,12 +1207,12 @@ final class EditorViewModel: ObservableObject {
         }
         syncActiveClipState()
         lightHaptic.impactOccurred()
-        toast("已清空所有标删标记")
+        toast(L10n.t("toast.cleared"))
     }
 
     func resetAllCuts() {
         guard hasAnyCuts else {
-            toast("当前没有可撤销的切割点")
+            toast(L10n.t("toast.reset_cuts.none"))
             return
         }
         let keepSrc = currentResolution?.srcTime ?? 0
@@ -1222,27 +1229,27 @@ final class EditorViewModel: ObservableObject {
         currentTime = min(keepSrc, totalDuration)
         seekExactNow()
         mediumHaptic.impactOccurred()
-        toast("已撤销所有切割点，恢复完整原片")
+        toast(L10n.t("toast.reset_cuts.done"))
     }
 
-    func exportKeptDirect() {
+    func exportKeptDirect(to destination: ExportDestination) {
         guard keptCount > 0 else {
-            toast("至少需要保留 1 个片段")
+            toast(L10n.t("toast.keep_at_least_one"))
             return
         }
         showBatchModal = true
-        startExport()
+        startExport(to: destination)
     }
 
     func executeBatchDelete() {
         let delClips = clips.filter { $0.markedDelete }
         let keptClips = clips.filter { !$0.markedDelete }
         guard !delClips.isEmpty else {
-            toast("当前没有已标记删除的片段")
+            toast(L10n.t("toast.batch.none_marked"))
             return
         }
         guard !keptClips.isEmpty else {
-            toast("至少需要保留 1 个片段")
+            toast(L10n.t("toast.keep_at_least_one"))
             notifyHaptic.notificationOccurred(.warning)
             return
         }
@@ -1254,7 +1261,7 @@ final class EditorViewModel: ObservableObject {
         showBatchModal = false
         seekExactNow()
         notifyHaptic.notificationOccurred(.success)
-        toast("已批量删除 \(delClips.count) 个片段，节省 \(String(format: "%.1f", delDur))s（可撤销）")
+        toast(L10n.f("toast.batch.deleted", delClips.count, delDur))
     }
 
     func jumpToClip(at index: Int) {
@@ -1264,17 +1271,25 @@ final class EditorViewModel: ObservableObject {
         currentTime = start + min(0.2, dur / 2)
         seekExactNow()
         lightHaptic.impactOccurred()
-        toast("已跳转至片段 #\(index + 1)")
+        toast(L10n.f("toast.jumped_to_clip", index + 1))
     }
 
     // MARK: - 导出流程
 
-    func startExport() {
+    func startExport(to destination: ExportDestination) {
         let kept = clips.filter { !$0.markedDelete }
         guard !kept.isEmpty else {
-            toast("至少需要保留 1 个片段")
+            toast(L10n.t("toast.keep_at_least_one"))
             return
         }
+
+        let isToFolder: Bool
+        if case .originalFolder = destination {
+            isToFolder = true
+        } else {
+            isToFolder = false
+        }
+        lastExportedToFolder = isToFolder
 
         pause()
         isExporting = true
@@ -1282,8 +1297,8 @@ final class EditorViewModel: ObservableObject {
         exportError = nil
         exportedFileURL = nil
         exportProgress = 0
-        exportTitle = "正在导出保留片段..."
-        exportSubtitle = "硬件加速无损封装中，请稍候..."
+        exportTitle = L10n.t("export.title.running")
+        exportSubtitle = L10n.t("export.subtitle.running")
 
         let url = videoURL
         let baseName = project.originalBaseName ?? project.title
@@ -1293,7 +1308,8 @@ final class EditorViewModel: ObservableObject {
                 let outURL = try await MediaEngine.shared.exportKeptClips(
                     sourceURL: url,
                     baseFileName: baseName,
-                    keptClips: kept
+                    keptClips: kept,
+                    destination: destination
                 ) { progress in
                     Task { @MainActor in
                         self.exportProgress = progress
@@ -1301,12 +1317,15 @@ final class EditorViewModel: ObservableObject {
                 }
                 exportedFileURL = outURL
                 exportFinished = true
-                exportTitle = "导出完成，已保存至相册"
-                exportSubtitle = "\(outURL.lastPathComponent)（共 \(kept.count) 个保留片段）"
+                exportTitle = L10n.t(isToFolder ? "export.title.done_folder" : "export.title.done")
+                exportSubtitle = L10n.f("export.subtitle.done", outURL.lastPathComponent, kept.count)
+                if isToFolder {
+                    onExportedToFolder?()
+                }
                 notifyHaptic.notificationOccurred(.success)
             } catch {
                 exportError = error.localizedDescription
-                exportTitle = "导出未完成"
+                exportTitle = L10n.t("export.title.failed")
                 exportSubtitle = error.localizedDescription
                 exportFinished = true
                 notifyHaptic.notificationOccurred(.error)
@@ -1320,7 +1339,7 @@ final class EditorViewModel: ObservableObject {
         isExporting = false
         showBatchModal = false
         if !wasError {
-            toast("保留片段已导出至相册")
+            toast(L10n.t(lastExportedToFolder ? "export.toast.done_folder" : "export.toast.done"))
         }
     }
 
@@ -1334,7 +1353,7 @@ final class EditorViewModel: ObservableObject {
         let target: UIInterfaceOrientationMask = currentlyLandscape ? .portrait : .landscapeRight
         windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: target)) { [weak self] error in
             Task { @MainActor in
-                self?.toast("请旋转设备切换横竖屏")
+                self?.toast(L10n.t("toast.rotate_device"))
                 _ = error
             }
         }

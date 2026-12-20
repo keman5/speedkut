@@ -45,10 +45,10 @@ struct BatchOperationsSheet: View {
             // 标题栏
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("批量操作 · 片段管理")
+                    Text(L10n.t("batch.title"))
                         .font(.system(size: 14, weight: .heavy))
                         .foregroundStyle(.white)
-                    Text("勾选「待删」片段后可一键永久移除并无缝拼接，或直接导出保留片段")
+                    Text(L10n.t("batch.subtitle"))
                         .font(.system(size: 10))
                         .foregroundStyle(ClipFlowTheme.textMuted)
                 }
@@ -72,18 +72,18 @@ struct BatchOperationsSheet: View {
             // 3 列统计卡片
             HStack(spacing: 8) {
                 statBox(
-                    title: "当前总片段",
-                    value: "\(vm.clips.count) 段 · \(String(format: "%.1fs", vm.totalDuration))",
+                    title: L10n.t("batch.stat.total"),
+                    value: L10n.f("batch.stat.value", vm.clips.count, vm.totalDuration),
                     color: .white
                 )
                 statBox(
-                    title: "保留片段",
-                    value: "\(vm.keptCount) 段 · \(String(format: "%.1fs", vm.keptDuration))",
+                    title: L10n.t("batch.stat.kept"),
+                    value: L10n.f("batch.stat.value", vm.keptCount, vm.keptDuration),
                     color: ClipFlowTheme.iosGreen
                 )
                 statBox(
-                    title: "已标记删除",
-                    value: "\(vm.markedDeleteCount) 段 · \(String(format: "%.1fs", vm.deletedDuration))",
+                    title: L10n.t("batch.stat.deleted"),
+                    value: L10n.f("batch.stat.value", vm.markedDeleteCount, vm.deletedDuration),
                     color: ClipFlowTheme.iosRed
                 )
             }
@@ -96,7 +96,7 @@ struct BatchOperationsSheet: View {
                     HStack(spacing: 3) {
                         Image(systemName: "bolt.fill")
                             .font(.system(size: 9.5, weight: .bold))
-                        Text("标删废片")
+                        Text(L10n.t("batch.quick.smart"))
                             .font(.system(size: 10.5, weight: .semibold))
                     }
                     .foregroundStyle(ClipFlowTheme.iosYellow)
@@ -110,14 +110,14 @@ struct BatchOperationsSheet: View {
                     .clipShape(RoundedRectangle(cornerRadius: 7))
                 }
 
-                quickBtn("反选标记") { vm.invertAllMarks() }
-                quickBtn("清空标记") { vm.clearAllMarks() }
-                quickBtn("撤销全切") { vm.resetAllCuts() }
+                quickBtn(L10n.t("batch.quick.invert")) { vm.invertAllMarks() }
+                quickBtn(L10n.t("batch.quick.clear")) { vm.clearAllMarks() }
+                quickBtn(L10n.t("batch.quick.reset_cuts")) { vm.resetAllCuts() }
                     .disabled(!vm.hasAnyCuts)
                     .opacity(vm.hasAnyCuts ? 1.0 : 0.35)
 
                 Spacer()
-                Text("点击条目跳转预览")
+                Text(L10n.t("batch.tip.jump"))
                     .font(.system(size: 10))
                     .foregroundStyle(ClipFlowTheme.textMuted)
             }
@@ -224,7 +224,7 @@ struct BatchOperationsSheet: View {
             Button {
                 vm.toggleMarkDelete(at: index)
             } label: {
-                Text(isDel ? "🗑 待删" : "✓ 保留")
+                Text(isDel ? L10n.t("batch.row.delete") : L10n.t("batch.row.keep"))
                     .font(.system(size: 10, weight: .bold))
                     .foregroundStyle(isDel ? .white : ClipFlowTheme.iosGreen)
                     .padding(.horizontal, 9)
@@ -259,7 +259,7 @@ struct BatchOperationsSheet: View {
             vm.executeBatchDelete()
         } label: {
             HStack(spacing: 5) {
-                Text("🗑 批量删除已标记片段 (\(vm.markedDeleteCount)段)")
+                Text(L10n.f("batch.action.delete", vm.markedDeleteCount))
                     .font(.system(size: 12, weight: .heavy))
                     .foregroundStyle(.white)
             }
@@ -274,11 +274,22 @@ struct BatchOperationsSheet: View {
     }
 
     private func exportButton(disabled: Bool) -> some View {
-        Button {
-            vm.startExport()
+        Menu {
+            if let folder = vm.sourceFolderURL {
+                Button {
+                    vm.startExport(to: .originalFolder(folder))
+                } label: {
+                    Label(L10n.t("export.dest.folder"), systemImage: "folder.badge.plus")
+                }
+            }
+            Button {
+                vm.startExport(to: .photos)
+            } label: {
+                Label(L10n.t("export.dest.photos"), systemImage: "photo.on.rectangle")
+            }
         } label: {
             HStack(spacing: 5) {
-                Text("🚀 直接导出保留片段")
+                Text(L10n.t("batch.action.export"))
                     .font(.system(size: 12, weight: .bold))
                     .foregroundStyle(.white)
             }
@@ -327,7 +338,7 @@ struct BatchOperationsSheet: View {
                 HStack(spacing: 8) {
                     if let exportedURL = vm.exportedFileURL {
                         ShareLink(item: exportedURL) {
-                            Label("分享 / 存到文件", systemImage: "square.and.arrow.up")
+                            Label(L10n.t("batch.export.share"), systemImage: "square.and.arrow.up")
                                 .font(.system(size: 12, weight: .bold))
                                 .foregroundStyle(.white)
                                 .frame(maxWidth: .infinity)
@@ -340,7 +351,7 @@ struct BatchOperationsSheet: View {
                     Button {
                         vm.finishExportAndClose()
                     } label: {
-                        Text("完成并返回")
+                        Text(L10n.t("batch.export.done"))
                             .font(.system(size: 12.5, weight: .bold))
                             .foregroundStyle(.white)
                             .frame(maxWidth: .infinity)

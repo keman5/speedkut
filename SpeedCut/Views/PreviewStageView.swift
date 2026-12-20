@@ -61,7 +61,7 @@ struct PreviewStageView: View {
                 )
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
 
-                Text("🗑 已标记删除 · 批量操作中可一键移除")
+                Text(L10n.t("preview.marked_banner"))
                     .font(.system(size: 11, weight: .bold))
                     .foregroundStyle(.white)
                     .padding(.horizontal, 12)
@@ -123,7 +123,7 @@ struct PreviewStageView: View {
                         Circle()
                             .fill(isMarkedDelete ? ClipFlowTheme.iosRed : ClipFlowTheme.iosGreen)
                             .frame(width: 6, height: 6)
-                        Text("片段 #\(clipIndex) · \(isMarkedDelete ? "待删" : "保留")")
+                        Text(L10n.f(isMarkedDelete ? "preview.clip_status.delete" : "preview.clip_status.keep", clipIndex))
                             .font(.system(size: 10, weight: .bold))
                             .foregroundStyle(isMarkedDelete ? ClipFlowTheme.iosRed : ClipFlowTheme.iosGreen)
                     }
@@ -156,7 +156,7 @@ struct PreviewStageView: View {
     }
 
     private var analysisStatusText: String {
-        return "解析波形…"
+        return L10n.t("preview.analyzing_wave")
     }
 }
 

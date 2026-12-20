@@ -11,14 +11,19 @@ struct EditorRootView: View {
         onClose: @escaping () -> Void
     ) {
         let videoURL = store.videoURL(for: project)
+        let folderURL = store.selectedFolderURL
         let cacheDir = store.projectCacheDir(for: project)
         _vm = StateObject(
             wrappedValue: EditorViewModel(
                 project: project,
                 videoURL: videoURL,
+                sourceFolderURL: folderURL,
                 cacheDir: cacheDir,
                 persist: { [weak store] clips in
                     store?.updateClips(projectID: project.id, clips: clips)
+                },
+                onExportedToFolder: { [weak store] in
+                    Task { await store?.refreshFolder() }
                 }
             )
         )
@@ -100,7 +105,7 @@ struct EditorRootView: View {
                 Button {
                     vm.setSkipMode(false)
                 } label: {
-                    Text("原片预览")
+                    Text(L10n.t("header.mode.raw"))
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(!vm.skipMarked ? .white : ClipFlowTheme.textSecondary)
                         .padding(.horizontal, 8)
@@ -112,7 +117,7 @@ struct EditorRootView: View {
                 Button {
                     vm.setSkipMode(true)
                 } label: {
-                    Text("跳删预览")
+                    Text(L10n.t("header.mode.skip"))
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(vm.skipMarked ? ClipFlowTheme.iosGreen : ClipFlowTheme.textSecondary)
                         .padding(.horizontal, 8)

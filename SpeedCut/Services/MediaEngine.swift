@@ -34,6 +34,11 @@ final class InteractionGate: @unchecked Sendable {
     }
 }
 
+enum ExportDestination: Equatable, Sendable {
+    case photos
+    case originalFolder(URL)
+}
+
 enum MediaEngineError: LocalizedError {
     case noKeptClips
     case exportSessionCreationFailed
@@ -44,15 +49,15 @@ enum MediaEngineError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .noKeptClips:
-            return "至少需要保留 1 个片段"
+            return L10n.t("error.no_kept_clips")
         case .exportSessionCreationFailed:
-            return "无法创建视频导出会话"
+            return L10n.t("error.export_session")
         case .exportFailed(let reason):
-            return "导出失败：\(reason)"
+            return L10n.f("error.export_failed", reason)
         case .exportCancelled:
-            return "已取消导出"
+            return L10n.t("error.export_cancelled")
         case .photoLibraryDenied:
-            return "没有相册写入权限，请在系统设置中允许"
+            return L10n.t("error.photo_denied")
         }
     }
 }
@@ -348,11 +353,12 @@ actor MediaEngine {
         return ranges
     }
 
-    /// 使用 AVMutableComposition 拼接保留片段并导出到 `<原有文件名>.mp4`，随后以该文件名写入系统相册
+    /// 使用 AVMutableComposition 拼接保留片段并导出，支持写入系统相册或原文件夹（自动追加 _v1 / _v2 版本号）
     func exportKeptClips(
         sourceURL: URL,
         baseFileName: String,
         keptClips: [ClipSegment],
+        destination: ExportDestination,
         progressHandler: @escaping @Sendable (Double) -> Void
     ) async throws -> URL {
         guard !keptClips.isEmpty else {
@@ -393,16 +399,15 @@ actor MediaEngine {
             cursor = cursor + dur
         }
 
-        let safeBase = Self.sanitizeBaseFileName(baseFileName)
-        let exportFileName = "\(safeBase).mp4"
-        let outURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent(exportFileName)
-        try? FileManager.default.removeItem(at: outURL)
+        // 先导出到唯一的临时文件，避免写入用户文件夹时出现半截损坏文件
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("clipflow_tmp_\(UUID().uuidString).mp4")
+        try? FileManager.default.removeItem(at: tempURL)
 
         guard let exportSession = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetHighestQuality) else {
             throw MediaEngineError.exportSessionCreationFailed
         }
-        exportSession.outputURL = outURL
+        exportSession.outputURL = tempURL
         exportSession.outputFileType = .mp4
         exportSession.shouldOptimizeForNetworkUse = true
 
@@ -419,14 +424,60 @@ actor MediaEngine {
         switch exportSession.status {
         case .completed:
             progressHandler(1.0)
-            try await saveVideoToPhotos(url: outURL)
-            return outURL
+            switch destination {
+            case .photos:
+                let safeBase = Self.sanitizeBaseFileName(baseFileName)
+                let namedTempURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("\(safeBase).mp4")
+                try? FileManager.default.removeItem(at: namedTempURL)
+                try FileManager.default.moveItem(at: tempURL, to: namedTempURL)
+                try await saveVideoToPhotos(url: namedTempURL)
+                return namedTempURL
+
+            case .originalFolder(let folderURL):
+                let destURL = Self.nextVersionedURL(
+                    in: folderURL,
+                    baseFileName: baseFileName,
+                    ext: "mp4"
+                )
+                try FileManager.default.copyItem(at: tempURL, to: destURL)
+                try? FileManager.default.removeItem(at: tempURL)
+                return destURL
+            }
         case .cancelled:
+            try? FileManager.default.removeItem(at: tempURL)
             throw MediaEngineError.exportCancelled
         default:
-            let msg = exportSession.error?.localizedDescription ?? "未知错误"
+            try? FileManager.default.removeItem(at: tempURL)
+            let msg = exportSession.error?.localizedDescription ?? L10n.t("error.unknown")
             throw MediaEngineError.exportFailed(msg)
         }
+    }
+
+    /// 在目标文件夹中生成带 _v1, _v2, ... 版本号且不重名的导出路径；
+    /// 若原文件名已包含 _vN 后缀，先剥离避免产生 _v1_v1。
+    nonisolated static func nextVersionedURL(in folderURL: URL, baseFileName: String, ext: String = "mp4") -> URL {
+        let safeBase = sanitizeBaseFileName(baseFileName)
+        let stem = stripVersionSuffix(safeBase)
+        let fm = FileManager.default
+        var version = 1
+        while true {
+            let candidate = folderURL.appendingPathComponent("\(stem)_v\(version).\(ext)")
+            if !fm.fileExists(atPath: candidate.path) {
+                return candidate
+            }
+            version += 1
+        }
+    }
+
+    nonisolated private static func stripVersionSuffix(_ name: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: #"_v\d+$"#, options: [.caseInsensitive]) else {
+            return name
+        }
+        let range = NSRange(name.startIndex..., in: name)
+        let stripped = regex.stringByReplacingMatches(in: name, options: [], range: range, withTemplate: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return stripped.isEmpty ? name : stripped
     }
 
     private func saveVideoToPhotos(url: URL) async throws {
@@ -453,6 +504,6 @@ actor MediaEngine {
             .components(separatedBy: illegal)
             .joined(separator: "_")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return cleaned.isEmpty ? "视频" : cleaned
+        return cleaned.isEmpty ? L10n.t("media.default_video_name") : cleaned
     }
 }

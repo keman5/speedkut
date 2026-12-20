@@ -45,7 +45,7 @@ struct HeaderBarView: View {
                     HStack(spacing: 3) {
                         Image(systemName: "bolt.fill")
                             .font(.system(size: 10, weight: .bold))
-                        Text("智能标删")
+                        Text(L10n.t("header.smart_mark"))
                             .font(.system(size: 11, weight: .semibold))
                     }
                     .foregroundStyle(ClipFlowTheme.iosYellow)
@@ -63,7 +63,7 @@ struct HeaderBarView: View {
                 iconButton(systemName: "arrow.counterclockwise", disabled: !vm.hasAnyCuts) {
                     vm.resetAllCuts()
                 }
-                .accessibilityLabel("撤销所有切割点")
+                .accessibilityLabel(L10n.t("header.reset_cuts_a11y"))
             }
 
             Spacer(minLength: 4)
@@ -82,7 +82,7 @@ struct HeaderBarView: View {
                 Button {
                     vm.toggleOrientation(currentlyLandscape: isLandscape)
                 } label: {
-                    Text(isLandscape ? "切竖屏" : "切横屏")
+                    Text(isLandscape ? L10n.t("header.to_portrait") : L10n.t("header.to_landscape"))
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(ClipFlowTheme.textPrimary)
                         .padding(.horizontal, 8)
@@ -101,11 +101,11 @@ struct HeaderBarView: View {
                     vm.showBatchModal = true
                 } label: {
                     HStack(spacing: 5) {
-                        Text("批量操作")
+                        Text(L10n.t("header.batch"))
                             .font(.system(size: 11, weight: .bold))
                             .foregroundStyle(.white)
                         if vm.markedDeleteCount > 0 {
-                            Text("待删 \(vm.markedDeleteCount)")
+                            Text(L10n.f("list.card.marked", vm.markedDeleteCount))
                                 .font(ClipFlowTheme.mono(9.5, weight: .heavy))
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 5)
@@ -142,7 +142,7 @@ struct HeaderBarView: View {
             Button {
                 vm.setSkipMode(false)
             } label: {
-                Text("原片预览")
+                Text(L10n.t("header.mode.raw"))
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(!vm.skipMarked ? .white : ClipFlowTheme.textSecondary)
                     .padding(.horizontal, 8)
@@ -154,7 +154,7 @@ struct HeaderBarView: View {
             Button {
                 vm.setSkipMode(true)
             } label: {
-                Text("跳删预览")
+                Text(L10n.t("header.mode.skip"))
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(vm.skipMarked ? ClipFlowTheme.iosGreen : ClipFlowTheme.textSecondary)
                     .padding(.horizontal, 8)

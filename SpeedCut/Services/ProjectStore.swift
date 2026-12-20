@@ -1,14 +1,18 @@
 import AVFoundation
 import Foundation
 import UIKit
+import UniformTypeIdentifiers
 
 enum ProjectStoreError: LocalizedError {
     case invalidDuration
+    case folderAccessDenied
 
     var errorDescription: String? {
         switch self {
         case .invalidDuration:
-            return "无法读取视频时长"
+            return L10n.t("error.invalid_duration")
+        case .folderAccessDenied:
+            return L10n.t("error.folder_denied")
         }
     }
 }
@@ -16,15 +20,20 @@ enum ProjectStoreError: LocalizedError {
 @MainActor
 final class ProjectStore: ObservableObject {
     @Published private(set) var projects: [VideoProject] = []
-    @Published var isImporting = false
-    @Published var importMessage: String?
+    @Published private(set) var selectedFolderURL: URL?
+    @Published var isScanning = false
+    @Published var scanMessage: String?
 
     private let fileManager = FileManager.default
     let rootDir: URL
-    let videosDir: URL
     let coversDir: URL
     let cacheDir: URL
     private let indexURL: URL
+    private let bookmarkURL: URL
+
+    private nonisolated(unsafe) var activeScopedURL: URL?
+    /// 按文件名缓存历史编辑记录（切换或刷新文件夹后保留片段与标删状态）
+    private var savedProjectsByFile: [String: VideoProject] = [:]
 
     private let encoder: JSONEncoder = {
         let e = JSONEncoder()
@@ -39,50 +48,239 @@ final class ProjectStore: ObservableObject {
         return d
     }()
 
-    private static let titleDateFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "MM-dd HH:mm"
-        return f
-    }()
+    private static let supportedVideoExtensions: Set<String> = [
+        "mp4", "mov", "m4v", "mkv", "avi", "3gp", "ts", "mts"
+    ]
 
     init() {
         let docs = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first!
         rootDir = docs.appendingPathComponent("ClipFlow", isDirectory: true)
-        videosDir = rootDir.appendingPathComponent("Videos", isDirectory: true)
         coversDir = rootDir.appendingPathComponent("Covers", isDirectory: true)
         cacheDir = rootDir.appendingPathComponent("Cache", isDirectory: true)
         indexURL = rootDir.appendingPathComponent("projects.json")
+        bookmarkURL = rootDir.appendingPathComponent("folder_bookmark.bin")
 
         ensureDirectories()
-        loadIndex()
+        loadSavedIndex()
+        restoreFolderBookmark()
+    }
+
+    deinit {
+        activeScopedURL?.stopAccessingSecurityScopedResource()
+    }
+
+    var selectedFolderName: String? {
+        selectedFolderURL?.lastPathComponent
     }
 
     private func ensureDirectories() {
         try? fileManager.createDirectory(at: rootDir, withIntermediateDirectories: true)
-        try? fileManager.createDirectory(at: videosDir, withIntermediateDirectories: true)
         try? fileManager.createDirectory(at: coversDir, withIntermediateDirectories: true)
         try? fileManager.createDirectory(at: cacheDir, withIntermediateDirectories: true)
     }
 
-    private func loadIndex() {
+    private func loadSavedIndex() {
         guard let data = try? Data(contentsOf: indexURL),
               let decoded = try? decoder.decode([VideoProject].self, from: data) else {
-            projects = []
+            savedProjectsByFile = [:]
             return
         }
-        projects = decoded.sorted { $0.updatedAt > $1.updatedAt }
+        var map: [String: VideoProject] = [:]
+        for item in decoded {
+            map[item.videoFileName] = item
+        }
+        savedProjectsByFile = map
     }
 
     private func saveIndex() {
         ensureDirectories()
-        guard let data = try? encoder.encode(projects) else { return }
+        for p in projects {
+            savedProjectsByFile[p.videoFileName] = p
+        }
+        let all = Array(savedProjectsByFile.values)
+        guard let data = try? encoder.encode(all) else { return }
         try? data.write(to: indexURL, options: [.atomic])
     }
 
-    // MARK: - 路径访问
+    // MARK: - 安全书签与文件夹管理
+
+    private func restoreFolderBookmark() {
+        guard let data = try? Data(contentsOf: bookmarkURL) else {
+            selectedFolderURL = nil
+            projects = []
+            return
+        }
+        var isStale = false
+        guard let url = try? URL(
+            resolvingBookmarkData: data,
+            options: [],
+            relativeTo: nil,
+            bookmarkDataIsStale: &isStale
+        ) else {
+            selectedFolderURL = nil
+            projects = []
+            return
+        }
+
+        let accessed = url.startAccessingSecurityScopedResource()
+        activeScopedURL = accessed ? url : nil
+        selectedFolderURL = url
+
+        if isStale, let refreshed = try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) {
+            try? refreshed.write(to: bookmarkURL, options: [.atomic])
+        }
+
+        Task {
+            await refreshFolder()
+        }
+    }
+
+    func selectFolder(_ url: URL) async throws {
+        ensureDirectories()
+        let accessed = url.startAccessingSecurityScopedResource()
+        guard accessed else {
+            throw ProjectStoreError.folderAccessDenied
+        }
+
+        if let oldURL = activeScopedURL, oldURL != url {
+            oldURL.stopAccessingSecurityScopedResource()
+        }
+
+        activeScopedURL = url
+        selectedFolderURL = url
+
+        if let bookmark = try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) {
+            try? bookmark.write(to: bookmarkURL, options: [.atomic])
+        }
+
+        await refreshFolder()
+    }
+
+    func refreshFolder() async {
+        guard let folderURL = selectedFolderURL else {
+            projects = []
+            return
+        }
+
+        isScanning = true
+        scanMessage = L10n.t("list.scanning")
+
+        let keys: [URLResourceKey] = [.isRegularFileKey, .contentModificationDateKey, .contentTypeKey]
+        let fileURLs: [URL]
+        do {
+            let contents = try fileManager.contentsOfDirectory(
+                at: folderURL,
+                includingPropertiesForKeys: keys,
+                options: [.skipsHiddenFiles]
+            )
+            fileURLs = contents.filter { Self.isVideoFile($0) }
+        } catch {
+            isScanning = false
+            scanMessage = nil
+            return
+        }
+
+        var scanned: [VideoProject] = []
+        let total = fileURLs.count
+
+        for (idx, fileURL) in fileURLs.enumerated() {
+            let fileName = fileURL.lastPathComponent
+            let modDate = (try? fileURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date()
+
+            if var existing = savedProjectsByFile[fileName] {
+                if let cover = existing.coverFileName {
+                    let coverPath = coversDir.appendingPathComponent(cover).path
+                    if !fileManager.fileExists(atPath: coverPath) {
+                        existing.coverFileName = await generateCoverFile(for: fileURL, projectID: existing.id, duration: existing.duration)
+                    }
+                } else {
+                    existing.coverFileName = await generateCoverFile(for: fileURL, projectID: existing.id, duration: existing.duration)
+                }
+                scanned.append(existing)
+                continue
+            }
+
+            if total > 0 {
+                scanMessage = L10n.f("list.scanning.progress", idx + 1, total)
+            }
+
+            let asset = AVURLAsset(
+                url: fileURL,
+                options: [AVURLAssetPreferPreciseDurationAndTimingKey: false]
+            )
+            let durCM = (try? await asset.load(.duration)) ?? .invalid
+            let dur = durCM.seconds
+            guard dur.isFinite, dur > 0.3 else { continue }
+
+            let id = UUID()
+            let baseName = fileURL.deletingPathExtension().lastPathComponent
+            let title = baseName.isEmpty ? fileName : baseName
+            let coverFileName = await generateCoverFile(for: fileURL, projectID: id, duration: dur)
+
+            let initialClip = ClipSegment(
+                id: ClipSegment.newID(),
+                srcStart: 0,
+                srcEnd: dur,
+                markedDelete: false,
+                tag: ""
+            )
+
+            let project = VideoProject(
+                id: id,
+                title: title,
+                originalBaseName: baseName.isEmpty ? title : baseName,
+                videoFileName: fileName,
+                coverFileName: coverFileName,
+                duration: dur,
+                createdAt: modDate,
+                updatedAt: modDate,
+                clips: [initialClip]
+            )
+            savedProjectsByFile[fileName] = project
+            scanned.append(project)
+        }
+
+        projects = scanned.sorted { $0.updatedAt > $1.updatedAt }
+        saveIndex()
+        isScanning = false
+        scanMessage = nil
+    }
+
+    private func generateCoverFile(for videoURL: URL, projectID: UUID, duration: Double) async -> String? {
+        guard let coverImage = await MediaEngine.shared.generateCover(for: videoURL, duration: duration),
+              let jpegData = coverImage.jpegData(compressionQuality: 0.78) else {
+            return nil
+        }
+        let name = "\(projectID.uuidString).jpg"
+        let dst = coversDir.appendingPathComponent(name)
+        guard (try? jpegData.write(to: dst, options: [.atomic])) != nil else {
+            return nil
+        }
+        return name
+    }
+
+    private static func isVideoFile(_ url: URL) -> Bool {
+        guard (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
+            return false
+        }
+        let ext = url.pathExtension.lowercased()
+        if supportedVideoExtensions.contains(ext) {
+            return true
+        }
+        if let type = UTType(filenameExtension: ext),
+           (type.conforms(to: .movie) || type.conforms(to: .video)) {
+            return true
+        }
+        return false
+    }
+
+    // MARK: - 路径访问（直接指向选定文件夹内的原视频，零拷贝）
 
     func videoURL(for project: VideoProject) -> URL {
-        videosDir.appendingPathComponent(project.videoFileName)
+        if let folder = selectedFolderURL {
+            return folder.appendingPathComponent(project.videoFileName)
+        }
+        return rootDir.appendingPathComponent(project.videoFileName)
     }
 
     func coverURL(for project: VideoProject) -> URL? {
@@ -98,82 +296,14 @@ final class ProjectStore: ObservableObject {
         fileManager.fileExists(atPath: videoURL(for: project).path)
     }
 
-    // MARK: - 导入 / 更新 / 重命名 / 删除
-
-    func importVideo(from sourceURL: URL, suggestedTitle: String?, move: Bool) async throws -> VideoProject {
-        ensureDirectories()
-
-        let id = UUID()
-        let rawExt = sourceURL.pathExtension.lowercased()
-        let ext = rawExt.isEmpty ? "mov" : rawExt
-        let videoFileName = "\(id.uuidString).\(ext)"
-        let dstURL = videosDir.appendingPathComponent(videoFileName)
-
-        try? fileManager.removeItem(at: dstURL)
-        if move {
-            try fileManager.moveItem(at: sourceURL, to: dstURL)
-        } else {
-            try fileManager.copyItem(at: sourceURL, to: dstURL)
-        }
-
-        let asset = AVURLAsset(url: dstURL)
-        let durCM = (try? await asset.load(.duration)) ?? .invalid
-        let dur = durCM.seconds
-        guard dur.isFinite, dur > 0.3 else {
-            try? fileManager.removeItem(at: dstURL)
-            throw ProjectStoreError.invalidDuration
-        }
-
-        var coverFileName: String?
-        if let coverImage = await MediaEngine.shared.generateCover(for: dstURL, duration: dur),
-           let jpegData = coverImage.jpegData(compressionQuality: 0.8) {
-            let name = "\(id.uuidString).jpg"
-            let coverDst = coversDir.appendingPathComponent(name)
-            if (try? jpegData.write(to: coverDst, options: [.atomic])) != nil {
-                coverFileName = name
-            }
-        }
-
-        let now = Date()
-        let cleanedTitle = suggestedTitle
-            .map { URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent }
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-        let title: String
-        if let cleanedTitle, !cleanedTitle.isEmpty {
-            title = cleanedTitle
-        } else {
-            title = "视频 " + Self.titleDateFormatter.string(from: now)
-        }
-
-        let initialClip = ClipSegment(
-            id: ClipSegment.newID(),
-            srcStart: 0,
-            srcEnd: dur,
-            markedDelete: false,
-            tag: ""
-        )
-
-        let project = VideoProject(
-            id: id,
-            title: title,
-            originalBaseName: title,
-            videoFileName: videoFileName,
-            coverFileName: coverFileName,
-            duration: dur,
-            createdAt: now,
-            updatedAt: now,
-            clips: [initialClip]
-        )
-
-        projects.insert(project, at: 0)
-        saveIndex()
-        return project
-    }
+    // MARK: - 更新 / 重命名 / 删除
 
     func updateClips(projectID: UUID, clips: [ClipSegment]) {
         guard let idx = projects.firstIndex(where: { $0.id == projectID }) else { return }
         projects[idx].clips = clips
         projects[idx].updatedAt = Date()
+        let updated = projects[idx]
+        savedProjectsByFile[updated.videoFileName] = updated
         projects.sort { $0.updatedAt > $1.updatedAt }
         saveIndex()
     }
@@ -184,6 +314,8 @@ final class ProjectStore: ObservableObject {
               let idx = projects.firstIndex(where: { $0.id == id }) else { return }
         projects[idx].title = trimmed
         projects[idx].updatedAt = Date()
+        let updated = projects[idx]
+        savedProjectsByFile[updated.videoFileName] = updated
         projects.sort { $0.updatedAt > $1.updatedAt }
         saveIndex()
     }
@@ -191,7 +323,12 @@ final class ProjectStore: ObservableObject {
     func delete(_ id: UUID) {
         guard let idx = projects.firstIndex(where: { $0.id == id }) else { return }
         let project = projects.remove(at: idx)
-        try? fileManager.removeItem(at: videoURL(for: project))
+        savedProjectsByFile.removeValue(forKey: project.videoFileName)
+
+        let srcURL = videoURL(for: project)
+        if fileManager.fileExists(atPath: srcURL.path) {
+            try? fileManager.removeItem(at: srcURL)
+        }
         if let cover = coverURL(for: project) {
             try? fileManager.removeItem(at: cover)
         }

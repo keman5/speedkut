@@ -1,15 +1,12 @@
-import PhotosUI
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
 struct ProjectListView: View {
+    @EnvironmentObject private var languageManager: LanguageManager
     @StateObject private var store = ProjectStore()
 
-    @State private var showPhotoPicker = false
-    @State private var showFileImporter = false
-    @State private var pickerItems: [PhotosPickerItem] = []
-
+    @State private var showFolderPicker = false
     @State private var editingProject: VideoProject?
 
     @State private var renamingProject: VideoProject?
@@ -21,12 +18,13 @@ struct ProjectListView: View {
     @State private var errorMessage: String?
     @State private var showErrorAlert = false
 
-    private static let relativeFormatter: RelativeDateTimeFormatter = {
+    private func relativeEditedText(for date: Date) -> String {
         let f = RelativeDateTimeFormatter()
-        f.locale = Locale(identifier: "zh_CN")
+        f.locale = languageManager.locale
         f.unitsStyle = .full
-        return f
-    }()
+        let rel = f.localizedString(for: date, relativeTo: Date())
+        return L10n.f("list.card.edited", rel)
+    }
 
     var body: some View {
         ZStack {
@@ -36,38 +34,29 @@ struct ProjectListView: View {
             VStack(spacing: 0) {
                 headerBar
 
-                if store.projects.isEmpty {
-                    emptyStateView
+                if store.selectedFolderURL == nil {
+                    noFolderEmptyState
+                } else if store.projects.isEmpty {
+                    emptyFolderState
                 } else {
                     projectList
                 }
             }
 
-            if store.isImporting {
-                importingOverlay
+            if store.isScanning {
+                scanningOverlay
             }
         }
         .preferredColorScheme(.dark)
-        .photosPicker(
-            isPresented: $showPhotoPicker,
-            selection: $pickerItems,
-            maxSelectionCount: 0,
-            matching: .videos,
-            photoLibrary: .shared()
-        )
-        .onChange(of: pickerItems) { _, newItems in
-            guard !newItems.isEmpty else { return }
-            importFromPhotos(items: newItems)
-        }
         .fileImporter(
-            isPresented: $showFileImporter,
-            allowedContentTypes: [.movie, .video, .mpeg4Movie, .quickTimeMovie],
-            allowsMultipleSelection: true
+            isPresented: $showFolderPicker,
+            allowedContentTypes: [.folder],
+            allowsMultipleSelection: false
         ) { result in
             switch result {
             case .success(let urls):
-                guard !urls.isEmpty else { return }
-                importFromFiles(urls: urls)
+                guard let url = urls.first else { return }
+                handleSelectedFolder(url)
             case .failure(let error):
                 presentError(error.localizedDescription)
             }
@@ -77,22 +66,22 @@ struct ProjectListView: View {
                 editingProject = nil
             }
         }
-        .alert("重命名项目", isPresented: $showRenameAlert) {
-            TextField("输入新名称", text: $renameText)
-            Button("取消", role: .cancel) {
+        .alert(L10n.t("list.rename.title"), isPresented: $showRenameAlert) {
+            TextField(L10n.t("list.rename.placeholder"), text: $renameText)
+            Button(L10n.t("common.cancel"), role: .cancel) {
                 renamingProject = nil
             }
-            Button("保存") {
+            Button(L10n.t("common.save")) {
                 if let p = renamingProject {
                     store.rename(p.id, to: renameText)
                 }
                 renamingProject = nil
             }
         }
-        .alert("导入失败", isPresented: $showErrorAlert) {
-            Button("知道了", role: .cancel) {}
+        .alert(L10n.t("list.folder.failed.title"), isPresented: $showErrorAlert) {
+            Button(L10n.t("common.ok"), role: .cancel) {}
         } message: {
-            Text(errorMessage ?? "发生未知错误")
+            Text(errorMessage ?? L10n.t("list.import.failed.unknown"))
         }
     }
 
@@ -101,35 +90,88 @@ struct ProjectListView: View {
     private var headerBar: some View {
         HStack(alignment: .center) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("轻剪")
+                Text(L10n.t("app.name"))
                     .font(.system(size: 28, weight: .heavy))
                     .foregroundStyle(.white)
-                Text("极速搓轨 · 批量删段")
+
+                if let folderName = store.selectedFolderName {
+                    HStack(spacing: 4) {
+                        Image(systemName: "folder.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text(folderName)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(ClipFlowTheme.textMuted)
+                } else {
+                    Text(L10n.t("app.subtitle"))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(ClipFlowTheme.textMuted)
+                }
             }
 
             Spacer()
 
-            Menu {
-                Button {
-                    showPhotoPicker = true
+            HStack(spacing: 10) {
+                Menu {
+                    Section(L10n.t("lang.menu.title")) {
+                        ForEach(AppLanguage.allCases) { option in
+                            Button {
+                                languageManager.language = option
+                            } label: {
+                                if languageManager.language == option {
+                                    Label(L10n.t(option.displayNameKey), systemImage: "checkmark")
+                                } else {
+                                    Text(L10n.t(option.displayNameKey))
+                                }
+                            }
+                        }
+                    }
                 } label: {
-                    Label("从相册导入", systemImage: "photo.on.rectangle.angled")
+                    Image(systemName: "globe")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(ClipFlowTheme.textPrimary)
+                        .frame(width: 30, height: 30)
+                        .background(ClipFlowTheme.bgSurface)
+                        .overlay(
+                            Circle()
+                                .stroke(ClipFlowTheme.borderStrong, lineWidth: 1)
+                        )
+                        .clipShape(Circle())
                 }
+                .accessibilityLabel(L10n.t("lang.menu.title"))
+
+                if store.selectedFolderURL != nil {
+                    Button {
+                        Task { await store.refreshFolder() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(ClipFlowTheme.textPrimary)
+                            .frame(width: 30, height: 30)
+                            .background(ClipFlowTheme.bgSurface)
+                            .overlay(
+                                Circle()
+                                    .stroke(ClipFlowTheme.borderStrong, lineWidth: 1)
+                            )
+                            .clipShape(Circle())
+                    }
+                    .accessibilityLabel(L10n.t("list.refresh"))
+                }
+
                 Button {
-                    showFileImporter = true
+                    showFolderPicker = true
                 } label: {
-                    Label("从文件导入", systemImage: "folder")
+                    Image(systemName: store.selectedFolderURL == nil ? "folder.badge.plus" : "folder")
+                        .font(.system(size: 13.5, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 30, height: 30)
+                        .background(ClipFlowTheme.cutGradient)
+                        .clipShape(Circle())
+                        .shadow(color: ClipFlowTheme.accentOrange.opacity(0.45), radius: 8, y: 2)
                 }
-            } label: {
-                Image(systemName: "plus")
-                    .font(.system(size: 15, weight: .bold))
-                    .foregroundStyle(.white)
-                    .frame(width: 30, height: 30)
-                    .background(ClipFlowTheme.cutGradient)
-                    .clipShape(Circle())
-                    .shadow(color: ClipFlowTheme.accentOrange.opacity(0.45), radius: 8, y: 2)
+                .accessibilityLabel(L10n.t(store.selectedFolderURL == nil ? "list.select_folder" : "list.change_folder"))
             }
         }
         .padding(.horizontal, 16)
@@ -137,9 +179,47 @@ struct ProjectListView: View {
         .padding(.bottom, 10)
     }
 
-    // MARK: - 空状态
+    // MARK: - 未选择文件夹空状态
 
-    private var emptyStateView: some View {
+    private var noFolderEmptyState: some View {
+        VStack(spacing: 16) {
+            Spacer()
+
+            Image(systemName: "folder.badge.plus")
+                .font(.system(size: 44, weight: .light))
+                .foregroundStyle(ClipFlowTheme.textMuted)
+
+            VStack(spacing: 6) {
+                Text(L10n.t("list.empty.no_folder.title"))
+                    .font(.system(size: 17, weight: .bold))
+                    .foregroundStyle(.white)
+                Text(L10n.t("list.empty.no_folder.subtitle"))
+                    .font(.system(size: 13))
+                    .foregroundStyle(ClipFlowTheme.textMuted)
+                    .multilineTextAlignment(.center)
+            }
+
+            Button {
+                showFolderPicker = true
+            } label: {
+                Label(L10n.t("list.select_folder"), systemImage: "folder.badge.plus")
+                    .font(.system(size: 13.5, weight: .bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 22)
+                    .frame(height: 42)
+                    .background(ClipFlowTheme.iosBlue)
+                    .clipShape(RoundedRectangle(cornerRadius: 11))
+            }
+            .padding(.top, 4)
+
+            Spacer()
+        }
+        .padding(.horizontal, 24)
+    }
+
+    // MARK: - 文件夹内无视频空状态
+
+    private var emptyFolderState: some View {
         VStack(spacing: 16) {
             Spacer()
 
@@ -148,19 +228,20 @@ struct ProjectListView: View {
                 .foregroundStyle(ClipFlowTheme.textMuted)
 
             VStack(spacing: 6) {
-                Text("还没有视频")
+                Text(L10n.t("list.empty.title"))
                     .font(.system(size: 17, weight: .bold))
                     .foregroundStyle(.white)
-                Text("导入一段视频，开始极速搓轨剪辑")
+                Text(L10n.t("list.empty.folder_subtitle"))
                     .font(.system(size: 13))
                     .foregroundStyle(ClipFlowTheme.textMuted)
+                    .multilineTextAlignment(.center)
             }
 
             HStack(spacing: 12) {
                 Button {
-                    showPhotoPicker = true
+                    showFolderPicker = true
                 } label: {
-                    Label("从相册导入", systemImage: "photo.on.rectangle")
+                    Label(L10n.t("list.change_folder"), systemImage: "folder")
                         .font(.system(size: 13, weight: .bold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 18)
@@ -170,9 +251,9 @@ struct ProjectListView: View {
                 }
 
                 Button {
-                    showFileImporter = true
+                    Task { await store.refreshFolder() }
                 } label: {
-                    Label("从文件导入", systemImage: "folder")
+                    Label(L10n.t("list.refresh"), systemImage: "arrow.clockwise")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(ClipFlowTheme.textPrimary)
                         .padding(.horizontal, 18)
@@ -205,24 +286,24 @@ struct ProjectListView: View {
                         editingProject = project
                     }
                     .confirmationDialog(
-                        "确定删除「\(project.title)」？",
+                        L10n.f("list.delete.confirm.title", project.title),
                         isPresented: Binding(
                             get: { deletingProject?.id == project.id },
                             set: { if !$0 && deletingProject?.id == project.id { deletingProject = nil } }
                         ),
                         titleVisibility: .visible
                     ) {
-                        Button("删除", role: .destructive) {
+                        Button(L10n.t("common.delete"), role: .destructive) {
                             deletingProject = nil
                             withAnimation {
                                 store.delete(project.id)
                             }
                         }
-                        Button("取消", role: .cancel) {
+                        Button(L10n.t("common.cancel"), role: .cancel) {
                             deletingProject = nil
                         }
                     } message: {
-                        Text("删除后无法恢复（不影响系统相册原视频）")
+                        Text(L10n.t("list.delete.confirm.message"))
                     }
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
@@ -231,7 +312,7 @@ struct ProjectListView: View {
                         Button {
                             deletingProject = project
                         } label: {
-                            Label("删除", systemImage: "trash")
+                            Label(L10n.t("common.delete"), systemImage: "trash")
                         }
                         .tint(ClipFlowTheme.iosRed)
                     }
@@ -241,18 +322,21 @@ struct ProjectListView: View {
                             renameText = project.title
                             showRenameAlert = true
                         } label: {
-                            Label("重命名", systemImage: "pencil")
+                            Label(L10n.t("common.rename"), systemImage: "pencil")
                         }
                         Button(role: .destructive) {
                             deletingProject = project
                         } label: {
-                            Label("删除", systemImage: "trash")
+                            Label(L10n.t("common.delete"), systemImage: "trash")
                         }
                     }
             }
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
+        .refreshable {
+            await store.refreshFolder()
+        }
     }
 
     private func projectCard(project: VideoProject, exists: Bool) -> some View {
@@ -284,13 +368,13 @@ struct ProjectListView: View {
 
                 HStack(spacing: 6) {
                     if exists {
-                        Text("\(project.clipCount) 段 · 保留 \(ClipFlowTheme.fmtShort(project.keptDuration))")
+                        Text(L10n.f("list.card.stats", project.clipCount, ClipFlowTheme.fmtShort(project.keptDuration)))
                             .font(ClipFlowTheme.mono(10.5, weight: .medium))
                             .foregroundStyle(ClipFlowTheme.textSecondary)
                             .lineLimit(1)
 
                         if project.markedCount > 0 {
-                            Text("待删 \(project.markedCount)")
+                            Text(L10n.f("list.card.marked", project.markedCount))
                                 .font(ClipFlowTheme.mono(9.5, weight: .bold))
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 5)
@@ -299,13 +383,13 @@ struct ProjectListView: View {
                                 .clipShape(Capsule())
                         }
                     } else {
-                        Text("文件丢失")
+                        Text(L10n.t("list.card.missing"))
                             .font(.system(size: 11, weight: .bold))
                             .foregroundStyle(ClipFlowTheme.iosRed)
                     }
                 }
 
-                Text(Self.relativeFormatter.localizedString(for: project.updatedAt, relativeTo: Date()) + "编辑")
+                Text(relativeEditedText(for: project.updatedAt))
                     .font(.system(size: 10.5))
                     .foregroundStyle(ClipFlowTheme.textMuted)
             }
@@ -339,9 +423,9 @@ struct ProjectListView: View {
         }
     }
 
-    // MARK: - 导入遮罩
+    // MARK: - 扫描遮罩
 
-    private var importingOverlay: some View {
+    private var scanningOverlay: some View {
         ZStack {
             Color.black.opacity(0.55)
                 .ignoresSafeArea()
@@ -350,7 +434,7 @@ struct ProjectListView: View {
                 ProgressView()
                     .tint(.white)
                     .scaleEffect(1.1)
-                Text(store.importMessage ?? "正在导入…")
+                Text(store.scanMessage ?? L10n.t("list.scanning"))
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(.white)
             }
@@ -365,69 +449,14 @@ struct ProjectListView: View {
         }
     }
 
-    // MARK: - 导入逻辑
+    // MARK: - 选择文件夹
 
-    private func importFromPhotos(items: [PhotosPickerItem]) {
+    private func handleSelectedFolder(_ url: URL) {
         Task {
-            store.isImporting = true
-            let total = items.count
-            var lastError: String?
-
-            for (idx, item) in items.enumerated() {
-                store.importMessage = "正在导入 \(idx + 1)/\(total)…"
-                do {
-                    if let file = try await item.loadTransferable(type: PickedVideoFile.self) {
-                        _ = try await store.importVideo(
-                            from: file.url,
-                            suggestedTitle: file.originalName,
-                            move: true
-                        )
-                    }
-                } catch {
-                    lastError = error.localizedDescription
-                }
-            }
-
-            store.isImporting = false
-            store.importMessage = nil
-            pickerItems = []
-
-            if let lastError {
-                presentError(lastError)
-            }
-        }
-    }
-
-    private func importFromFiles(urls: [URL]) {
-        Task {
-            store.isImporting = true
-            let total = urls.count
-            var lastError: String?
-
-            for (idx, url) in urls.enumerated() {
-                store.importMessage = "正在导入 \(idx + 1)/\(total)…"
-                let accessed = url.startAccessingSecurityScopedResource()
-                defer {
-                    if accessed {
-                        url.stopAccessingSecurityScopedResource()
-                    }
-                }
-                do {
-                    _ = try await store.importVideo(
-                        from: url,
-                        suggestedTitle: url.lastPathComponent,
-                        move: false
-                    )
-                } catch {
-                    lastError = error.localizedDescription
-                }
-            }
-
-            store.isImporting = false
-            store.importMessage = nil
-
-            if let lastError {
-                presentError(lastError)
+            do {
+                try await store.selectFolder(url)
+            } catch {
+                presentError(error.localizedDescription)
             }
         }
     }
@@ -435,24 +464,5 @@ struct ProjectListView: View {
     private func presentError(_ message: String) {
         errorMessage = message
         showErrorAlert = true
-    }
-}
-
-/// 将 PhotosPicker 选中的视频拷贝到临时沙盒 URL，同时保留原始文件名
-struct PickedVideoFile: Transferable {
-    let url: URL
-    let originalName: String
-
-    static var transferRepresentation: some TransferRepresentation {
-        FileRepresentation(contentType: .movie) { file in
-            SentTransferredFile(file.url)
-        } importing: { received in
-            let original = received.file.lastPathComponent
-            let ext = received.file.pathExtension.isEmpty ? "mov" : received.file.pathExtension
-            let dst = FileManager.default.temporaryDirectory
-                .appendingPathComponent("imported_\(UUID().uuidString).\(ext)")
-            try FileManager.default.copyItem(at: received.file, to: dst)
-            return PickedVideoFile(url: dst, originalName: original)
-        }
     }
 }

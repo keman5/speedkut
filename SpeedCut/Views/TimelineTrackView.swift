@@ -295,7 +295,7 @@ struct TimelineTrackView: View {
                     let durStr = String(format: "%.1fs", dur)
                     let badgeText: String
                     if clip.markedDelete {
-                        badgeText = visW > 72 ? "🗑 待删 · \(durStr)" : "🗑 待删"
+                        badgeText = visW > 72 ? L10n.f("timeline.badge.delete_dur", durStr) : L10n.t("timeline.badge.delete")
                     } else {
                         badgeText = visW > 64 ? "#\(index + 1) · \(durStr)" : "#\(index + 1)"
                     }
@@ -408,7 +408,7 @@ struct TimelineTrackView: View {
 
                     // 实时区间时长胶囊
                     if visW > 44 {
-                        let spanText = String(format: "待删区间 · %.1fs", rangeEnd - rangeStart)
+                        let spanText = L10n.f("timeline.range.span", rangeEnd - rangeStart)
                         let resolved = rangeCtx.resolve(
                             Text(spanText)
                                 .font(ClipFlowTheme.mono(9.5, weight: .bold))
@@ -439,7 +439,7 @@ struct TimelineTrackView: View {
                     with: .color(ClipFlowTheme.playheadRed)
                 )
                 let label = ctx.resolve(
-                    Text("起点")
+                    Text(L10n.t("timeline.range.anchor"))
                         .font(.system(size: 8.5, weight: .heavy))
                         .foregroundColor(.white)
                 )
@@ -543,7 +543,7 @@ struct TimelineTrackView: View {
                 }
                 .onEnded { _ in
                     activeBoundaryIndex = nil
-                    vm.toast("切分点已微调")
+                    vm.toast(L10n.t("timeline.toast.trimmed"))
                 }
         )
     }

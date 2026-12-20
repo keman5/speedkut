@@ -3,6 +3,8 @@ import SwiftUI
 
 @main
 struct SpeedCutApp: App {
+    @StateObject private var languageManager = LanguageManager.shared
+
     init() {
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .moviePlayback)
@@ -12,6 +14,8 @@ struct SpeedCutApp: App {
     var body: some Scene {
         WindowGroup {
             ProjectListView()
+                .environmentObject(languageManager)
+                .environment(\.locale, languageManager.locale)
                 .preferredColorScheme(.dark)
         }
     }

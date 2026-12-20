@@ -1,0 +1,3 @@
+"CFBundleDisplayName" = "SpeedCut";
+"NSPhotoLibraryUsageDescription" = "SpeedCut needs access to your Photo Library to import videos and save exported edits.";
+"NSPhotoLibraryAddUsageDescription" = "SpeedCut needs permission to save exported videos to your Photo Library.";

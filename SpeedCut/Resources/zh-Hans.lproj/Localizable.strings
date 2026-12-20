@@ -1,0 +1,150 @@
+/* App & Project List */
+"app.name" = "轻剪";
+"app.subtitle" = "极速搓轨 · 批量删段";
+"lang.menu.title" = "语言";
+"lang.system" = "跟随系统";
+"lang.zh_hans" = "简体中文";
+"lang.en" = "English";
+
+"list.import.photos" = "从相册导入";
+"list.import.files" = "从文件导入";
+"list.select_folder" = "选择文件夹";
+"list.change_folder" = "切换文件夹";
+"list.refresh" = "刷新";
+"list.scanning" = "正在扫描文件夹…";
+"list.scanning.progress" = "正在扫描 %d/%d…";
+"list.empty.no_folder.title" = "未选择视频文件夹";
+"list.empty.no_folder.subtitle" = "选择一个包含视频的文件夹，直接读取原片剪辑，零双份占用";
+"list.empty.folder_subtitle" = "当前文件夹内没有找到视频文件，可刷新或切换其他文件夹";
+"list.folder.failed.title" = "打开文件夹失败";
+"list.empty.title" = "还没有视频";
+"list.empty.subtitle" = "导入一段视频，开始极速搓轨剪辑";
+"list.rename.title" = "重命名项目";
+"list.rename.placeholder" = "输入新名称";
+"list.import.failed.title" = "导入失败";
+"list.import.failed.unknown" = "发生未知错误";
+"list.delete.confirm.title" = "确定删除「%@」？";
+"list.delete.confirm.message" = "将同时删除所选文件夹中的原视频文件，且无法恢复。";
+"list.card.stats" = "%d 段 · 保留 %@";
+"list.card.marked" = "待删 %d";
+"list.card.missing" = "文件丢失";
+"list.card.edited" = "%@编辑";
+"list.importing" = "正在导入…";
+"list.importing.progress" = "正在导入 %d/%d…";
+
+/* Common Actions */
+"common.cancel" = "取消";
+"common.save" = "保存";
+"common.ok" = "知道了";
+"common.delete" = "删除";
+"common.rename" = "重命名";
+
+/* Header & Preview */
+"header.smart_mark" = "智能标删";
+"header.reset_cuts_a11y" = "撤销所有切割点";
+"header.to_portrait" = "切竖屏";
+"header.to_landscape" = "切横屏";
+"header.batch" = "批量操作";
+"header.mode.raw" = "原片预览";
+"header.mode.skip" = "跳删预览";
+"preview.marked_banner" = "🗑 已标记删除 · 批量操作中可一键移除";
+"preview.clip_status.delete" = "片段 #%d · 待删";
+"preview.clip_status.keep" = "片段 #%d · 保留";
+"preview.analyzing_wave" = "解析波形…";
+
+/* Track Toolbar & Timeline */
+"toolbar.cut_left" = "◀切左";
+"toolbar.cut_right" = "切右▶";
+"toolbar.range_mark.start" = "标记";
+"toolbar.range_mark.end" = "结束标记";
+"toolbar.unmark.short" = "取消";
+"toolbar.unmark.full" = "取消标删";
+"toolbar.mark.short" = "标删";
+"toolbar.mark.full" = "标记删除";
+"toolbar.cut" = "切割";
+"toolbar.export" = "导出";
+"timeline.badge.delete_dur" = "🗑 待删 · %@";
+"timeline.badge.delete" = "🗑 待删";
+"timeline.range.span" = "待删区间 · %.1fs";
+"timeline.range.anchor" = "起点";
+"timeline.toast.trimmed" = "切分点已微调";
+
+/* Batch Operations Sheet */
+"batch.title" = "批量操作 · 片段管理";
+"batch.subtitle" = "勾选「待删」片段后可一键永久移除并无缝拼接，或直接导出保留片段";
+"batch.stat.total" = "当前总片段";
+"batch.stat.kept" = "保留片段";
+"batch.stat.deleted" = "已标记删除";
+"batch.stat.value" = "%d 段 · %.1fs";
+"batch.quick.smart" = "标删废片";
+"batch.quick.invert" = "反选标记";
+"batch.quick.clear" = "清空标记";
+"batch.quick.reset_cuts" = "撤销全切";
+"batch.tip.jump" = "点击条目跳转预览";
+"batch.row.delete" = "🗑 待删";
+"batch.row.keep" = "✓ 保留";
+"batch.action.delete" = "🗑 批量删除已标记片段 (%d段)";
+"batch.action.export" = "🚀 直接导出保留片段";
+"batch.export.share" = "分享 / 存到文件";
+"batch.export.done" = "完成并返回";
+
+/* Zoom Labels */
+"zoom.overview" = "全景总览";
+"zoom.rough" = "快速粗剪";
+"zoom.standard" = "标准剪辑";
+"zoom.frame" = "精细帧级";
+
+/* Clips & Toasts */
+"clip.default_label" = "片段 %@ – %@";
+"clip.tag.keep" = "保留画面";
+"clip.tag.silence" = "静音停顿";
+"toast.undo" = "已撤销上一步操作";
+"toast.redo" = "已重做";
+"toast.no_playable_clips" = "没有可播放的保留片段";
+"toast.mode.skip" = "跳删预览：自动跳过已标删片段";
+"toast.mode.raw" = "原片预览：完整播放所有片段";
+"toast.range.too_short" = "已取消标记（区间过短）";
+"toast.range.started" = "已设标记起点 %@，滑动后再次点击结束标记";
+"toast.range.cancelled" = "已取消区间标记";
+"toast.range.marked" = "已标删区间 %@ – %@（%.1fs）";
+"toast.split.too_close" = "请将播放头搓离片段边界 0.4s 再切割";
+"toast.split.left" = "已切割并标记删除左侧片段";
+"toast.split.right" = "已切割并标记删除右侧片段";
+"toast.split.at" = "已在 %@ 切割";
+"toast.merged" = "已合并相邻片段";
+"toast.clip.marked" = "片段 #%d 已标记删除";
+"toast.clip.unmarked" = "片段 #%d 已取消标删";
+"toast.wave.analyzing" = "波形分析中，请稍候再试";
+"toast.smart.none" = "未检测到明显静音停顿片段";
+"toast.smart.done" = "⚡ 已自动切出并标删 %d 段静音废片（共 %.1fs）";
+"toast.inverted" = "已反选全部片段标记";
+"toast.cleared" = "已清空所有标删标记";
+"toast.reset_cuts.none" = "当前没有可撤销的切割点";
+"toast.reset_cuts.done" = "已撤销所有切割点，恢复完整原片";
+"toast.keep_at_least_one" = "至少需要保留 1 个片段";
+"toast.batch.none_marked" = "当前没有已标记删除的片段";
+"toast.batch.deleted" = "已批量删除 %d 个片段，节省 %.1fs（可撤销）";
+"toast.jumped_to_clip" = "已跳转至片段 #%d";
+"toast.rotate_device" = "请旋转设备切换横竖屏";
+
+/* Export & Media Errors */
+"export.dest.folder" = "导出到原文件夹 (v1/v2)";
+"export.dest.photos" = "导出到相册";
+"export.title.running" = "正在导出保留片段...";
+"export.subtitle.running" = "硬件加速无损封装中，请稍候...";
+"export.title.done" = "导出完成，已保存至相册";
+"export.title.done_folder" = "导出完成，已保存至原文件夹";
+"export.subtitle.done" = "%@（共 %d 个保留片段）";
+"export.title.failed" = "导出未完成";
+"export.toast.done" = "保留片段已导出至相册";
+"export.toast.done_folder" = "保留片段已导出至原文件夹";
+"media.default_video_name" = "视频";
+"store.default_video_prefix" = "视频 ";
+"error.invalid_duration" = "无法读取视频时长";
+"error.folder_denied" = "无法获取所选文件夹的访问权限，请重新选择";
+"error.no_kept_clips" = "至少需要保留 1 个片段";
+"error.export_session" = "无法创建视频导出会话";
+"error.export_failed" = "导出失败：%@";
+"error.export_cancelled" = "已取消导出";
+"error.photo_denied" = "没有相册写入权限，请在系统设置中允许";
+"error.unknown" = "未知错误";
