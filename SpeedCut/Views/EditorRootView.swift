@@ -29,6 +29,9 @@ struct EditorRootView: View {
                 },
                 onExportedToFolder: { [weak store] in
                     Task { await store?.refreshFolder() }
+                },
+                onDeleteOriginal: { [weak store] in
+                    store?.delete(project.id)
                 }
             )
         )
@@ -103,7 +106,7 @@ struct EditorRootView: View {
 
                 // 「批量操作」毛玻璃弹窗
                 if vm.showBatchModal {
-                    BatchOperationsSheet(vm: vm, isLandscape: isLandscape)
+                    BatchOperationsSheet(vm: vm, isLandscape: isLandscape, onCloseEditor: onClose)
                         .transition(.opacity.combined(with: .scale(scale: 0.96)))
                 }
 

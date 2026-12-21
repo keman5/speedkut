@@ -254,6 +254,10 @@ struct TrackToolbarView: View {
             } label: {
                 Label(L10n.t("export.dest.photos"), systemImage: "photo.on.rectangle")
             }
+            Divider()
+            Toggle(isOn: $vm.deleteOriginalAfterExport) {
+                Label(L10n.t("export.delete_original"), systemImage: "trash")
+            }
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: "square.and.arrow.up")

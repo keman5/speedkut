@@ -32,6 +32,16 @@
 "list.card.edited" = "Edited %@";
 "list.action.mark_completed" = "Mark as Completed";
 "list.action.unmark_completed" = "Remove Completed Mark";
+"list.filter.all" = "All";
+"list.filter.unedited" = "Unedited";
+"list.filter.completed" = "Completed";
+"list.filter.empty.unedited" = "No Unedited Videos";
+"list.filter.empty.completed" = "No Completed Videos";
+"list.swipe.complete" = "Complete";
+"list.swipe.uncomplete" = "Unmark";
+"list.swipe.release_delete" = "Release to Delete";
+"list.swipe.release_complete" = "Release to Complete";
+"list.swipe.release_uncomplete" = "Release to Unmark";
 "list.importing" = "Importing…";
 "list.importing.progress" = "Importing %d/%d…";
 
@@ -133,14 +143,17 @@
 /* Export & Media Errors */
 "export.dest.folder" = "Export to Original Path";
 "export.dest.photos" = "Export to Photos";
+"export.delete_original" = "Delete original after export";
 "export.title.running" = "Exporting kept clips...";
 "export.subtitle.running" = "Hardware-accelerated remuxing, please wait...";
 "export.title.done" = "Export complete, saved to Photos";
 "export.title.done_folder" = "Export complete, saved to original path";
+"export.title.done_deleted" = "Exported & Original Deleted";
 "export.subtitle.done" = "%@ (%d kept clips)";
 "export.title.failed" = "Export failed";
 "export.toast.done" = "Kept clips saved to Photos";
 "export.toast.done_folder" = "Kept clips saved to original path";
+"export.toast.done_deleted" = "Exported and deleted original";
 "media.default_video_name" = "Video";
 "store.default_video_prefix" = "Video ";
 "error.invalid_duration" = "Unable to read video duration";

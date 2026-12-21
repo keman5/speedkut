@@ -33,7 +33,9 @@ final class EditorViewModel: ObservableObject {
     let cacheDir: URL?
     private let persist: ([ClipSegment]) -> Void
     private let onExportedToFolder: (() -> Void)?
+    private let onDeleteOriginal: (() -> Void)?
     private var lastExportedToFolder: Bool = false
+    private static let deleteOriginalPrefKey = "speedcut.export.deleteOriginalAfterExport"
     private var persistWorkItem: DispatchWorkItem?
     private var loadWaveTask: Task<Void, Never>?
     private var loadAspectTask: Task<Void, Never>?
@@ -86,6 +88,12 @@ final class EditorViewModel: ObservableObject {
     @Published var exportFinished: Bool = false
     @Published var exportError: String?
     @Published var exportedFileURL: URL?
+    @Published private(set) var didDeleteOriginalOnExport: Bool = false
+    @Published var deleteOriginalAfterExport: Bool = UserDefaults.standard.bool(forKey: EditorViewModel.deleteOriginalPrefKey) {
+        didSet {
+            UserDefaults.standard.set(deleteOriginalAfterExport, forKey: Self.deleteOriginalPrefKey)
+        }
+    }
 
     // 撤销 / 重做
     @Published private(set) var undoStack: [HistorySnapshot] = []
@@ -142,7 +150,8 @@ final class EditorViewModel: ObservableObject {
         sourceFolderURL: URL? = nil,
         cacheDir: URL? = nil,
         persist: @escaping ([ClipSegment]) -> Void,
-        onExportedToFolder: (() -> Void)? = nil
+        onExportedToFolder: (() -> Void)? = nil,
+        onDeleteOriginal: (() -> Void)? = nil
     ) {
         self.project = project
         self.videoURL = videoURL
@@ -150,6 +159,7 @@ final class EditorViewModel: ObservableObject {
         self.cacheDir = cacheDir
         self.persist = persist
         self.onExportedToFolder = onExportedToFolder
+        self.onDeleteOriginal = onDeleteOriginal
 
         if project.clips.isEmpty {
             self.clips = [
@@ -295,6 +305,7 @@ final class EditorViewModel: ObservableObject {
     func flushPersist() {
         persistWorkItem?.cancel()
         persistWorkItem = nil
+        guard !didDeleteOriginalOnExport else { return }
         persist(clips)
     }
 
@@ -659,7 +670,7 @@ final class EditorViewModel: ObservableObject {
     func applyInertia(releasePtsPerSec: Double) {
         let now = CFAbsoluteTimeGetCurrent()
         let absSpeed = abs(releasePtsPerSec)
-        guard absSpeed > 130 else {
+        guard absSpeed > 90 else {
             capturedCoastingVelocityPx = 0
             inertiaVelocityPx = 0
             isCoastingInertia = false
@@ -668,7 +679,7 @@ final class EditorViewModel: ObservableObject {
         }
 
         let dir: Double = releasePtsPerSec >= 0 ? 1.0 : -1.0
-        let baseVelPer60Hz = (releasePtsPerSec / 60.0) * 0.92
+        let baseVelPer60Hz = (releasePtsPerSec / 60.0) * 1.05
         let isSameDirCombo = (capturedCoastingVelocityPx * dir > 0 && abs(capturedCoastingVelocityPx) > 1.5)
             || (flywheelDirection == dir && flywheelStage > 0 && (now - lastFastFlickTimestamp) < 0.48)
 
@@ -678,7 +689,7 @@ final class EditorViewModel: ObservableObject {
             }
             let stackGain = 1.0 + Double(flywheelStage) * 0.55
             let stacked = capturedCoastingVelocityPx + baseVelPer60Hz * stackGain
-            let maxVel: Double = 960.0
+            let maxVel: Double = 1200.0
             inertiaVelocityPx = max(-maxVel, min(maxVel, stacked))
             flywheelDirection = dir
             lastFastFlickTimestamp = now
@@ -734,15 +745,15 @@ final class EditorViewModel: ObservableObject {
 
         let frames60 = dt * 60.0
 
-        if !isPlaying && abs(inertiaVelocityPx) > 0.55 {
+        if !isPlaying && abs(inertiaVelocityPx) > 0.22 {
             InteractionGate.shared.markActive()
             let stepPx = inertiaVelocityPx * frames60
             let nextTime = max(0, min(total, currentTime - (stepPx / tw) * total))
             currentTime = nextTime
             // ProMotion 60/120Hz 帧率无关阻尼；连续快滑高档位时采用更低飞轮阻尼以维持长距离高速滑行
             let frictionPer60Hz = flywheelStage >= 2
-                ? min(0.972, 0.942 + Double(flywheelStage) * 0.004)
-                : 0.935
+                ? min(0.982, 0.965 + Double(flywheelStage) * 0.0025)
+                : 0.962
             inertiaVelocityPx *= pow(frictionPer60Hz, frames60)
             inertiaSeekDirection = inertiaVelocityPx < 0 ? 1 : -1
             seekForScrub(isInertia: true)
@@ -1333,11 +1344,13 @@ final class EditorViewModel: ObservableObject {
         }
         lastExportedToFolder = isToFolder
 
+        let shouldDeleteOriginal = deleteOriginalAfterExport
         pause()
         isExporting = true
         exportFinished = false
         exportError = nil
         exportedFileURL = nil
+        didDeleteOriginalOnExport = false
         exportProgress = 0
         exportTitle = L10n.t("export.title.running")
         exportSubtitle = L10n.t("export.subtitle.running")
@@ -1358,12 +1371,20 @@ final class EditorViewModel: ObservableObject {
                     }
                 }
                 exportedFileURL = outURL
-                exportFinished = true
-                exportTitle = L10n.t(isToFolder ? "export.title.done_folder" : "export.title.done")
+                if shouldDeleteOriginal {
+                    player.pause()
+                    player.replaceCurrentItem(with: nil)
+                    didDeleteOriginalOnExport = true
+                    onDeleteOriginal?()
+                    exportTitle = L10n.t("export.title.done_deleted")
+                } else {
+                    exportTitle = L10n.t(isToFolder ? "export.title.done_folder" : "export.title.done")
+                }
                 exportSubtitle = L10n.f("export.subtitle.done", outURL.lastPathComponent, kept.count)
                 if isToFolder {
                     onExportedToFolder?()
                 }
+                exportFinished = true
                 haptics.notifySuccess()
             } catch {
                 exportError = error.localizedDescription
@@ -1375,12 +1396,16 @@ final class EditorViewModel: ObservableObject {
         }
     }
 
-    func finishExportAndClose() {
+    func finishExportAndClose(onCloseEditor: (() -> Void)? = nil) {
         exportTask?.cancel()
         let wasError = exportError != nil
+        let deletedOriginal = didDeleteOriginalOnExport
         isExporting = false
         showBatchModal = false
-        if !wasError {
+        if !wasError && deletedOriginal {
+            teardown()
+            onCloseEditor?()
+        } else if !wasError {
             toast(L10n.t(lastExportedToFolder ? "export.toast.done_folder" : "export.toast.done"))
         }
     }

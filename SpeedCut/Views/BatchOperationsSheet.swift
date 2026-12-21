@@ -3,6 +3,7 @@ import SwiftUI
 struct BatchOperationsSheet: View {
     @ObservedObject var vm: EditorViewModel
     let isLandscape: Bool
+    var onCloseEditor: (() -> Void)? = nil
 
     var body: some View {
         ZStack {
@@ -135,6 +136,24 @@ struct BatchOperationsSheet: View {
                 .padding(.vertical, 1)
             }
             .frame(minHeight: 70, maxHeight: isLandscape ? 140 : 320)
+
+            // 导出并删除原文件选项（永久记住勾选状态）
+            Button {
+                vm.deleteOriginalAfterExport.toggle()
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: vm.deleteOriginalAfterExport ? "checkmark.square.fill" : "square")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(vm.deleteOriginalAfterExport ? ClipFlowTheme.iosRed : ClipFlowTheme.textMuted)
+                    Text(L10n.t("export.delete_original"))
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(vm.deleteOriginalAfterExport ? .white : ClipFlowTheme.textSecondary)
+                    Spacer()
+                }
+                .contentShape(Rectangle())
+                .padding(.vertical, 2)
+            }
+            .buttonStyle(.plain)
 
             // 底部双主操作按钮
             let delDisabled = vm.markedDeleteCount == 0 || vm.keptCount == 0
@@ -345,7 +364,7 @@ struct BatchOperationsSheet: View {
 
             if vm.exportFinished {
                 Button {
-                    vm.finishExportAndClose()
+                    vm.finishExportAndClose(onCloseEditor: onCloseEditor)
                 } label: {
                     Text(L10n.t("batch.export.done"))
                         .font(.system(size: 12.5, weight: .bold))

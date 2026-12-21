@@ -6,12 +6,30 @@ import AppKit
 #endif
 import UniformTypeIdentifiers
 
+private enum ProjectFilter: String, CaseIterable, Identifiable {
+    case all
+    case unedited
+    case completed
+
+    var id: String { rawValue }
+
+    var titleKey: String {
+        switch self {
+        case .all: return "list.filter.all"
+        case .unedited: return "list.filter.unedited"
+        case .completed: return "list.filter.completed"
+        }
+    }
+}
+
 struct ProjectListView: View {
     @EnvironmentObject private var languageManager: LanguageManager
     @StateObject private var store = ProjectStore()
 
     @State private var showFolderPicker = false
     @State private var editingProject: VideoProject?
+    @State private var selectedFilter: ProjectFilter = .all
+    @State private var revealedRowID: UUID?
 
     @State private var renamingProject: VideoProject?
     @State private var renameText = ""
@@ -21,6 +39,33 @@ struct ProjectListView: View {
 
     @State private var errorMessage: String?
     @State private var showErrorAlert = false
+
+    private var uneditedCount: Int {
+        store.projects.filter { !$0.completed }.count
+    }
+
+    private var completedCount: Int {
+        store.projects.filter { $0.completed }.count
+    }
+
+    private var filteredProjects: [VideoProject] {
+        switch selectedFilter {
+        case .all:
+            return store.projects
+        case .unedited:
+            return store.projects.filter { !$0.completed }
+        case .completed:
+            return store.projects.filter { $0.completed }
+        }
+    }
+
+    private func count(for filter: ProjectFilter) -> Int {
+        switch filter {
+        case .all: return store.projects.count
+        case .unedited: return uneditedCount
+        case .completed: return completedCount
+        }
+    }
 
     private func relativeEditedText(for date: Date) -> String {
         let f = RelativeDateTimeFormatter()
@@ -38,10 +83,16 @@ struct ProjectListView: View {
             VStack(spacing: 0) {
                 headerBar
 
+                if store.selectedFolderURL != nil && !store.projects.isEmpty {
+                    filterBar
+                }
+
                 if store.selectedFolderURL == nil {
                     noFolderEmptyState
                 } else if store.projects.isEmpty {
                     emptyFolderState
+                } else if filteredProjects.isEmpty {
+                    emptyFilterState
                 } else {
                     projectList
                 }
@@ -305,6 +356,70 @@ struct ProjectListView: View {
         .padding(.horizontal, 24)
     }
 
+    // MARK: - 筛选条（全部 / 未剪辑 / 已完成）
+
+    private var filterBar: some View {
+        HStack(spacing: 8) {
+            ForEach(ProjectFilter.allCases) { filter in
+                let isSelected = selectedFilter == filter
+                let activeColor: Color = {
+                    switch filter {
+                    case .all: return ClipFlowTheme.iosBlue
+                    case .unedited: return ClipFlowTheme.accentOrange
+                    case .completed: return ClipFlowTheme.iosGreen
+                    }
+                }()
+
+                Button {
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        selectedFilter = filter
+                        revealedRowID = nil
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Text(L10n.t(filter.titleKey))
+                            .font(.system(size: 12, weight: isSelected ? .bold : .semibold))
+                        Text("\(count(for: filter))")
+                            .font(ClipFlowTheme.mono(10.5, weight: .bold))
+                            .opacity(isSelected ? 0.92 : 0.72)
+                    }
+                    .foregroundStyle(isSelected ? .white : ClipFlowTheme.textSecondary)
+                    .padding(.horizontal, 12)
+                    .frame(height: 30)
+                    .background(isSelected ? activeColor : ClipFlowTheme.bgSurface)
+                    .overlay(
+                        Capsule()
+                            .stroke(isSelected ? activeColor.opacity(0.6) : ClipFlowTheme.borderSubtle, lineWidth: 1)
+                    )
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .fixedSize()
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16)
+        .padding(.bottom, 8)
+    }
+
+    private var emptyFilterState: some View {
+        VStack(spacing: 12) {
+            Spacer()
+
+            Image(systemName: selectedFilter == .completed ? "checkmark.circle" : "film")
+                .font(.system(size: 38, weight: .light))
+                .foregroundStyle(ClipFlowTheme.textMuted)
+
+            Text(L10n.t(selectedFilter == .completed ? "list.filter.empty.completed" : "list.filter.empty.unedited"))
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(ClipFlowTheme.textSecondary)
+
+            Spacer()
+        }
+        .padding(.horizontal, 24)
+    }
+
     // MARK: - 项目列表
 
     private var projectList: some View {
@@ -327,7 +442,7 @@ struct ProjectListView: View {
 
                 ScrollView {
                     LazyVGrid(columns: columns, spacing: spacing) {
-                        ForEach(store.projects) { project in
+                        ForEach(filteredProjects) { project in
                             let exists = store.videoExists(project)
                             GridProjectCardView(
                                 project: project,
@@ -392,14 +507,36 @@ struct ProjectListView: View {
                 .scrollContentBackground(.hidden)
                 .frame(width: geo.size.width, height: geo.size.height)
             } else {
-                List {
-                    ForEach(store.projects) { project in
-                        let exists = store.videoExists(project)
-                        projectCard(project: project, exists: exists)
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                guard exists else { return }
-                                editingProject = project
+                ScrollView {
+                    LazyVStack(spacing: 10) {
+                        ForEach(filteredProjects) { project in
+                            let exists = store.videoExists(project)
+                            SwipeableProjectRow(
+                                projectID: project.id,
+                                isCompleted: project.completed,
+                                revealedRowID: $revealedRowID,
+                                onTapCard: {
+                                    guard exists else { return }
+                                    editingProject = project
+                                },
+                                onTapDelete: {
+                                    deletingProject = project
+                                },
+                                onDirectDelete: {
+                                    revealedRowID = nil
+                                    PlatformHaptics().notifySuccess()
+                                    withAnimation(.easeOut(duration: 0.22)) {
+                                        store.delete(project.id)
+                                    }
+                                },
+                                onToggleComplete: {
+                                    PlatformHaptics().light()
+                                    withAnimation(.easeOut(duration: 0.18)) {
+                                        store.toggleCompleted(project.id)
+                                    }
+                                }
+                            ) {
+                                projectCard(project: project, exists: exists)
                             }
                             .confirmationDialog(
                                 L10n.f("list.delete.confirm.title", project.title),
@@ -411,6 +548,7 @@ struct ProjectListView: View {
                             ) {
                                 Button(L10n.t("common.delete"), role: .destructive) {
                                     deletingProject = nil
+                                    revealedRowID = nil
                                     withAnimation {
                                         store.delete(project.id)
                                     }
@@ -420,17 +558,6 @@ struct ProjectListView: View {
                                 }
                             } message: {
                                 Text(L10n.t("list.delete.confirm.message"))
-                            }
-                            .listRowBackground(Color.clear)
-                            .listRowSeparator(.hidden)
-                            .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
-                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                Button {
-                                    deletingProject = project
-                                } label: {
-                                    Label(L10n.t("common.delete"), systemImage: "trash")
-                                }
-                                .tint(ClipFlowTheme.iosRed)
                             }
                             .contextMenu {
                                 Button {
@@ -456,9 +583,11 @@ struct ProjectListView: View {
                                     Label(L10n.t("common.delete"), systemImage: "trash")
                                 }
                             }
+                        }
                     }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 6)
                 }
-                .listStyle(.plain)
                 .scrollContentBackground(.hidden)
                 .refreshable {
                     await store.refreshFolder()
@@ -610,6 +739,266 @@ struct ProjectListView: View {
     private func presentError(_ message: String) {
         errorMessage = message
         showErrorAlert = true
+    }
+}
+
+/// 二段式左右滑动行：
+/// - 第一次左滑露出「删除」按钮，第二次左滑 >= 半屏直接删除；
+/// - 第一次右滑露出「标记完成/取消完成」按钮，第二次右滑 >= 半屏直接切换完成状态。
+private struct SwipeableProjectRow<Content: View>: View {
+    enum RevealSide {
+        case none
+        case trailingDelete
+        case leadingComplete
+    }
+
+    let projectID: UUID
+    let isCompleted: Bool
+    @Binding var revealedRowID: UUID?
+    let onTapCard: () -> Void
+    let onTapDelete: () -> Void
+    let onDirectDelete: () -> Void
+    let onToggleComplete: () -> Void
+    @ViewBuilder let content: () -> Content
+
+    @State private var revealSide: RevealSide = .none
+    @State private var dragDeltaX: CGFloat = 0
+    @State private var dragAxisLocked: Bool?
+    @State private var crossedHalfThreshold = false
+    @State private var rowWidth: CGFloat = 360
+
+    private let haptics = PlatformHaptics()
+    private let deleteRevealW: CGFloat = 88
+    private let completeRevealW: CGFloat = 98
+    private let stage1Trigger: CGFloat = 36
+
+    private var baseOffset: CGFloat {
+        switch revealSide {
+        case .none: return 0
+        case .trailingDelete: return -deleteRevealW
+        case .leadingComplete: return completeRevealW
+        }
+    }
+
+    private var effectiveOffset: CGFloat {
+        switch revealSide {
+        case .none:
+            if dragDeltaX < 0 {
+                if dragDeltaX >= -deleteRevealW {
+                    return dragDeltaX
+                }
+                let extra = (-dragDeltaX - deleteRevealW) * 0.25
+                return -deleteRevealW - min(24, extra)
+            } else {
+                if dragDeltaX <= completeRevealW {
+                    return dragDeltaX
+                }
+                let extra = (dragDeltaX - completeRevealW) * 0.25
+                return completeRevealW + min(24, extra)
+            }
+        case .trailingDelete:
+            return max(-rowWidth, min(completeRevealW * 0.4, baseOffset + dragDeltaX))
+        case .leadingComplete:
+            return min(rowWidth, max(-deleteRevealW * 0.4, baseOffset + dragDeltaX))
+        }
+    }
+
+    private var halfThreshold: CGFloat {
+        max(120, rowWidth * 0.5)
+    }
+
+    var body: some View {
+        ZStack {
+            // 背景操作层（仅在露出时显示对应方向）
+            actionBackgroundLayer
+
+            // 滑动卡片主体
+            content()
+                .offset(x: effectiveOffset)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    if revealSide != .none {
+                        closeRow()
+                    } else if revealedRowID != nil {
+                        revealedRowID = nil
+                    } else {
+                        onTapCard()
+                    }
+                }
+                .simultaneousGesture(swipeGesture)
+        }
+        .background(
+            GeometryReader { proxy in
+                Color.clear
+                    .onAppear {
+                        rowWidth = max(120, proxy.size.width)
+                    }
+                    .onChange(of: proxy.size.width) { _, newW in
+                        rowWidth = max(120, newW)
+                    }
+            }
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+        .onChange(of: revealedRowID) { _, newID in
+            if newID != projectID && revealSide != .none {
+                withAnimation(.easeOut(duration: 0.18)) {
+                    revealSide = .none
+                    dragDeltaX = 0
+                    crossedHalfThreshold = false
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var actionBackgroundLayer: some View {
+        let offset = effectiveOffset
+        if offset < -0.5 {
+            HStack(spacing: 0) {
+                Spacer(minLength: 0)
+                Button {
+                    onTapDelete()
+                } label: {
+                    VStack(spacing: 4) {
+                        Image(systemName: "trash.fill")
+                            .font(.system(size: 16, weight: .bold))
+                        Text(L10n.t(crossedHalfThreshold && revealSide == .trailingDelete ? "list.swipe.release_delete" : "common.delete"))
+                            .font(.system(size: 11, weight: .bold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .frame(width: max(deleteRevealW, -offset), alignment: .center)
+                    .frame(maxHeight: .infinity)
+                }
+                .buttonStyle(.plain)
+            }
+            .background(ClipFlowTheme.iosRed)
+        } else if offset > 0.5 {
+            HStack(spacing: 0) {
+                Button {
+                    onToggleComplete()
+                    closeRow()
+                } label: {
+                    VStack(spacing: 4) {
+                        Image(systemName: isCompleted ? "checkmark.circle" : "checkmark.circle.fill")
+                            .font(.system(size: 16, weight: .bold))
+                        Text(L10n.t(completeActionTitleKey))
+                            .font(.system(size: 11, weight: .bold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .frame(width: max(completeRevealW, offset), alignment: .center)
+                    .frame(maxHeight: .infinity)
+                }
+                .buttonStyle(.plain)
+                Spacer(minLength: 0)
+            }
+            .background(ClipFlowTheme.iosGreen)
+        }
+    }
+
+    private var completeActionTitleKey: String {
+        if crossedHalfThreshold && revealSide == .leadingComplete {
+            return isCompleted ? "list.swipe.release_uncomplete" : "list.swipe.release_complete"
+        }
+        return isCompleted ? "list.swipe.uncomplete" : "list.swipe.complete"
+    }
+
+    private var swipeGesture: some Gesture {
+        DragGesture(minimumDistance: 12, coordinateSpace: .local)
+            .onChanged { value in
+                let tx = value.translation.width
+                let ty = value.translation.height
+
+                if dragAxisLocked == nil {
+                    dragAxisLocked = abs(tx) > abs(ty) * 1.15
+                }
+                guard dragAxisLocked == true else { return }
+
+                if revealedRowID != projectID {
+                    revealedRowID = projectID
+                }
+                dragDeltaX = tx
+
+                if revealSide == .trailingDelete {
+                    let over = tx <= -halfThreshold
+                    if over != crossedHalfThreshold {
+                        crossedHalfThreshold = over
+                        if over { haptics.medium() }
+                    }
+                } else if revealSide == .leadingComplete {
+                    let over = tx >= halfThreshold
+                    if over != crossedHalfThreshold {
+                        crossedHalfThreshold = over
+                        if over { haptics.medium() }
+                    }
+                }
+            }
+            .onEnded { _ in
+                let wasHorizontal = (dragAxisLocked == true)
+                let finalDelta = dragDeltaX
+                dragAxisLocked = nil
+                crossedHalfThreshold = false
+                guard wasHorizontal else {
+                    dragDeltaX = 0
+                    return
+                }
+
+                switch revealSide {
+                case .none:
+                    withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+                        if finalDelta <= -stage1Trigger {
+                            revealSide = .trailingDelete
+                            revealedRowID = projectID
+                        } else if finalDelta >= stage1Trigger {
+                            revealSide = .leadingComplete
+                            revealedRowID = projectID
+                        }
+                        dragDeltaX = 0
+                    }
+
+                case .trailingDelete:
+                    if finalDelta <= -halfThreshold {
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            dragDeltaX = -rowWidth
+                        }
+                        onDirectDelete()
+                    } else if finalDelta >= 30 {
+                        closeRow()
+                    } else {
+                        withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                            dragDeltaX = 0
+                        }
+                    }
+
+                case .leadingComplete:
+                    if finalDelta >= halfThreshold {
+                        onToggleComplete()
+                        closeRow()
+                    } else if finalDelta <= -30 {
+                        closeRow()
+                    } else {
+                        withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                            dragDeltaX = 0
+                        }
+                    }
+                }
+            }
+    }
+
+    private func closeRow() {
+        withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+            revealSide = .none
+            dragDeltaX = 0
+            crossedHalfThreshold = false
+            if revealedRowID == projectID {
+                revealedRowID = nil
+            }
+        }
     }
 }
 

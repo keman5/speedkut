@@ -32,6 +32,16 @@
 "list.card.edited" = "%@编辑";
 "list.action.mark_completed" = "标记为已完成";
 "list.action.unmark_completed" = "取消完成标记";
+"list.filter.all" = "全部";
+"list.filter.unedited" = "未剪辑";
+"list.filter.completed" = "已完成";
+"list.filter.empty.unedited" = "暂无未剪辑视频";
+"list.filter.empty.completed" = "暂无已完成视频";
+"list.swipe.complete" = "标记完成";
+"list.swipe.uncomplete" = "取消完成";
+"list.swipe.release_delete" = "松手直接删除";
+"list.swipe.release_complete" = "松手标记完成";
+"list.swipe.release_uncomplete" = "松手取消完成";
 "list.importing" = "正在导入…";
 "list.importing.progress" = "正在导入 %d/%d…";
 
@@ -133,14 +143,17 @@
 /* Export & Media Errors */
 "export.dest.folder" = "导出到原路径";
 "export.dest.photos" = "导出到相册";
+"export.delete_original" = "导出并删除原文件";
 "export.title.running" = "正在导出保留片段...";
 "export.subtitle.running" = "硬件加速无损封装中，请稍候...";
 "export.title.done" = "导出完成，已保存至相册";
 "export.title.done_folder" = "导出完成，已保存至原路径";
+"export.title.done_deleted" = "导出完成，原文件已删除";
 "export.subtitle.done" = "%@（共 %d 个保留片段）";
 "export.title.failed" = "导出未完成";
 "export.toast.done" = "保留片段已导出至相册";
 "export.toast.done_folder" = "保留片段已导出至原路径";
+"export.toast.done_deleted" = "已导出并删除原文件";
 "media.default_video_name" = "视频";
 "store.default_video_prefix" = "视频 ";
 "error.invalid_duration" = "无法读取视频时长";
