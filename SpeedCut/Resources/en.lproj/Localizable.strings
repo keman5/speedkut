@@ -23,8 +23,23 @@
 "list.rename.placeholder" = "Enter new name";
 "list.import.failed.title" = "Import Failed";
 "list.import.failed.unknown" = "An unknown error occurred";
-"list.delete.confirm.title" = "Delete \"%@\"?";
-"list.delete.confirm.message" = "This will permanently delete the original video file from the selected folder.";
+"list.delete.confirm.title" = "Move \"%@\" to Trash?";
+"list.delete.confirm.message" = "The video will be moved to Trash, where you can restore or permanently delete it.";
+"list.trash.title" = "Trash";
+"list.trash.empty" = "Empty";
+"list.trash.empty_state.title" = "Trash is Empty";
+"list.trash.empty_state.subtitle" = "Deleted videos stay here until you restore or permanently delete them.";
+"list.trash.deleted_at" = "Deleted %@";
+"list.trash.restore" = "Restore";
+"list.trash.restore_failed.title" = "Unable to Restore";
+"list.trash.restore_failed.no_folder" = "Please select a video folder first before restoring.";
+"list.trash.restore_failed.missing" = "The video file in Trash no longer exists.";
+"list.trash.delete_forever" = "Delete Forever";
+"list.trash.delete_forever.confirm.title" = "Permanently Delete \"%@\"?";
+"list.trash.delete_forever.confirm.message" = "This action cannot be undone and will permanently remove the video file.";
+"list.trash.empty.confirm.title" = "Empty Trash?";
+"list.trash.empty.confirm.message" = "This will permanently delete all %d videos in Trash. This cannot be undone.";
+"list.trash.missing" = "File Missing";
 "list.card.stats" = "%d clips · Keep %@";
 "list.card.marked" = "Del %d";
 "list.card.completed" = "Done";
@@ -39,7 +54,7 @@
 "list.filter.empty.completed" = "No Completed Videos";
 "list.swipe.complete" = "Complete";
 "list.swipe.uncomplete" = "Unmark";
-"list.swipe.release_delete" = "Release to Delete";
+"list.swipe.release_delete" = "Release to Trash";
 "list.swipe.release_complete" = "Release to Complete";
 "list.swipe.release_uncomplete" = "Release to Unmark";
 "list.importing" = "Importing…";
@@ -51,6 +66,7 @@
 "common.ok" = "OK";
 "common.delete" = "Delete";
 "common.rename" = "Rename";
+"common.done" = "Done";
 
 /* Header & Preview */
 "header.smart_mark" = "Smart Mark";
@@ -192,3 +208,22 @@
 "shortcut.action.reset_cuts" = "Reset All Cuts";
 "shortcut.action.open_batch" = "Batch Operations";
 "shortcut.action.export" = "Quick Export";
+
+/* Bottom Navigation & Settings */
+"tab.home" = "Home";
+"tab.settings" = "Settings";
+"settings.title" = "Settings";
+"settings.section.general" = "General";
+"settings.section.storage" = "Storage & Data";
+"settings.section.about" = "About";
+"settings.language" = "Language";
+"settings.export_delete_original" = "Trash Original After Export";
+"settings.export_delete_original.desc" = "Move the original video to Trash by default after export";
+"settings.folder.current" = "Video Folder";
+"settings.folder.none" = "Not Selected";
+"settings.trash" = "Trash";
+"settings.trash.count" = "%d items";
+"settings.about.app_desc" = "A lightweight video cutter featuring fast scrubbing, batch trim, and zero-copy in-place editing.";
+"settings.about.version" = "Version";
+"settings.about.build" = "Build";
+"settings.about.copyright" = "© 2026 SpeedCut · Local Editing, Privacy First";

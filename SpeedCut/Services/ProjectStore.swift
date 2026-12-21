@@ -24,6 +24,7 @@ enum ProjectStoreError: LocalizedError {
 @MainActor
 final class ProjectStore: ObservableObject {
     @Published private(set) var projects: [VideoProject] = []
+    @Published private(set) var trashedProjects: [VideoProject] = []
     @Published private(set) var selectedFolderURL: URL?
     @Published var isScanning = false
     @Published var scanMessage: String?
@@ -32,7 +33,9 @@ final class ProjectStore: ObservableObject {
     let rootDir: URL
     let coversDir: URL
     let cacheDir: URL
+    let trashDir: URL
     private let indexURL: URL
+    private let trashIndexURL: URL
     private let bookmarkURL: URL
 
     private nonisolated(unsafe) var activeScopedURL: URL?
@@ -61,11 +64,14 @@ final class ProjectStore: ObservableObject {
         rootDir = docs.appendingPathComponent("ClipFlow", isDirectory: true)
         coversDir = rootDir.appendingPathComponent("Covers", isDirectory: true)
         cacheDir = rootDir.appendingPathComponent("Cache", isDirectory: true)
+        trashDir = rootDir.appendingPathComponent("Trash", isDirectory: true)
         indexURL = rootDir.appendingPathComponent("projects.json")
+        trashIndexURL = rootDir.appendingPathComponent("trash.json")
         bookmarkURL = rootDir.appendingPathComponent("folder_bookmark.bin")
 
         ensureDirectories()
         loadSavedIndex()
+        loadTrashIndex()
         restoreFolderBookmark()
     }
 
@@ -81,6 +87,7 @@ final class ProjectStore: ObservableObject {
         try? fileManager.createDirectory(at: rootDir, withIntermediateDirectories: true)
         try? fileManager.createDirectory(at: coversDir, withIntermediateDirectories: true)
         try? fileManager.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        try? fileManager.createDirectory(at: trashDir, withIntermediateDirectories: true)
     }
 
     private func loadSavedIndex() {
@@ -104,6 +111,21 @@ final class ProjectStore: ObservableObject {
         let all = Array(savedProjectsByFile.values)
         guard let data = try? encoder.encode(all) else { return }
         try? data.write(to: indexURL, options: [.atomic])
+    }
+
+    private func loadTrashIndex() {
+        guard let data = try? Data(contentsOf: trashIndexURL),
+              let decoded = try? decoder.decode([VideoProject].self, from: data) else {
+            trashedProjects = []
+            return
+        }
+        trashedProjects = decoded.sorted { ($0.deletedAt ?? .distantPast) > ($1.deletedAt ?? .distantPast) }
+    }
+
+    private func saveTrashIndex() {
+        ensureDirectories()
+        guard let data = try? encoder.encode(trashedProjects) else { return }
+        try? data.write(to: trashIndexURL, options: [.atomic])
     }
 
     // MARK: - 安全书签与文件夹管理
@@ -312,8 +334,16 @@ final class ProjectStore: ObservableObject {
         cacheDir.appendingPathComponent(project.id.uuidString, isDirectory: true)
     }
 
+    func trashedVideoURL(for project: VideoProject) -> URL {
+        trashDir.appendingPathComponent("\(project.id.uuidString)_\(project.videoFileName)")
+    }
+
     func videoExists(_ project: VideoProject) -> Bool {
         fileManager.fileExists(atPath: videoURL(for: project).path)
+    }
+
+    func trashedVideoExists(_ project: VideoProject) -> Bool {
+        fileManager.fileExists(atPath: trashedVideoURL(for: project).path)
     }
 
     // MARK: - 更新 / 重命名 / 删除
@@ -349,18 +379,112 @@ final class ProjectStore: ObservableObject {
     }
 
     func delete(_ id: UUID) {
+        moveToTrash(id)
+    }
+
+    func moveToTrash(_ id: UUID) {
         guard let idx = projects.firstIndex(where: { $0.id == id }) else { return }
-        let project = projects.remove(at: idx)
+        ensureDirectories()
+
+        var project = projects.remove(at: idx)
         savedProjectsByFile.removeValue(forKey: project.videoFileName)
 
         let srcURL = videoURL(for: project)
+        let dstURL = trashedVideoURL(for: project)
         if fileManager.fileExists(atPath: srcURL.path) {
-            try? fileManager.removeItem(at: srcURL)
+            if fileManager.fileExists(atPath: dstURL.path) {
+                try? fileManager.removeItem(at: dstURL)
+            }
+            try? fileManager.moveItem(at: srcURL, to: dstURL)
+        }
+        try? fileManager.removeItem(at: projectCacheDir(for: project))
+
+        project.deletedAt = Date()
+        trashedProjects.insert(project, at: 0)
+        trashedProjects.sort { ($0.deletedAt ?? .distantPast) > ($1.deletedAt ?? .distantPast) }
+        saveIndex()
+        saveTrashIndex()
+    }
+
+    @discardableResult
+    func restoreFromTrash(_ id: UUID) -> Bool {
+        guard let idx = trashedProjects.firstIndex(where: { $0.id == id }),
+              let folderURL = selectedFolderURL else {
+            return false
+        }
+
+        var project = trashedProjects[idx]
+        let srcURL = trashedVideoURL(for: project)
+        guard fileManager.fileExists(atPath: srcURL.path) else {
+            return false
+        }
+
+        let targetURL = uniqueDestinationURL(in: folderURL, preferredFileName: project.videoFileName)
+        do {
+            try fileManager.moveItem(at: srcURL, to: targetURL)
+        } catch {
+            return false
+        }
+
+        trashedProjects.remove(at: idx)
+        project.videoFileName = targetURL.lastPathComponent
+        project.deletedAt = nil
+        project.updatedAt = Date()
+
+        savedProjectsByFile[project.videoFileName] = project
+        projects.insert(project, at: 0)
+        projects.sort { $0.updatedAt > $1.updatedAt }
+        saveIndex()
+        saveTrashIndex()
+        return true
+    }
+
+    func permanentlyDelete(_ id: UUID) {
+        guard let idx = trashedProjects.firstIndex(where: { $0.id == id }) else { return }
+        let project = trashedProjects.remove(at: idx)
+
+        let videoFile = trashedVideoURL(for: project)
+        if fileManager.fileExists(atPath: videoFile.path) {
+            try? fileManager.removeItem(at: videoFile)
         }
         if let cover = coverURL(for: project) {
             try? fileManager.removeItem(at: cover)
         }
         try? fileManager.removeItem(at: projectCacheDir(for: project))
-        saveIndex()
+        saveTrashIndex()
+    }
+
+    func emptyTrash() {
+        let all = trashedProjects
+        trashedProjects.removeAll()
+        for project in all {
+            let videoFile = trashedVideoURL(for: project)
+            if fileManager.fileExists(atPath: videoFile.path) {
+                try? fileManager.removeItem(at: videoFile)
+            }
+            if let cover = coverURL(for: project) {
+                try? fileManager.removeItem(at: cover)
+            }
+            try? fileManager.removeItem(at: projectCacheDir(for: project))
+        }
+        saveTrashIndex()
+    }
+
+    private func uniqueDestinationURL(in folderURL: URL, preferredFileName: String) -> URL {
+        let preferred = folderURL.appendingPathComponent(preferredFileName)
+        if !fileManager.fileExists(atPath: preferred.path) {
+            return preferred
+        }
+        let base = preferred.deletingPathExtension().lastPathComponent
+        let ext = preferred.pathExtension
+        var counter = 2
+        while true {
+            let candidateName = ext.isEmpty ? "\(base) (\(counter))" : "\(base) (\(counter)).\(ext)"
+            let candidate = folderURL.appendingPathComponent(candidateName)
+            if !fileManager.fileExists(atPath: candidate.path) {
+                return candidate
+            }
+            counter += 1
+        }
     }
 }

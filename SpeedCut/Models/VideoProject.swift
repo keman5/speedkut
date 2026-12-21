@@ -11,8 +11,10 @@ struct VideoProject: Identifiable, Codable, Hashable {
     var updatedAt: Date
     var clips: [ClipSegment]
     var isCompleted: Bool? = nil   // 可选字段兼容旧版 projects.json
+    var deletedAt: Date? = nil     // 回收站删除时间（非 nil 表示在回收站中）
 
     var completed: Bool { isCompleted == true }
+    var isDeleted: Bool { deletedAt != nil }
     var clipCount: Int { clips.count }
     var markedCount: Int { clips.filter(\.markedDelete).count }
     var keptDuration: Double { clips.filter { !$0.markedDelete }.reduce(0) { $0 + $1.duration } }

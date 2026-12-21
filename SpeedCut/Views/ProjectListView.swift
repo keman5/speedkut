@@ -22,13 +22,86 @@ private enum ProjectFilter: String, CaseIterable, Identifiable {
     }
 }
 
-struct ProjectListView: View {
+private enum AppTab: String, CaseIterable, Identifiable {
+    case home
+    case settings
+
+    var id: String { rawValue }
+
+    var titleKey: String {
+        switch self {
+        case .home: return "tab.home"
+        case .settings: return "tab.settings"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .home: return "film.stack"
+        case .settings: return "gearshape"
+        }
+    }
+
+    var activeSystemImage: String {
+        switch self {
+        case .home: return "film.stack.fill"
+        case .settings: return "gearshape.fill"
+        }
+    }
+}
+
+struct RootTabView: View {
     @EnvironmentObject private var languageManager: LanguageManager
     @StateObject private var store = ProjectStore()
+    @State private var selectedTab: AppTab = .home
+    @State private var isEditing = false
+    @State private var showTrashSheet = false
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            Group {
+                switch selectedTab {
+                case .home:
+                    ProjectListView(
+                        store: store,
+                        isEditing: $isEditing,
+                        showTrashSheet: $showTrashSheet
+                    )
+                case .settings:
+                    SettingsView(
+                        store: store,
+                        showTrashSheet: $showTrashSheet
+                    )
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if !isEditing {
+                LiquidGlassTabBar(
+                    selectedTab: $selectedTab,
+                    trashCount: store.trashedProjects.count
+                )
+                .padding(.bottom, 12)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .preferredColorScheme(.dark)
+        .sheet(isPresented: $showTrashSheet) {
+            TrashSheetView(store: store)
+                .environmentObject(languageManager)
+        }
+    }
+}
+
+struct ProjectListView: View {
+    @EnvironmentObject private var languageManager: LanguageManager
+    @ObservedObject var store: ProjectStore
+    @Binding var isEditing: Bool
+    @Binding var showTrashSheet: Bool
 
     @State private var showFolderPicker = false
     @State private var editingProject: VideoProject?
-    @State private var selectedFilter: ProjectFilter = .all
+    @AppStorage("speedcut.projectList.selectedFilter") private var selectedFilter: ProjectFilter = .all
     @State private var revealedRowID: UUID?
 
     @State private var renamingProject: VideoProject?
@@ -133,6 +206,11 @@ struct ProjectListView: View {
             }
         }
         #endif
+        .onChange(of: editingProject?.id) { _, newID in
+            withAnimation(.easeOut(duration: 0.18)) {
+                isEditing = (newID != nil)
+            }
+        }
         .alert(L10n.t("list.rename.title"), isPresented: $showRenameAlert) {
             TextField(L10n.t("list.rename.placeholder"), text: $renameText)
             Button(L10n.t("common.cancel"), role: .cancel) {
@@ -214,6 +292,38 @@ struct ProjectListView: View {
                 .fixedSize()
                 .focusEffectDisabled()
                 .accessibilityLabel(L10n.t("lang.menu.title"))
+
+                Button {
+                    showTrashSheet = true
+                } label: {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "trash")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(store.trashedProjects.isEmpty ? ClipFlowTheme.textSecondary : ClipFlowTheme.textPrimary)
+                            .frame(width: 30, height: 30)
+                            .background(ClipFlowTheme.bgSurface)
+                            .overlay(
+                                Circle()
+                                    .stroke(ClipFlowTheme.borderStrong, lineWidth: 1)
+                            )
+                            .clipShape(Circle())
+
+                        if !store.trashedProjects.isEmpty {
+                            Text("\(min(store.trashedProjects.count, 99))")
+                                .font(ClipFlowTheme.mono(8.5, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 4)
+                                .frame(minWidth: 14, minHeight: 14)
+                                .background(ClipFlowTheme.iosRed)
+                                .clipShape(Capsule())
+                                .offset(x: 4, y: -4)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+                .fixedSize()
+                .focusEffectDisabled()
+                .accessibilityLabel(L10n.t("list.trash.title"))
 
                 if store.selectedFolderURL != nil {
                     Button {
@@ -502,7 +612,8 @@ struct ProjectListView: View {
                         }
                     }
                     .padding(.horizontal, horizPad)
-                    .padding(.vertical, 10)
+                    .padding(.top, 10)
+                    .padding(.bottom, 88)
                 }
                 .scrollContentBackground(.hidden)
                 .frame(width: geo.size.width, height: geo.size.height)
@@ -586,7 +697,8 @@ struct ProjectListView: View {
                         }
                     }
                     .padding(.horizontal, 16)
-                    .padding(.vertical, 6)
+                    .padding(.top, 6)
+                    .padding(.bottom, 88)
                 }
                 .scrollContentBackground(.hidden)
                 .refreshable {
@@ -763,7 +875,6 @@ private struct SwipeableProjectRow<Content: View>: View {
 
     @State private var revealSide: RevealSide = .none
     @State private var dragDeltaX: CGFloat = 0
-    @State private var dragAxisLocked: Bool?
     @State private var crossedHalfThreshold = false
     @State private var rowWidth: CGFloat = 360
 
@@ -814,18 +925,22 @@ private struct SwipeableProjectRow<Content: View>: View {
 
             // 滑动卡片主体
             content()
-                .offset(x: effectiveOffset)
                 .contentShape(Rectangle())
-                .onTapGesture {
-                    if revealSide != .none {
-                        closeRow()
-                    } else if revealedRowID != nil {
-                        revealedRowID = nil
-                    } else {
-                        onTapCard()
-                    }
+                #if os(iOS)
+                .overlay {
+                    HorizontalSwipeOverlay(
+                        onTap: handleTapCard,
+                        onDragChanged: handleSwipeChanged,
+                        onDragEnded: handleSwipeEnded,
+                        onDragCancelled: handleSwipeCancelled
+                    )
                 }
-                .simultaneousGesture(swipeGesture)
+                #else
+                .onTapGesture {
+                    handleTapCard()
+                }
+                #endif
+                .offset(x: effectiveOffset)
         }
         .background(
             GeometryReader { proxy in
@@ -908,86 +1023,87 @@ private struct SwipeableProjectRow<Content: View>: View {
         return isCompleted ? "list.swipe.uncomplete" : "list.swipe.complete"
     }
 
-    private var swipeGesture: some Gesture {
-        DragGesture(minimumDistance: 12, coordinateSpace: .local)
-            .onChanged { value in
-                let tx = value.translation.width
-                let ty = value.translation.height
+    private func handleTapCard() {
+        if revealSide != .none {
+            closeRow()
+        } else if revealedRowID != nil {
+            revealedRowID = nil
+        } else {
+            onTapCard()
+        }
+    }
 
-                if dragAxisLocked == nil {
-                    dragAxisLocked = abs(tx) > abs(ty) * 1.15
-                }
-                guard dragAxisLocked == true else { return }
+    private func handleSwipeChanged(_ tx: CGFloat) {
+        if revealedRowID != projectID {
+            revealedRowID = projectID
+        }
+        dragDeltaX = tx
 
-                if revealedRowID != projectID {
+        if revealSide == .trailingDelete {
+            let over = tx <= -halfThreshold
+            if over != crossedHalfThreshold {
+                crossedHalfThreshold = over
+                if over { haptics.medium() }
+            }
+        } else if revealSide == .leadingComplete {
+            let over = tx >= halfThreshold
+            if over != crossedHalfThreshold {
+                crossedHalfThreshold = over
+                if over { haptics.medium() }
+            }
+        }
+    }
+
+    private func handleSwipeEnded(_ tx: CGFloat) {
+        let finalDelta = tx
+        crossedHalfThreshold = false
+
+        switch revealSide {
+        case .none:
+            withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+                if finalDelta <= -stage1Trigger {
+                    revealSide = .trailingDelete
+                    revealedRowID = projectID
+                } else if finalDelta >= stage1Trigger {
+                    revealSide = .leadingComplete
                     revealedRowID = projectID
                 }
-                dragDeltaX = tx
-
-                if revealSide == .trailingDelete {
-                    let over = tx <= -halfThreshold
-                    if over != crossedHalfThreshold {
-                        crossedHalfThreshold = over
-                        if over { haptics.medium() }
-                    }
-                } else if revealSide == .leadingComplete {
-                    let over = tx >= halfThreshold
-                    if over != crossedHalfThreshold {
-                        crossedHalfThreshold = over
-                        if over { haptics.medium() }
-                    }
-                }
+                dragDeltaX = 0
             }
-            .onEnded { _ in
-                let wasHorizontal = (dragAxisLocked == true)
-                let finalDelta = dragDeltaX
-                dragAxisLocked = nil
-                crossedHalfThreshold = false
-                guard wasHorizontal else {
+
+        case .trailingDelete:
+            if finalDelta <= -halfThreshold {
+                withAnimation(.easeOut(duration: 0.16)) {
+                    dragDeltaX = -rowWidth
+                }
+                onDirectDelete()
+            } else if finalDelta >= 30 {
+                closeRow()
+            } else {
+                withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
                     dragDeltaX = 0
-                    return
-                }
-
-                switch revealSide {
-                case .none:
-                    withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
-                        if finalDelta <= -stage1Trigger {
-                            revealSide = .trailingDelete
-                            revealedRowID = projectID
-                        } else if finalDelta >= stage1Trigger {
-                            revealSide = .leadingComplete
-                            revealedRowID = projectID
-                        }
-                        dragDeltaX = 0
-                    }
-
-                case .trailingDelete:
-                    if finalDelta <= -halfThreshold {
-                        withAnimation(.easeOut(duration: 0.16)) {
-                            dragDeltaX = -rowWidth
-                        }
-                        onDirectDelete()
-                    } else if finalDelta >= 30 {
-                        closeRow()
-                    } else {
-                        withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
-                            dragDeltaX = 0
-                        }
-                    }
-
-                case .leadingComplete:
-                    if finalDelta >= halfThreshold {
-                        onToggleComplete()
-                        closeRow()
-                    } else if finalDelta <= -30 {
-                        closeRow()
-                    } else {
-                        withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
-                            dragDeltaX = 0
-                        }
-                    }
                 }
             }
+
+        case .leadingComplete:
+            if finalDelta >= halfThreshold {
+                onToggleComplete()
+                closeRow()
+            } else if finalDelta <= -30 {
+                closeRow()
+            } else {
+                withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                    dragDeltaX = 0
+                }
+            }
+        }
+    }
+
+    private func handleSwipeCancelled() {
+        crossedHalfThreshold = false
+        withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+            dragDeltaX = 0
+        }
     }
 
     private func closeRow() {
@@ -1001,6 +1117,106 @@ private struct SwipeableProjectRow<Content: View>: View {
         }
     }
 }
+
+#if os(iOS)
+/// 使用 UIKit `UIPanGestureRecognizer` 并通过 `gestureRecognizerShouldBegin` 仅拦截水平滑动，
+/// 让纵向拖动直接交由外层 `ScrollView` 处理，避免 SwiftUI `DragGesture` 抢占列表滚动。
+private struct HorizontalSwipeOverlay: UIViewRepresentable {
+    let onTap: () -> Void
+    let onDragChanged: (CGFloat) -> Void
+    let onDragEnded: (CGFloat) -> Void
+    let onDragCancelled: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(
+            onTap: onTap,
+            onDragChanged: onDragChanged,
+            onDragEnded: onDragEnded,
+            onDragCancelled: onDragCancelled
+        )
+    }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = true
+
+        let pan = UIPanGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handlePan(_:))
+        )
+        pan.delegate = context.coordinator
+        pan.cancelsTouchesInView = true
+
+        let tap = UITapGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleTap(_:))
+        )
+        tap.cancelsTouchesInView = false
+        tap.require(toFail: pan)
+
+        view.addGestureRecognizer(pan)
+        view.addGestureRecognizer(tap)
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.onTap = onTap
+        context.coordinator.onDragChanged = onDragChanged
+        context.coordinator.onDragEnded = onDragEnded
+        context.coordinator.onDragCancelled = onDragCancelled
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var onTap: () -> Void
+        var onDragChanged: (CGFloat) -> Void
+        var onDragEnded: (CGFloat) -> Void
+        var onDragCancelled: () -> Void
+
+        init(
+            onTap: @escaping () -> Void,
+            onDragChanged: @escaping (CGFloat) -> Void,
+            onDragEnded: @escaping (CGFloat) -> Void,
+            onDragCancelled: @escaping () -> Void
+        ) {
+            self.onTap = onTap
+            self.onDragChanged = onDragChanged
+            self.onDragEnded = onDragEnded
+            self.onDragCancelled = onDragCancelled
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let pan = gestureRecognizer as? UIPanGestureRecognizer else { return true }
+            let v = pan.velocity(in: nil)
+            if abs(v.x) > 0 || abs(v.y) > 0 {
+                return abs(v.x) > abs(v.y) * 1.15
+            }
+            let t = pan.translation(in: nil)
+            return abs(t.x) > abs(t.y) * 1.15 && abs(t.x) > 0
+        }
+
+        @objc func handlePan(_ pan: UIPanGestureRecognizer) {
+            let tx = pan.translation(in: nil).x
+            switch pan.state {
+            case .began, .changed:
+                onDragChanged(tx)
+            case .ended:
+                onDragEnded(tx)
+            case .cancelled, .failed:
+                onDragCancelled()
+            default:
+                break
+            }
+        }
+
+        @objc func handleTap(_ tap: UITapGestureRecognizer) {
+            if tap.state == .ended {
+                onTap()
+            }
+        }
+    }
+}
+#endif
 
 private struct GridProjectCardView: View {
     let project: VideoProject
@@ -1110,5 +1326,629 @@ private struct GridProjectCardView: View {
         }
         .animation(.easeOut(duration: 0.12), value: isHovered)
         #endif
+    }
+}
+
+private struct TrashSheetView: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var languageManager: LanguageManager
+    @ObservedObject var store: ProjectStore
+
+    @State private var deletingForeverProject: VideoProject?
+    @State private var showEmptyConfirm = false
+    @State private var restoreErrorMessage: String?
+    @State private var showRestoreError = false
+
+    private func relativeDeletedText(for date: Date?) -> String {
+        let f = RelativeDateTimeFormatter()
+        f.locale = languageManager.locale
+        f.unitsStyle = .full
+        let rel = f.localizedString(for: date ?? Date(), relativeTo: Date())
+        return L10n.f("list.trash.deleted_at", rel)
+    }
+
+    var body: some View {
+        ZStack {
+            ClipFlowTheme.bgPhone
+                .ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                // 顶部栏
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(L10n.t("list.trash.title"))
+                                .font(.system(size: 20, weight: .heavy))
+                                .foregroundStyle(.white)
+                            if !store.trashedProjects.isEmpty {
+                                Text("\(store.trashedProjects.count)")
+                                    .font(ClipFlowTheme.mono(11, weight: .bold))
+                                    .foregroundStyle(ClipFlowTheme.textSecondary)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(ClipFlowTheme.bgSurface)
+                                    .clipShape(Capsule())
+                            }
+                        }
+                    }
+
+                    Spacer()
+
+                    if !store.trashedProjects.isEmpty {
+                        Button {
+                            showEmptyConfirm = true
+                        } label: {
+                            Text(L10n.t("list.trash.empty"))
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(ClipFlowTheme.iosRed)
+                                .padding(.horizontal, 12)
+                                .frame(height: 30)
+                                .background(ClipFlowTheme.iosRed.opacity(0.14))
+                                .overlay(
+                                    Capsule()
+                                        .stroke(ClipFlowTheme.iosRed.opacity(0.35), lineWidth: 1)
+                                )
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Button {
+                        dismiss()
+                    } label: {
+                        Text(L10n.t("common.done"))
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14)
+                            .frame(height: 30)
+                            .background(ClipFlowTheme.bgSurface)
+                            .overlay(
+                                Capsule()
+                                    .stroke(ClipFlowTheme.borderStrong, lineWidth: 1)
+                            )
+                            .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 16)
+                .padding(.bottom, 12)
+
+                if store.trashedProjects.isEmpty {
+                    emptyState
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 10) {
+                            ForEach(store.trashedProjects) { project in
+                                trashedRow(project)
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 6)
+                    }
+                    .scrollContentBackground(.hidden)
+                }
+            }
+        }
+        #if os(macOS)
+        .frame(minWidth: 520, minHeight: 420)
+        #endif
+        .preferredColorScheme(.dark)
+        .confirmationDialog(
+            L10n.t("list.trash.empty.confirm.title"),
+            isPresented: $showEmptyConfirm,
+            titleVisibility: .visible
+        ) {
+            Button(L10n.t("list.trash.empty"), role: .destructive) {
+                PlatformHaptics().notifySuccess()
+                withAnimation(.easeOut(duration: 0.2)) {
+                    store.emptyTrash()
+                }
+            }
+            Button(L10n.t("common.cancel"), role: .cancel) {}
+        } message: {
+            Text(L10n.f("list.trash.empty.confirm.message", store.trashedProjects.count))
+        }
+        .confirmationDialog(
+            L10n.f("list.trash.delete_forever.confirm.title", deletingForeverProject?.title ?? ""),
+            isPresented: Binding(
+                get: { deletingForeverProject != nil },
+                set: { if !$0 { deletingForeverProject = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button(L10n.t("list.trash.delete_forever"), role: .destructive) {
+                if let p = deletingForeverProject {
+                    PlatformHaptics().notifySuccess()
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        store.permanentlyDelete(p.id)
+                    }
+                }
+                deletingForeverProject = nil
+            }
+            Button(L10n.t("common.cancel"), role: .cancel) {
+                deletingForeverProject = nil
+            }
+        } message: {
+            Text(L10n.t("list.trash.delete_forever.confirm.message"))
+        }
+        .alert(L10n.t("list.trash.restore_failed.title"), isPresented: $showRestoreError) {
+            Button(L10n.t("common.ok"), role: .cancel) {}
+        } message: {
+            Text(restoreErrorMessage ?? "")
+        }
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 12) {
+            Spacer()
+
+            Image(systemName: "trash")
+                .font(.system(size: 40, weight: .light))
+                .foregroundStyle(ClipFlowTheme.textMuted)
+
+            Text(L10n.t("list.trash.empty_state.title"))
+                .font(.system(size: 16, weight: .bold))
+                .foregroundStyle(.white)
+
+            Text(L10n.t("list.trash.empty_state.subtitle"))
+                .font(.system(size: 13))
+                .foregroundStyle(ClipFlowTheme.textMuted)
+                .multilineTextAlignment(.center)
+
+            Spacer()
+        }
+        .padding(.horizontal, 28)
+    }
+
+    private func trashedRow(_ project: VideoProject) -> some View {
+        let exists = store.trashedVideoExists(project)
+
+        return HStack(spacing: 12) {
+            ZStack(alignment: .bottomTrailing) {
+                Group {
+                    if let url = store.coverURL(for: project),
+                       let image = PlatformImage(contentsOfFile: url.path) {
+                        Image(platformImage: image)
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                    } else {
+                        ZStack {
+                            ClipFlowTheme.bgSurface
+                            Image(systemName: "film")
+                                .font(.system(size: 18, weight: .regular))
+                                .foregroundStyle(ClipFlowTheme.textMuted)
+                        }
+                    }
+                }
+                .frame(width: 96, height: 54)
+                .background(ClipFlowTheme.bgSurface)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+
+                Text(ClipFlowTheme.fmtShort(project.duration))
+                    .font(ClipFlowTheme.mono(8.5, weight: .bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1.5)
+                    .background(Color.black.opacity(0.72))
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                    .padding(3)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(project.title)
+                    .font(.system(size: 13.5, weight: .bold))
+                    .foregroundStyle(exists ? .white : ClipFlowTheme.textMuted)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                if exists {
+                    Text(L10n.f("list.card.stats", project.clipCount, ClipFlowTheme.fmtShort(project.keptDuration)))
+                        .font(ClipFlowTheme.mono(10, weight: .medium))
+                        .foregroundStyle(ClipFlowTheme.textSecondary)
+                        .lineLimit(1)
+                } else {
+                    Text(L10n.t("list.trash.missing"))
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundStyle(ClipFlowTheme.iosRed)
+                }
+
+                Text(relativeDeletedText(for: project.deletedAt))
+                    .font(.system(size: 10))
+                    .foregroundStyle(ClipFlowTheme.textMuted)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            HStack(spacing: 8) {
+                Button {
+                    guard store.selectedFolderURL != nil else {
+                        restoreErrorMessage = L10n.t("list.trash.restore_failed.no_folder")
+                        showRestoreError = true
+                        return
+                    }
+                    guard exists else {
+                        restoreErrorMessage = L10n.t("list.trash.restore_failed.missing")
+                        showRestoreError = true
+                        return
+                    }
+                    PlatformHaptics().light()
+                    let ok = withAnimation(.easeOut(duration: 0.2)) {
+                        store.restoreFromTrash(project.id)
+                    }
+                    if !ok {
+                        restoreErrorMessage = L10n.t("list.trash.restore_failed.missing")
+                        showRestoreError = true
+                    }
+                } label: {
+                    Image(systemName: "arrow.uturn.backward")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(exists ? ClipFlowTheme.iosBlue : ClipFlowTheme.textMuted)
+                        .frame(width: 32, height: 32)
+                        .background(ClipFlowTheme.iosBlue.opacity(exists ? 0.16 : 0.08))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L10n.t("list.trash.restore"))
+
+                Button {
+                    deletingForeverProject = project
+                } label: {
+                    Image(systemName: "trash.fill")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(ClipFlowTheme.iosRed)
+                        .frame(width: 32, height: 32)
+                        .background(ClipFlowTheme.iosRed.opacity(0.14))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L10n.t("list.trash.delete_forever"))
+            }
+        }
+        .padding(10)
+        .background(ClipFlowTheme.bgCard)
+        .overlay(
+            RoundedRectangle(cornerRadius: 14)
+                .stroke(ClipFlowTheme.borderSubtle, lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+        .opacity(exists ? 1.0 : 0.72)
+    }
+}
+
+private struct LiquidGlassTabBar: View {
+    @Binding var selectedTab: AppTab
+    let trashCount: Int
+    @Namespace private var tabNamespace
+
+    var body: some View {
+        let barContent = HStack(spacing: 6) {
+            ForEach(AppTab.allCases) { tab in
+                let isSelected = selectedTab == tab
+                Button {
+                    if selectedTab != tab {
+                        PlatformHaptics().light()
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                            selectedTab = tab
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: isSelected ? tab.activeSystemImage : tab.systemImage)
+                                .font(.system(size: 15, weight: isSelected ? .bold : .semibold))
+
+                            if tab == .settings && trashCount > 0 {
+                                Circle()
+                                    .fill(ClipFlowTheme.iosRed)
+                                    .frame(width: 7, height: 7)
+                                    .offset(x: 4, y: -3)
+                            }
+                        }
+
+                        Text(L10n.t(tab.titleKey))
+                            .font(.system(size: 13.5, weight: isSelected ? .bold : .semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(isSelected ? .white : ClipFlowTheme.textSecondary)
+                    .padding(.horizontal, 22)
+                    .frame(height: 44)
+                    .background {
+                        if isSelected {
+                            Capsule()
+                                .fill(Color.white.opacity(0.16))
+                                .overlay(
+                                    Capsule()
+                                        .stroke(Color.white.opacity(0.22), lineWidth: 0.8)
+                                )
+                                .matchedGeometryEffect(id: "liquidGlassActiveTab", in: tabNamespace)
+                        }
+                    }
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .focusEffectDisabled()
+            }
+        }
+        .padding(5)
+
+        if #available(iOS 26.0, macOS 26.0, *) {
+            barContent
+                .glassEffect(.regular.interactive(), in: Capsule())
+                .shadow(color: .black.opacity(0.42), radius: 22, y: 10)
+        } else {
+            barContent
+                .background(.ultraThinMaterial, in: Capsule())
+                .background(
+                    Capsule()
+                        .fill(Color(hex: 0x16161C, opacity: 0.52))
+                )
+                .overlay(
+                    Capsule()
+                        .stroke(
+                            LinearGradient(
+                                colors: [Color.white.opacity(0.32), Color.white.opacity(0.08), Color.white.opacity(0.18)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: 1
+                        )
+                )
+                .shadow(color: .black.opacity(0.48), radius: 22, y: 10)
+        }
+    }
+}
+
+private struct SettingsView: View {
+    @EnvironmentObject private var languageManager: LanguageManager
+    @ObservedObject var store: ProjectStore
+    @Binding var showTrashSheet: Bool
+    @AppStorage("speedcut.export.deleteOriginalAfterExport") private var deleteOriginalAfterExport = true
+
+    private var appVersion: String {
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
+    }
+
+    private var buildNumber: String {
+        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "1"
+    }
+
+    var body: some View {
+        ZStack {
+            ClipFlowTheme.bgPhone
+                .ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                HStack {
+                    Text(L10n.t("settings.title"))
+                        .font(.system(size: 28, weight: .heavy))
+                        .foregroundStyle(.white)
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+                .padding(.bottom, 10)
+
+                ScrollView {
+                    VStack(spacing: 18) {
+                        // 通用
+                        settingsSection(title: L10n.t("settings.section.general")) {
+                            HStack(spacing: 12) {
+                                settingsIcon("globe", color: ClipFlowTheme.iosBlue)
+                                Text(L10n.t("settings.language"))
+                                    .font(.system(size: 14.5, weight: .medium))
+                                    .foregroundStyle(.white)
+                                Spacer()
+                                Menu {
+                                    ForEach(AppLanguage.allCases) { option in
+                                        Button {
+                                            languageManager.language = option
+                                        } label: {
+                                            if languageManager.language == option {
+                                                Label(L10n.t(option.displayNameKey), systemImage: "checkmark")
+                                            } else {
+                                                Text(L10n.t(option.displayNameKey))
+                                            }
+                                        }
+                                    }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Text(L10n.t(languageManager.language.displayNameKey))
+                                            .font(.system(size: 13.5, weight: .medium))
+                                            .foregroundStyle(ClipFlowTheme.textSecondary)
+                                        Image(systemName: "chevron.up.chevron.down")
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundStyle(ClipFlowTheme.textMuted)
+                                    }
+                                }
+                                #if os(macOS)
+                                .menuStyle(.borderlessButton)
+                                #endif
+                                .fixedSize()
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 12)
+
+                            rowDivider
+
+                            HStack(spacing: 12) {
+                                settingsIcon("trash.slash", color: ClipFlowTheme.accentOrange)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(L10n.t("settings.export_delete_original"))
+                                        .font(.system(size: 14.5, weight: .medium))
+                                        .foregroundStyle(.white)
+                                    Text(L10n.t("settings.export_delete_original.desc"))
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(ClipFlowTheme.textMuted)
+                                        .lineLimit(2)
+                                }
+                                Spacer(minLength: 8)
+                                Toggle("", isOn: $deleteOriginalAfterExport)
+                                    .labelsHidden()
+                                    .tint(ClipFlowTheme.iosGreen)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 12)
+                        }
+
+                        // 数据与存储
+                        settingsSection(title: L10n.t("settings.section.storage")) {
+                            HStack(spacing: 12) {
+                                settingsIcon("folder.fill", color: ClipFlowTheme.iosCyan)
+                                Text(L10n.t("settings.folder.current"))
+                                    .font(.system(size: 14.5, weight: .medium))
+                                    .foregroundStyle(.white)
+                                Spacer(minLength: 8)
+                                Text(store.selectedFolderName ?? L10n.t("settings.folder.none"))
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(ClipFlowTheme.textSecondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 12)
+
+                            rowDivider
+
+                            Button {
+                                showTrashSheet = true
+                            } label: {
+                                HStack(spacing: 12) {
+                                    settingsIcon("trash.fill", color: ClipFlowTheme.iosRed)
+                                    Text(L10n.t("settings.trash"))
+                                        .font(.system(size: 14.5, weight: .medium))
+                                        .foregroundStyle(.white)
+                                    Spacer()
+                                    Text(L10n.f("settings.trash.count", store.trashedProjects.count))
+                                        .font(.system(size: 13))
+                                        .foregroundStyle(store.trashedProjects.isEmpty ? ClipFlowTheme.textMuted : ClipFlowTheme.textSecondary)
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(ClipFlowTheme.textMuted)
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 12)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        // 关于
+                        settingsSection(title: L10n.t("settings.section.about")) {
+                            HStack(spacing: 14) {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 12)
+                                        .fill(ClipFlowTheme.cutGradient)
+                                        .frame(width: 48, height: 48)
+                                        .shadow(color: ClipFlowTheme.accentOrange.opacity(0.35), radius: 8, y: 3)
+                                    Image(systemName: "scissors")
+                                        .font(.system(size: 22, weight: .bold))
+                                        .foregroundStyle(.white)
+                                }
+
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(L10n.t("app.name"))
+                                        .font(.system(size: 17, weight: .heavy))
+                                        .foregroundStyle(.white)
+                                    Text(L10n.t("app.subtitle"))
+                                        .font(.system(size: 12, weight: .medium))
+                                        .foregroundStyle(ClipFlowTheme.textSecondary)
+                                }
+                                Spacer()
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 14)
+
+                            rowDivider
+
+                            Text(L10n.t("settings.about.app_desc"))
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(ClipFlowTheme.textSecondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 11)
+
+                            rowDivider
+
+                            aboutRow(
+                                icon: "info.circle.fill",
+                                color: ClipFlowTheme.iosBlue,
+                                title: L10n.t("settings.about.version"),
+                                value: "v\(appVersion)"
+                            )
+
+                            rowDivider
+
+                            aboutRow(
+                                icon: "hammer.fill",
+                                color: ClipFlowTheme.iosAmber,
+                                title: L10n.t("settings.about.build"),
+                                value: buildNumber
+                            )
+                        }
+
+                        Text(L10n.t("settings.about.copyright"))
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(ClipFlowTheme.textMuted)
+                            .padding(.top, 4)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 6)
+                    .padding(.bottom, 96)
+                }
+                .scrollContentBackground(.hidden)
+            }
+        }
+    }
+
+    private func settingsSection<Content: View>(title: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title)
+                .font(.system(size: 12, weight: .bold))
+                .foregroundStyle(ClipFlowTheme.textMuted)
+                .padding(.leading, 6)
+
+            VStack(spacing: 0) {
+                content()
+            }
+            .background(ClipFlowTheme.bgCard)
+            .overlay(
+                RoundedRectangle(cornerRadius: 16)
+                    .stroke(ClipFlowTheme.borderSubtle, lineWidth: 1)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 16))
+        }
+    }
+
+    private func settingsIcon(_ systemName: String, color: Color) -> some View {
+        Image(systemName: systemName)
+            .font(.system(size: 13.5, weight: .semibold))
+            .foregroundStyle(.white)
+            .frame(width: 28, height: 28)
+            .background(color.gradient)
+            .clipShape(RoundedRectangle(cornerRadius: 7))
+    }
+
+    private func aboutRow(icon: String, color: Color, title: String, value: String) -> some View {
+        HStack(spacing: 12) {
+            settingsIcon(icon, color: color)
+            Text(title)
+                .font(.system(size: 14.5, weight: .medium))
+                .foregroundStyle(.white)
+            Spacer()
+            Text(value)
+                .font(ClipFlowTheme.mono(13, weight: .medium))
+                .foregroundStyle(ClipFlowTheme.textSecondary)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+    }
+
+    private var rowDivider: some View {
+        Rectangle()
+            .fill(ClipFlowTheme.borderSubtle)
+            .frame(height: 0.7)
+            .padding(.leading, 54)
     }
 }

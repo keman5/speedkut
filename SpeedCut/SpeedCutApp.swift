@@ -15,7 +15,7 @@ struct SpeedCutApp: App {
 
     var body: some Scene {
         WindowGroup {
-            ProjectListView()
+            RootTabView()
                 .environmentObject(languageManager)
                 .environment(\.locale, languageManager.locale)
                 .preferredColorScheme(.dark)

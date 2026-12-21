@@ -23,8 +23,23 @@
 "list.rename.placeholder" = "输入新名称";
 "list.import.failed.title" = "导入失败";
 "list.import.failed.unknown" = "发生未知错误";
-"list.delete.confirm.title" = "确定删除「%@」？";
-"list.delete.confirm.message" = "将同时删除所选文件夹中的原视频文件，且无法恢复。";
+"list.delete.confirm.title" = "确定移入回收站「%@」？";
+"list.delete.confirm.message" = "视频将移入回收站，可随时恢复或彻底删除。";
+"list.trash.title" = "回收站";
+"list.trash.empty" = "清空";
+"list.trash.empty_state.title" = "回收站是空的";
+"list.trash.empty_state.subtitle" = "已删除的视频会暂存在这里，方便随时恢复";
+"list.trash.deleted_at" = "%@删除";
+"list.trash.restore" = "恢复";
+"list.trash.restore_failed.title" = "恢复失败";
+"list.trash.restore_failed.no_folder" = "请先选择一个目标视频文件夹再恢复。";
+"list.trash.restore_failed.missing" = "回收站中的原视频文件已不存在。";
+"list.trash.delete_forever" = "彻底删除";
+"list.trash.delete_forever.confirm.title" = "彻底删除「%@」？";
+"list.trash.delete_forever.confirm.message" = "彻底删除后无法恢复，将永久移除原视频文件。";
+"list.trash.empty.confirm.title" = "清空回收站？";
+"list.trash.empty.confirm.message" = "将永久删除回收站中的全部 %d 个视频，且无法恢复。";
+"list.trash.missing" = "文件已丢失";
 "list.card.stats" = "%d 段 · 保留 %@";
 "list.card.marked" = "待删 %d";
 "list.card.completed" = "已完成";
@@ -39,7 +54,7 @@
 "list.filter.empty.completed" = "暂无已完成视频";
 "list.swipe.complete" = "标记完成";
 "list.swipe.uncomplete" = "取消完成";
-"list.swipe.release_delete" = "松手直接删除";
+"list.swipe.release_delete" = "松手移入回收站";
 "list.swipe.release_complete" = "松手标记完成";
 "list.swipe.release_uncomplete" = "松手取消完成";
 "list.importing" = "正在导入…";
@@ -51,6 +66,7 @@
 "common.ok" = "知道了";
 "common.delete" = "删除";
 "common.rename" = "重命名";
+"common.done" = "完成";
 
 /* Header & Preview */
 "header.smart_mark" = "智能标删";
@@ -192,3 +208,22 @@
 "shortcut.action.reset_cuts" = "撤销全切";
 "shortcut.action.open_batch" = "批量操作面板";
 "shortcut.action.export" = "快速导出";
+
+/* Bottom Navigation & Settings */
+"tab.home" = "首页";
+"tab.settings" = "设置";
+"settings.title" = "设置";
+"settings.section.general" = "通用";
+"settings.section.storage" = "数据与存储";
+"settings.section.about" = "关于";
+"settings.language" = "界面语言";
+"settings.export_delete_original" = "导出后移入回收站";
+"settings.export_delete_original.desc" = "导出完成时默认将原视频移入回收站";
+"settings.folder.current" = "当前文件夹";
+"settings.folder.none" = "未选择";
+"settings.trash" = "回收站";
+"settings.trash.count" = "%d 个项目";
+"settings.about.app_desc" = "极速搓轨、批量标删、零拷贝直读原片的轻量视频剪辑工具。";
+"settings.about.version" = "版本";
+"settings.about.build" = "构建版本";
+"settings.about.copyright" = "© 2026 SpeedCut · 本地剪辑，隐私无忧";

@@ -89,7 +89,7 @@ final class EditorViewModel: ObservableObject {
     @Published var exportError: String?
     @Published var exportedFileURL: URL?
     @Published private(set) var didDeleteOriginalOnExport: Bool = false
-    @Published var deleteOriginalAfterExport: Bool = UserDefaults.standard.bool(forKey: EditorViewModel.deleteOriginalPrefKey) {
+    @Published var deleteOriginalAfterExport: Bool = (UserDefaults.standard.object(forKey: EditorViewModel.deleteOriginalPrefKey) as? Bool) ?? true {
         didSet {
             UserDefaults.standard.set(deleteOriginalAfterExport, forKey: Self.deleteOriginalPrefKey)
         }
