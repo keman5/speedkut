@@ -66,6 +66,7 @@
 "common.ok" = "知道了";
 "common.delete" = "删除";
 "common.rename" = "重命名";
+"common.share" = "分享";
 "common.done" = "完成";
 
 /* Header & Preview */
@@ -227,3 +228,23 @@
 "settings.about.version" = "版本";
 "settings.about.build" = "构建版本";
 "settings.about.copyright" = "© 2026 SpeedCut · 本地剪辑，隐私无忧";
+
+/* Background Export Queue */
+"export.toast.queued" = "已加入后台导出队列，可继续剪辑";
+"export.error.source_missing" = "源视频文件不存在，无法继续导出";
+"export.tasks.title" = "导出任务";
+"export.tasks.clear_completed" = "清除已完成";
+"export.tasks.empty.title" = "暂无导出任务";
+"export.tasks.empty.subtitle" = "导出视频时会在后台分片执行，切换应用或继续剪辑都不会丢失进度。";
+"export.tasks.running_count" = "%d 个进行中";
+"export.tasks.chunks_progress" = "已完成分片 %d / %d";
+"export.tasks.paused_bg_hint" = "已保留断点（%d/%d），回到前台自动续导";
+"export.tasks.action.pause" = "暂停";
+"export.tasks.action.resume" = "继续";
+"export.status.running" = "后台导出中";
+"export.status.queued" = "排队等待中";
+"export.status.paused" = "已暂停";
+"export.status.paused_bg" = "切后台已暂停";
+"export.status.paused_short" = "已暂停";
+"export.status.completed" = "已完成";
+"export.status.failed" = "导出失败";

@@ -2,9 +2,11 @@ import SwiftUI
 
 struct EditorRootView: View {
     @Environment(\.scenePhase) private var scenePhase
+    @EnvironmentObject private var languageManager: LanguageManager
     @StateObject private var vm: EditorViewModel
     @ObservedObject private var shortcutStore = ShortcutStore.shared
     @State private var showShortcutSettings = false
+    @State private var showExportTasks = false
     #if os(macOS)
     @StateObject private var keyMonitor = MacKeyMonitor()
     #endif
@@ -27,11 +29,18 @@ struct EditorRootView: View {
                 persist: { [weak store] clips in
                     store?.updateClips(projectID: project.id, clips: clips)
                 },
-                onExportedToFolder: { [weak store] in
-                    Task { await store?.refreshFolder() }
+                onExportedToFolder: { [weak store] exportedURL, markCompleted in
+                    Task {
+                        await store?.refreshFolder(
+                            markCompletedFileName: markCompleted ? exportedURL.lastPathComponent : nil
+                        )
+                    }
                 },
                 onDeleteOriginal: { [weak store] in
                     store?.delete(project.id)
+                },
+                onRestoreOriginal: { [weak store] in
+                    _ = store?.restoreFromTrash(project.id)
                 }
             )
         )
@@ -72,6 +81,9 @@ struct EditorRootView: View {
                         onOpenShortcuts: {
                             vm.pause()
                             showShortcutSettings = true
+                        },
+                        onOpenExportTasks: {
+                            showExportTasks = true
                         }
                     )
 
@@ -126,6 +138,10 @@ struct EditorRootView: View {
                 vm.flushPersist()
                 vm.pause()
             }
+        }
+        .sheet(isPresented: $showExportTasks) {
+            ExportTasksSheet(manager: ExportManager.shared)
+                .environmentObject(languageManager)
         }
         #if os(macOS)
         .onAppear {

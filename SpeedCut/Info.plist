@@ -20,10 +20,14 @@
 	<string>1.0.0</string>
 	<key>CFBundleVersion</key>
 	<string>1</string>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<true/>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>轻剪需要将导出完成的视频保存到您的相册。</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>轻剪需要访问您的相册以导入视频素材并保存导出的剪辑成品。</string>
+	<key>UIFileSharingEnabled</key>
+	<true/>
 	<key>UILaunchScreen</key>
 	<dict>
 		<key>UIColorName</key>

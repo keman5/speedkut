@@ -53,9 +53,11 @@ private enum AppTab: String, CaseIterable, Identifiable {
 struct RootTabView: View {
     @EnvironmentObject private var languageManager: LanguageManager
     @StateObject private var store = ProjectStore()
+    @ObservedObject private var exportManager = ExportManager.shared
     @State private var selectedTab: AppTab = .home
     @State private var isEditing = false
     @State private var showTrashSheet = false
+    @State private var showExportTasksSheet = false
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -65,12 +67,14 @@ struct RootTabView: View {
                     ProjectListView(
                         store: store,
                         isEditing: $isEditing,
-                        showTrashSheet: $showTrashSheet
+                        showTrashSheet: $showTrashSheet,
+                        showExportTasksSheet: $showExportTasksSheet
                     )
                 case .settings:
                     SettingsView(
                         store: store,
-                        showTrashSheet: $showTrashSheet
+                        showTrashSheet: $showTrashSheet,
+                        showExportTasksSheet: $showExportTasksSheet
                     )
                 }
             }
@@ -86,8 +90,15 @@ struct RootTabView: View {
             }
         }
         .preferredColorScheme(.dark)
+        .onAppear {
+            exportManager.attachStore(store)
+        }
         .sheet(isPresented: $showTrashSheet) {
             TrashSheetView(store: store)
+                .environmentObject(languageManager)
+        }
+        .sheet(isPresented: $showExportTasksSheet) {
+            ExportTasksSheet(manager: exportManager)
                 .environmentObject(languageManager)
         }
     }
@@ -96,8 +107,10 @@ struct RootTabView: View {
 struct ProjectListView: View {
     @EnvironmentObject private var languageManager: LanguageManager
     @ObservedObject var store: ProjectStore
+    @ObservedObject private var exportManager = ExportManager.shared
     @Binding var isEditing: Bool
     @Binding var showTrashSheet: Bool
+    @Binding var showExportTasksSheet: Bool
 
     @State private var showFolderPicker = false
     @State private var editingProject: VideoProject?
@@ -109,6 +122,9 @@ struct ProjectListView: View {
     @State private var showRenameAlert = false
 
     @State private var deletingProject: VideoProject?
+    #if os(iOS)
+    @State private var sharingItem: ShareFileItem?
+    #endif
 
     @State private var errorMessage: String?
     @State private var showErrorAlert = false
@@ -205,6 +221,11 @@ struct ProjectListView: View {
                 editingProject = nil
             }
         }
+        .sheet(item: $sharingItem) { item in
+            SystemShareSheet(url: item.url)
+                .presentationDetents([.medium, .large])
+                .ignoresSafeArea()
+        }
         #endif
         .onChange(of: editingProject?.id) { _, newID in
             withAnimation(.easeOut(duration: 0.18)) {
@@ -292,6 +313,10 @@ struct ProjectListView: View {
                 .fixedSize()
                 .focusEffectDisabled()
                 .accessibilityLabel(L10n.t("lang.menu.title"))
+
+                ExportProgressEntryButton(manager: exportManager) {
+                    showExportTasksSheet = true
+                }
 
                 Button {
                     showTrashSheet = true
@@ -586,28 +611,7 @@ struct ProjectListView: View {
                                 Text(L10n.t("list.delete.confirm.message"))
                             }
                             .contextMenu {
-                                Button {
-                                    withAnimation(.easeOut(duration: 0.16)) {
-                                        store.toggleCompleted(project.id)
-                                    }
-                                } label: {
-                                    Label(
-                                        L10n.t(project.completed ? "list.action.unmark_completed" : "list.action.mark_completed"),
-                                        systemImage: project.completed ? "checkmark.circle" : "checkmark.circle.fill"
-                                    )
-                                }
-                                Button {
-                                    renamingProject = project
-                                    renameText = project.title
-                                    showRenameAlert = true
-                                } label: {
-                                    Label(L10n.t("common.rename"), systemImage: "pencil")
-                                }
-                                Button(role: .destructive) {
-                                    deletingProject = project
-                                } label: {
-                                    Label(L10n.t("common.delete"), systemImage: "trash")
-                                }
+                                projectContextMenu(for: project, exists: exists)
                             }
                         }
                     }
@@ -671,28 +675,7 @@ struct ProjectListView: View {
                                 Text(L10n.t("list.delete.confirm.message"))
                             }
                             .contextMenu {
-                                Button {
-                                    withAnimation(.easeOut(duration: 0.16)) {
-                                        store.toggleCompleted(project.id)
-                                    }
-                                } label: {
-                                    Label(
-                                        L10n.t(project.completed ? "list.action.unmark_completed" : "list.action.mark_completed"),
-                                        systemImage: project.completed ? "checkmark.circle" : "checkmark.circle.fill"
-                                    )
-                                }
-                                Button {
-                                    renamingProject = project
-                                    renameText = project.title
-                                    showRenameAlert = true
-                                } label: {
-                                    Label(L10n.t("common.rename"), systemImage: "pencil")
-                                }
-                                Button(role: .destructive) {
-                                    deletingProject = project
-                                } label: {
-                                    Label(L10n.t("common.delete"), systemImage: "trash")
-                                }
+                                projectContextMenu(for: project, exists: exists)
                             }
                         }
                     }
@@ -706,6 +689,49 @@ struct ProjectListView: View {
                 }
                 .frame(width: geo.size.width, height: geo.size.height)
             }
+        }
+    }
+
+    @ViewBuilder
+    private func projectContextMenu(for project: VideoProject, exists: Bool) -> some View {
+        Button {
+            withAnimation(.easeOut(duration: 0.16)) {
+                store.toggleCompleted(project.id)
+            }
+        } label: {
+            Label(
+                L10n.t(project.completed ? "list.action.unmark_completed" : "list.action.mark_completed"),
+                systemImage: project.completed ? "checkmark.circle" : "checkmark.circle.fill"
+            )
+        }
+
+        if exists {
+            let videoURL = store.videoURL(for: project)
+            #if os(iOS)
+            Button {
+                sharingItem = ShareFileItem(url: videoURL)
+            } label: {
+                Label(L10n.t("common.share"), systemImage: "square.and.arrow.up")
+            }
+            #elseif os(macOS)
+            ShareLink(item: videoURL) {
+                Label(L10n.t("common.share"), systemImage: "square.and.arrow.up")
+            }
+            #endif
+        }
+
+        Button {
+            renamingProject = project
+            renameText = project.title
+            showRenameAlert = true
+        } label: {
+            Label(L10n.t("common.rename"), systemImage: "pencil")
+        }
+
+        Button(role: .destructive) {
+            deletingProject = project
+        } label: {
+            Label(L10n.t("common.delete"), systemImage: "trash")
         }
     }
 
@@ -1444,6 +1470,7 @@ private struct TrashSheetView: View {
                 withAnimation(.easeOut(duration: 0.2)) {
                     store.emptyTrash()
                 }
+                dismiss()
             }
             Button(L10n.t("common.cancel"), role: .cancel) {}
         } message: {
@@ -1703,7 +1730,9 @@ private struct LiquidGlassTabBar: View {
 private struct SettingsView: View {
     @EnvironmentObject private var languageManager: LanguageManager
     @ObservedObject var store: ProjectStore
+    @ObservedObject private var exportManager = ExportManager.shared
     @Binding var showTrashSheet: Bool
+    @Binding var showExportTasksSheet: Bool
     @AppStorage("speedcut.export.deleteOriginalAfterExport") private var deleteOriginalAfterExport = true
 
     private var appVersion: String {
@@ -1794,20 +1823,31 @@ private struct SettingsView: View {
 
                         // 数据与存储
                         settingsSection(title: L10n.t("settings.section.storage")) {
-                            HStack(spacing: 12) {
-                                settingsIcon("folder.fill", color: ClipFlowTheme.iosCyan)
-                                Text(L10n.t("settings.folder.current"))
-                                    .font(.system(size: 14.5, weight: .medium))
-                                    .foregroundStyle(.white)
-                                Spacer(minLength: 8)
-                                Text(store.selectedFolderName ?? L10n.t("settings.folder.none"))
+                            Button {
+                                showExportTasksSheet = true
+                            } label: {
+                                HStack(spacing: 12) {
+                                    settingsIcon("square.and.arrow.up.fill", color: ClipFlowTheme.iosBlue)
+                                    Text(L10n.t("export.tasks.title"))
+                                        .font(.system(size: 14.5, weight: .medium))
+                                        .foregroundStyle(.white)
+                                    Spacer()
+                                    Text(
+                                        exportManager.incompleteJobsCount > 0
+                                            ? L10n.f("export.tasks.running_count", exportManager.incompleteJobsCount)
+                                            : L10n.f("settings.trash.count", exportManager.jobs.count)
+                                    )
                                     .font(.system(size: 13))
-                                    .foregroundStyle(ClipFlowTheme.textSecondary)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
+                                    .foregroundStyle(exportManager.incompleteJobsCount > 0 ? ClipFlowTheme.iosBlue : ClipFlowTheme.textMuted)
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(ClipFlowTheme.textMuted)
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 12)
+                                .contentShape(Rectangle())
                             }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 12)
+                            .buttonStyle(.plain)
 
                             rowDivider
 
@@ -1952,3 +1992,20 @@ private struct SettingsView: View {
             .padding(.leading, 54)
     }
 }
+
+#if os(iOS)
+private struct ShareFileItem: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+private struct SystemShareSheet: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+#endif

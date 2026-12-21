@@ -32,8 +32,9 @@ final class EditorViewModel: ObservableObject {
     let sourceFolderURL: URL?
     let cacheDir: URL?
     private let persist: ([ClipSegment]) -> Void
-    private let onExportedToFolder: (() -> Void)?
+    private let onExportedToFolder: ((URL, Bool) -> Void)?
     private let onDeleteOriginal: (() -> Void)?
+    private let onRestoreOriginal: (() -> Void)?
     private var lastExportedToFolder: Bool = false
     private static let deleteOriginalPrefKey = "speedcut.export.deleteOriginalAfterExport"
     private var persistWorkItem: DispatchWorkItem?
@@ -129,6 +130,9 @@ final class EditorViewModel: ObservableObject {
     private var lastScrubWallTime: CFAbsoluteTime = 0
     private var emaScrubSpeed: Double = 0 // 视频秒 / 真实秒
     private var isSeekInProgress: Bool = false
+    private var inFlightSeekStartTime: CFAbsoluteTime = 0
+    private var inFlightSeekTargetSec: Double = -1
+    private var inFlightSeekExact: Bool = false
     private var chaseTime: CMTime = .invalid
     private var chaseTolBefore: CMTime = .zero
     private var chaseTolAfter: CMTime = .zero
@@ -150,8 +154,9 @@ final class EditorViewModel: ObservableObject {
         sourceFolderURL: URL? = nil,
         cacheDir: URL? = nil,
         persist: @escaping ([ClipSegment]) -> Void,
-        onExportedToFolder: (() -> Void)? = nil,
-        onDeleteOriginal: (() -> Void)? = nil
+        onExportedToFolder: ((URL, Bool) -> Void)? = nil,
+        onDeleteOriginal: (() -> Void)? = nil,
+        onRestoreOriginal: (() -> Void)? = nil
     ) {
         self.project = project
         self.videoURL = videoURL
@@ -160,6 +165,7 @@ final class EditorViewModel: ObservableObject {
         self.persist = persist
         self.onExportedToFolder = onExportedToFolder
         self.onDeleteOriginal = onDeleteOriginal
+        self.onRestoreOriginal = onRestoreOriginal
 
         if project.clips.isEmpty {
             self.clips = [
@@ -185,6 +191,7 @@ final class EditorViewModel: ObservableObject {
         self.player.automaticallyWaitsToMinimizeStalling = false
         self.player.actionAtItemEnd = .pause
         let item = AVPlayerItem(asset: sharedAsset)
+        item.preferredForwardBufferDuration = 1.0
         self.player.replaceCurrentItem(with: item)
 
         self.clock.set(0)
@@ -605,7 +612,8 @@ final class EditorViewModel: ObservableObject {
             flywheelStage = 0
         }
         flywheelDirection = dir
-        emaScrubSpeed = 0
+        // 初始速度设为中速，避免手指刚拖动第一帧就被判为 <1x 触发 .zero 整段 GOP 阻塞解码
+        emaScrubSpeed = 2.0
         lastScrubWallTime = CFAbsoluteTimeGetCurrent()
         lastScrubInputSec = currentResolution?.srcTime ?? 0
     }
@@ -808,8 +816,9 @@ final class EditorViewModel: ObservableObject {
     // MARK: - 速度自适应非对称容差 AVPlayer 搓轨（彻底消除 .positiveInfinity 空操作与整段 GOP 重解卡顿）
 
     /// 计算非对称搓轨容差：
-    /// - 惯性减速阶段启用单调方向保护：若上一个 I-frame 已略超前于目标位置，则等待时间轴越过后再发起 seek，彻底杜绝来回乒乓；
-    /// - 仅收窄朝向已显示帧的一侧（trailingGuard），绝不压缩前进方向容差，确保快速命中最接近的单帧 I-frame。
+    /// - 朝向「已显示帧」一侧使用严格保护（< dist），杜绝 AVPlayer 命中旧帧导致画面不动；
+    /// - 朝向「前进方向」一侧放宽到关键帧友好容差（2.0s~4.0s），即使长 GOP 4K 视频也能 10ms 内出帧，
+    ///   绝不会因找不到关键帧而触发整段 GOP 逐帧解码导致画面卡住数秒。
     private func computeScrubTolerances(targetSec: Double, isInertia: Bool) -> (tolBefore: Double, tolAfter: Double)? {
         if isInertia {
             if inertiaSeekDirection > 0 && targetSec <= lastActualPlayerSec + 0.08 {
@@ -819,39 +828,32 @@ final class EditorViewModel: ObservableObject {
                 return nil
             }
             let dist = abs(targetSec - lastActualPlayerSec)
-            let desiredTol: Double
-            if emaScrubSpeed >= 22.0 {
-                desiredTol = 1.5
-            } else if emaScrubSpeed >= 6.0 {
-                desiredTol = 1.0
-            } else {
-                desiredTol = 0.95
-            }
-            let trailingGuard = max(0.0, dist * 0.85)
+            let forwardTol: Double = emaScrubSpeed >= 18.0 ? 4.0 : 2.5
+            let trailingGuard = max(0.0, min(forwardTol, dist * 0.78))
             if targetSec >= lastActualPlayerSec {
-                return (min(desiredTol, trailingGuard), desiredTol)
+                return (trailingGuard, forwardTol)
             } else {
-                return (desiredTol, min(desiredTol, trailingGuard))
+                return (forwardTol, trailingGuard)
             }
         }
 
         let distFromDisplayed = abs(targetSec - lastActualPlayerSec)
-        guard distFromDisplayed >= 0.04 else { return nil }
+        guard distFromDisplayed >= 0.03 else { return nil }
 
-        let desiredTol: Double
-        if emaScrubSpeed >= 22.0 {
-            desiredTol = 1.5
-        } else if emaScrubSpeed >= 6.0 {
-            desiredTol = 0.68
+        let forwardTol: Double
+        if emaScrubSpeed >= 18.0 {
+            forwardTol = 4.0
+        } else if emaScrubSpeed >= 4.0 {
+            forwardTol = 2.5
         } else {
-            desiredTol = 0.24
+            forwardTol = 1.5
         }
 
-        let strictGuard = max(0.0, distFromDisplayed * 0.46)
+        let trailingGuard = max(0.0, min(forwardTol, distFromDisplayed * 0.72))
         if targetSec >= lastActualPlayerSec {
-            return (min(desiredTol, strictGuard), min(desiredTol, max(strictGuard, distFromDisplayed * 0.6)))
+            return (trailingGuard, forwardTol)
         } else {
-            return (min(desiredTol * 1.35, max(strictGuard, distFromDisplayed * 0.85)), min(desiredTol, strictGuard))
+            return (forwardTol, trailingGuard)
         }
     }
 
@@ -862,9 +864,9 @@ final class EditorViewModel: ObservableObject {
         let wallDt = now - lastScrubWallTime
         if wallDt > 0.002 && wallDt < 0.25 {
             let instSpeed = abs(targetSec - lastScrubInputSec) / wallDt
-            emaScrubSpeed = emaScrubSpeed * 0.5 + instSpeed * 0.5
+            emaScrubSpeed = emaScrubSpeed * 0.55 + instSpeed * 0.45
         } else if wallDt >= 0.25 {
-            emaScrubSpeed = 0.2
+            emaScrubSpeed = 1.2
         }
         lastScrubInputSec = targetSec
         lastScrubWallTime = now
@@ -874,15 +876,16 @@ final class EditorViewModel: ObservableObject {
         chaseTime = targetCM
         chaseIsInertia = isInertia
 
-        // 极慢速精细搓轨（仅手指直接拖动且 < 1.0x 视频速率）：直接采用 .zero 精确逐帧跟随；
-        // 惯性减速阶段绝不切入 .zero 逐帧 GOP 解码，避免松手减速时明显卡顿
-        if !isInertia && emaScrubSpeed < 1.0 {
+        // 仅在极慢速微调（< 0.55x）且距离已显示帧非常近（< 0.35s）时使用 .zero 逐帧跟随，
+        // 避免长 GOP 视频在拖动期间触发整段 GOP 解码卡顿；停手后由 settle 补齐精确帧。
+        let distFromDisplayed = abs(targetSec - lastActualPlayerSec)
+        if !isInertia && emaScrubSpeed < 0.55 && distFromDisplayed < 0.35 {
             chaseTolBefore = .zero
             chaseTolAfter = .zero
             chaseRequiresExact = true
-            guard abs(targetSec - lastRequestedSeekSec) >= 0.006 else { return }
-            if !isSeekInProgress {
-                performSeek(to: targetCM, tolBefore: .zero, tolAfter: .zero, exact: true)
+            guard abs(targetSec - lastRequestedSeekSec) >= 0.008 else { return }
+            if !isSeekInProgress || shouldPreemptInFlightSeek(now: now, targetSec: targetSec, wantsExact: true) {
+                performSeek(to: targetCM, tolBefore: .zero, tolAfter: .zero, exact: true, cancelPending: isSeekInProgress)
             }
             return
         }
@@ -895,14 +898,33 @@ final class EditorViewModel: ObservableObject {
         chaseTolBefore = CMTime(seconds: tols.tolBefore, preferredTimescale: 600)
         chaseTolAfter = CMTime(seconds: tols.tolAfter, preferredTimescale: 600)
 
-        if !isSeekInProgress {
+        if !isSeekInProgress || shouldPreemptInFlightSeek(now: now, targetSec: targetSec, wantsExact: false) {
             performSeek(
                 to: targetCM,
                 tolBefore: chaseTolBefore,
                 tolAfter: chaseTolAfter,
-                exact: false
+                exact: false,
+                cancelPending: isSeekInProgress
             )
         }
+    }
+
+    /// 防止慢速/陈旧的在途 seek 长时间卡死预览画面：
+    /// 1) 在途的是精确帧 seek，而用户已开始中高速拖动 -> 立即抢占取消；
+    /// 2) 在途 seek 超过 280ms 仍未回调，且目标已明显移动 -> 立即取消并跳到最新关键帧。
+    private func shouldPreemptInFlightSeek(now: CFAbsoluteTime, targetSec: Double, wantsExact: Bool) -> Bool {
+        guard isSeekInProgress else { return false }
+        let elapsed = now - inFlightSeekStartTime
+        if inFlightSeekExact && !wantsExact && abs(targetSec - inFlightSeekTargetSec) > 0.25 {
+            return true
+        }
+        if elapsed > 0.28 && abs(targetSec - inFlightSeekTargetSec) > 0.15 {
+            return true
+        }
+        if elapsed > 0.6 {
+            return true
+        }
+        return false
     }
 
     /// 手指按住停稳 140ms 或松手时：清空飞轮残余速度并在在途帧完成后补齐精确帧
@@ -949,9 +971,16 @@ final class EditorViewModel: ObservableObject {
         to time: CMTime,
         tolBefore: CMTime,
         tolAfter: CMTime,
-        exact: Bool
+        exact: Bool,
+        cancelPending: Bool = false
     ) {
+        if cancelPending {
+            player.currentItem?.cancelPendingSeeks()
+        }
         isSeekInProgress = true
+        inFlightSeekStartTime = CFAbsoluteTimeGetCurrent()
+        inFlightSeekTargetSec = time.seconds
+        inFlightSeekExact = exact
         seekGeneration &+= 1
         let gen = seekGeneration
         let requestedSec = time.seconds
@@ -981,26 +1010,14 @@ final class EditorViewModel: ObservableObject {
                     } else {
                         self.isSeekInProgress = false
                     }
-                } else if self.chaseIsInertia {
-                    // 使用最新的 lastActualPlayerSec 重新计算方向保护与非对称容差，避免陈旧容差导致反向回跳乒乓
-                    if let tols = self.computeScrubTolerances(targetSec: nextSec, isInertia: true) {
+                } else {
+                    // 每次回调都基于最新 lastActualPlayerSec 重新计算非对称容差，避免陈旧容差引起回跳或长 GOP 卡顿
+                    if abs(nextSec - requestedSec) >= 0.008,
+                       let tols = self.computeScrubTolerances(targetSec: nextSec, isInertia: self.chaseIsInertia) {
                         self.performSeek(
                             to: self.chaseTime,
                             tolBefore: CMTime(seconds: tols.tolBefore, preferredTimescale: 600),
                             tolAfter: CMTime(seconds: tols.tolAfter, preferredTimescale: 600),
-                            exact: false
-                        )
-                    } else {
-                        self.isSeekInProgress = false
-                    }
-                } else {
-                    let movedEnough = abs(nextSec - requestedSec) >= 0.005
-                        && abs(nextSec - self.lastActualPlayerSec) > 0.02
-                    if movedEnough {
-                        self.performSeek(
-                            to: self.chaseTime,
-                            tolBefore: self.chaseTolBefore,
-                            tolAfter: self.chaseTolAfter,
                             exact: false
                         )
                     } else {
@@ -1290,7 +1307,6 @@ final class EditorViewModel: ObservableObject {
             toast(L10n.t("toast.keep_at_least_one"))
             return
         }
-        showBatchModal = true
         startExport(to: destination)
     }
 
@@ -1327,7 +1343,7 @@ final class EditorViewModel: ObservableObject {
         toast(L10n.f("toast.jumped_to_clip", index + 1))
     }
 
-    // MARK: - 导出流程
+    // MARK: - 后台分片断点导出流程（不阻塞剪辑）
 
     func startExport(to destination: ExportDestination) {
         let kept = clips.filter { !$0.markedDelete }
@@ -1336,64 +1352,17 @@ final class EditorViewModel: ObservableObject {
             return
         }
 
-        let isToFolder: Bool
-        if case .originalFolder = destination {
-            isToFolder = true
-        } else {
-            isToFolder = false
-        }
-        lastExportedToFolder = isToFolder
-
-        let shouldDeleteOriginal = deleteOriginalAfterExport
-        pause()
-        isExporting = true
-        exportFinished = false
-        exportError = nil
-        exportedFileURL = nil
-        didDeleteOriginalOnExport = false
-        exportProgress = 0
-        exportTitle = L10n.t("export.title.running")
-        exportSubtitle = L10n.t("export.subtitle.running")
-
-        let url = videoURL
-        let baseName = project.originalBaseName ?? project.title
-        exportTask?.cancel()
-        exportTask = Task {
-            do {
-                let outURL = try await MediaEngine.shared.exportKeptClips(
-                    sourceURL: url,
-                    baseFileName: baseName,
-                    keptClips: kept,
-                    destination: destination
-                ) { progress in
-                    Task { @MainActor in
-                        self.exportProgress = progress
-                    }
-                }
-                exportedFileURL = outURL
-                if shouldDeleteOriginal {
-                    player.pause()
-                    player.replaceCurrentItem(with: nil)
-                    didDeleteOriginalOnExport = true
-                    onDeleteOriginal?()
-                    exportTitle = L10n.t("export.title.done_deleted")
-                } else {
-                    exportTitle = L10n.t(isToFolder ? "export.title.done_folder" : "export.title.done")
-                }
-                exportSubtitle = L10n.f("export.subtitle.done", outURL.lastPathComponent, kept.count)
-                if isToFolder {
-                    onExportedToFolder?()
-                }
-                exportFinished = true
-                haptics.notifySuccess()
-            } catch {
-                exportError = error.localizedDescription
-                exportTitle = L10n.t("export.title.failed")
-                exportSubtitle = error.localizedDescription
-                exportFinished = true
-                haptics.notifyError()
-            }
-        }
+        flushPersist()
+        ExportManager.shared.enqueue(
+            project: project,
+            sourceURL: videoURL,
+            keptClips: kept,
+            destination: destination,
+            deleteOriginalAfterExport: deleteOriginalAfterExport
+        )
+        showBatchModal = false
+        haptics.notifySuccess()
+        toast(L10n.t("export.toast.queued"))
     }
 
     func finishExportAndClose(onCloseEditor: (() -> Void)? = nil) {

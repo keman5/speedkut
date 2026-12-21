@@ -66,6 +66,7 @@
 "common.ok" = "OK";
 "common.delete" = "Delete";
 "common.rename" = "Rename";
+"common.share" = "Share";
 "common.done" = "Done";
 
 /* Header & Preview */
@@ -227,3 +228,23 @@
 "settings.about.version" = "Version";
 "settings.about.build" = "Build";
 "settings.about.copyright" = "© 2026 SpeedCut · Local Editing, Privacy First";
+
+/* Background Export Queue */
+"export.toast.queued" = "Added to background export queue — keep editing!";
+"export.error.source_missing" = "Source video file is missing and cannot be exported.";
+"export.tasks.title" = "Export Tasks";
+"export.tasks.clear_completed" = "Clear Done";
+"export.tasks.empty.title" = "No Export Tasks";
+"export.tasks.empty.subtitle" = "Exports run in chunked checkpoints in the background so you can keep editing or switch apps without losing progress.";
+"export.tasks.running_count" = "%d active";
+"export.tasks.chunks_progress" = "Chunks %d / %d";
+"export.tasks.paused_bg_hint" = "Checkpoint saved (%d/%d) — auto-resumes in foreground";
+"export.tasks.action.pause" = "Pause";
+"export.tasks.action.resume" = "Resume";
+"export.status.running" = "Exporting";
+"export.status.queued" = "Queued";
+"export.status.paused" = "Paused";
+"export.status.paused_bg" = "Paused in Background";
+"export.status.paused_short" = "Paused";
+"export.status.completed" = "Completed";
+"export.status.failed" = "Failed";

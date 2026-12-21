@@ -34,6 +34,8 @@ targets:
           UIColorName: ""
         UIStatusBarStyle: UIStatusBarStyleLightContent
         UIRequiresFullScreen: false
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft

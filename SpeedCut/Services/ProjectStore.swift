@@ -198,7 +198,7 @@ final class ProjectStore: ObservableObject {
         await refreshFolder()
     }
 
-    func refreshFolder() async {
+    func refreshFolder(markCompletedFileName: String? = nil) async {
         guard let folderURL = selectedFolderURL else {
             projects = []
             return
@@ -238,6 +238,10 @@ final class ProjectStore: ObservableObject {
                 } else {
                     existing.coverFileName = await generateCoverFile(for: fileURL, projectID: existing.id, duration: existing.duration)
                 }
+                if let markCompletedFileName, fileName == markCompletedFileName {
+                    existing.isCompleted = true
+                    savedProjectsByFile[fileName] = existing
+                }
                 scanned.append(existing)
                 continue
             }
@@ -276,7 +280,8 @@ final class ProjectStore: ObservableObject {
                 duration: dur,
                 createdAt: modDate,
                 updatedAt: modDate,
-                clips: [initialClip]
+                clips: [initialClip],
+                isCompleted: (markCompletedFileName != nil && fileName == markCompletedFileName) ? true : nil
             )
             savedProjectsByFile[fileName] = project
             scanned.append(project)
