@@ -6,9 +6,7 @@ struct HeaderBarView: View {
     let title: String
     let onBack: () -> Void
     var onOpenShortcuts: (() -> Void)? = nil
-    var onOpenExportTasks: (() -> Void)? = nil
     @ObservedObject private var shortcutStore = ShortcutStore.shared
-    @ObservedObject private var exportManager = ExportManager.shared
 
     var body: some View {
         HStack(spacing: 8) {
@@ -142,14 +140,6 @@ struct HeaderBarView: View {
                     #if os(macOS)
                     .help(L10n.t("shortcut.title"))
                     #endif
-                }
-
-                if !exportManager.jobs.isEmpty, let onOpenExportTasks {
-                    ExportProgressEntryButton(
-                        manager: exportManager,
-                        compact: true,
-                        action: onOpenExportTasks
-                    )
                 }
 
                 Button {

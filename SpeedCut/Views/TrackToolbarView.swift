@@ -3,9 +3,15 @@ import SwiftUI
 struct TrackToolbarView: View {
     @ObservedObject var vm: EditorViewModel
     let isLandscape: Bool
+    var onOpenExportTasks: (() -> Void)? = nil
+    @ObservedObject private var exportManager = ExportManager.shared
     #if os(macOS)
     @ObservedObject private var shortcutStore = ShortcutStore.shared
     #endif
+
+    private var showExportProgress: Bool {
+        !exportManager.jobs.isEmpty && onOpenExportTasks != nil
+    }
 
     var body: some View {
         Group {
@@ -23,7 +29,8 @@ struct TrackToolbarView: View {
                 VStack(spacing: 6) {
                     HStack(spacing: 6) {
                         leftControls
-                        Spacer(minLength: 0)
+                        Spacer(minLength: 4)
+                        exportProgressButton
                         exportButton
                     }
                     HStack(spacing: 4) {
@@ -144,7 +151,7 @@ struct TrackToolbarView: View {
                     step: 0.1
                 )
                 .tint(ClipFlowTheme.iosBlue)
-                .frame(width: isLandscape ? 72 : 96)
+                .frame(width: isLandscape ? 72 : (showExportProgress ? 64 : 96))
             }
             .padding(.horizontal, 8)
             .frame(height: 25)
@@ -173,6 +180,7 @@ struct TrackToolbarView: View {
             #endif
             markCurrentButton(shortTitle: true)
             cutButton
+            exportProgressButton
             exportButton
         }
     }
@@ -237,6 +245,17 @@ struct TrackToolbarView: View {
         #if os(macOS)
         .help("\(L10n.t("shortcut.action.cut")) (\(shortcutStore.key(for: .cut).displayLabel))")
         #endif
+    }
+
+    @ViewBuilder
+    private var exportProgressButton: some View {
+        if let onOpenExportTasks, !exportManager.jobs.isEmpty {
+            ExportProgressEntryButton(
+                manager: exportManager,
+                compact: true,
+                action: onOpenExportTasks
+            )
+        }
     }
 
     private var exportButton: some View {
