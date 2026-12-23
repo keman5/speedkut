@@ -133,11 +133,13 @@ final class EditorViewModel: ObservableObject {
     private var inFlightSeekStartTime: CFAbsoluteTime = 0
     private var inFlightSeekTargetSec: Double = -1
     private var inFlightSeekExact: Bool = false
+    private var inFlightSeekDirection: Int = 0
     private var chaseTime: CMTime = .invalid
     private var chaseTolBefore: CMTime = .zero
     private var chaseTolAfter: CMTime = .zero
     private var chaseRequiresExact: Bool = false
     private var chaseIsInertia: Bool = false
+    private var scrubSeekDirection: Int = 0
     private var inertiaSeekDirection: Int = 0
     private var seekGeneration: UInt64 = 0
 
@@ -556,6 +558,7 @@ final class EditorViewModel: ObservableObject {
         scrubAudio.stop()
         inertiaVelocityPx = 0
         isCoastingInertia = false
+        scrubSeekDirection = 0
         inertiaSeekDirection = 0
         currentTime = max(0, min(totalDuration, currentTime + delta))
         seekExactNow()
@@ -582,6 +585,7 @@ final class EditorViewModel: ObservableObject {
         }
         inertiaVelocityPx = 0
         isCoastingInertia = false
+        scrubSeekDirection = 0
         inertiaSeekDirection = 0
         return wasSliding
     }
@@ -593,6 +597,7 @@ final class EditorViewModel: ObservableObject {
         capturedCoastingVelocityPx = 0
         inertiaVelocityPx = 0
         isCoastingInertia = false
+        scrubSeekDirection = 0
         inertiaSeekDirection = 0
         flywheelStage = 0
         flywheelDirection = 0
@@ -606,6 +611,7 @@ final class EditorViewModel: ObservableObject {
         hasBumpedStageThisSwipe = false
 
         let dir: Double = initialDx >= 0 ? 1.0 : -1.0
+        scrubSeekDirection = initialDx < 0 ? 1 : (initialDx > 0 ? -1 : 0)
         if (capturedCoastingVelocityPx * dir) < 0 || (flywheelDirection != 0 && flywheelDirection != dir) {
             // 反向滑动：立即清空原有飞轮动量
             capturedCoastingVelocityPx = 0
@@ -657,6 +663,9 @@ final class EditorViewModel: ObservableObject {
             effectiveStepPx = carryPx + deltaDx * dragBoost
         }
 
+        if abs(effectiveStepPx) >= 0.3 {
+            scrubSeekDirection = effectiveStepPx < 0 ? 1 : -1
+        }
         currentTime = max(0, min(total, currentTime - (effectiveStepPx / max(1, trackW)) * total))
         seekForScrub()
         if let srcSec = currentResolution?.srcTime {
@@ -667,6 +676,7 @@ final class EditorViewModel: ObservableObject {
 
     func endScrub() {
         settleWorkItem?.cancel()
+        scrubSeekDirection = 0
         // 松手且无惯性滑行时，合并或触发最终精确落帧（不强行打断即将完成的在途帧）
         if !isCoastingInertia {
             scrubAudio.scheduleStop()
@@ -719,6 +729,7 @@ final class EditorViewModel: ObservableObject {
         capturedCoastingVelocityPx = 0
         inertiaVelocityPx = 0
         isCoastingInertia = false
+        scrubSeekDirection = 0
         inertiaSeekDirection = 0
         flywheelStage = 0
     }
@@ -813,47 +824,44 @@ final class EditorViewModel: ObservableObject {
         }
     }
 
-    // MARK: - 速度自适应非对称容差 AVPlayer 搓轨（彻底消除 .positiveInfinity 空操作与整段 GOP 重解卡顿）
+    // MARK: - 单向无超前自适应容差 AVPlayer 搓轨（杜绝命中未来关键帧导致的时序错乱与回溯闪烁）
 
-    /// 计算非对称搓轨容差：
-    /// - 朝向「已显示帧」一侧使用严格保护（< dist），杜绝 AVPlayer 命中旧帧导致画面不动；
-    /// - 朝向「前进方向」一侧放宽到关键帧友好容差（2.0s~4.0s），即使长 GOP 4K 视频也能 10ms 内出帧，
-    ///   绝不会因找不到关键帧而触发整段 GOP 逐帧解码导致画面卡住数秒。
+    /// 计算严格单向且不超前的搓轨容差：
+    /// - 严格遵循用户当前滑动方向（正向 `+1` / 反向 `-1`），若已显示帧不落后则直接跳过，杜绝反向回跳；
+    /// - 朝向「前进方向」一侧容差严格为 `0`，彻底避免 AVPlayer 命中未来关键帧造成画面超前及后续回溯闪烁；
+    /// - 仅在「已滑过区间」内给出 `< dist` 的关键帧友好容差，确保出帧时间严格单调推进且长距离快滑依然丝滑。
     private func computeScrubTolerances(targetSec: Double, isInertia: Bool) -> (tolBefore: Double, tolAfter: Double)? {
-        if isInertia {
-            if inertiaSeekDirection > 0 && targetSec <= lastActualPlayerSec + 0.08 {
-                return nil
-            }
-            if inertiaSeekDirection < 0 && targetSec >= lastActualPlayerSec - 0.08 {
-                return nil
-            }
-            let dist = abs(targetSec - lastActualPlayerSec)
-            let forwardTol: Double = emaScrubSpeed >= 18.0 ? 4.0 : 2.5
-            let trailingGuard = max(0.0, min(forwardTol, dist * 0.78))
-            if targetSec >= lastActualPlayerSec {
-                return (trailingGuard, forwardTol)
-            } else {
-                return (forwardTol, trailingGuard)
-            }
+        let activeDir = isInertia ? inertiaSeekDirection : scrubSeekDirection
+        let minStep: Double = isInertia ? 0.06 : 0.02
+
+        if activeDir > 0 && targetSec <= lastActualPlayerSec + minStep {
+            return nil
+        }
+        if activeDir < 0 && targetSec >= lastActualPlayerSec - minStep {
+            return nil
         }
 
-        let distFromDisplayed = abs(targetSec - lastActualPlayerSec)
-        guard distFromDisplayed >= 0.03 else { return nil }
+        let dist = abs(targetSec - lastActualPlayerSec)
+        guard dist >= minStep else { return nil }
 
-        let forwardTol: Double
+        let maxBehindTol: Double
         if emaScrubSpeed >= 18.0 {
-            forwardTol = 4.0
-        } else if emaScrubSpeed >= 4.0 {
-            forwardTol = 2.5
+            maxBehindTol = 3.0
+        } else if emaScrubSpeed >= 6.0 {
+            maxBehindTol = 1.8
+        } else if emaScrubSpeed >= 2.0 {
+            maxBehindTol = 0.8
         } else {
-            forwardTol = 1.5
+            maxBehindTol = 0.25
         }
 
-        let trailingGuard = max(0.0, min(forwardTol, distFromDisplayed * 0.72))
+        let behindTol = max(0.0, min(maxBehindTol, dist * 0.80))
         if targetSec >= lastActualPlayerSec {
-            return (trailingGuard, forwardTol)
+            // 正向推进：允许落在 (lastActualPlayerSec, targetSec]，绝不超前到 targetSec 之后
+            return (behindTol, 0.0)
         } else {
-            return (forwardTol, trailingGuard)
+            // 反向倒滑：允许落在 [targetSec, lastActualPlayerSec)，绝不超前到 targetSec 之前
+            return (0.0, behindTol)
         }
     }
 
@@ -914,6 +922,10 @@ final class EditorViewModel: ObservableObject {
     /// 2) 在途 seek 超过 280ms 仍未回调，且目标已明显移动 -> 立即取消并跳到最新关键帧。
     private func shouldPreemptInFlightSeek(now: CFAbsoluteTime, targetSec: Double, wantsExact: Bool) -> Bool {
         guard isSeekInProgress else { return false }
+        let activeDir = chaseIsInertia ? inertiaSeekDirection : scrubSeekDirection
+        if activeDir != 0 && inFlightSeekDirection != 0 && activeDir != inFlightSeekDirection {
+            return true
+        }
         let elapsed = now - inFlightSeekStartTime
         if inFlightSeekExact && !wantsExact && abs(targetSec - inFlightSeekTargetSec) > 0.25 {
             return true
@@ -981,6 +993,7 @@ final class EditorViewModel: ObservableObject {
         inFlightSeekStartTime = CFAbsoluteTimeGetCurrent()
         inFlightSeekTargetSec = time.seconds
         inFlightSeekExact = exact
+        inFlightSeekDirection = chaseIsInertia ? inertiaSeekDirection : scrubSeekDirection
         seekGeneration &+= 1
         let gen = seekGeneration
         let requestedSec = time.seconds
