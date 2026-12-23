@@ -568,25 +568,23 @@ final class EditorViewModel: ObservableObject {
         haptics.light()
     }
 
-    /// 手指刚触碰轨道：若轨道正在惯性滑行，捕获当前残余速度供同向连续快滑叠加，同时立即刹停画面
+    /// 手指刚触碰轨道：若轨道正在惯性滑行，立即刹停滑行惯性与搓轨音频并精确落帧
     @discardableResult
     func onTrackTouchDown() -> Bool {
         InteractionGate.shared.markActive()
         settleWorkItem?.cancel()
-        let now = CFAbsoluteTimeGetCurrent()
-        let wasSliding = isCoastingInertia && abs(inertiaVelocityPx) > 2.0
-        if wasSliding {
-            capturedCoastingVelocityPx = inertiaVelocityPx
-        } else if now - lastFastFlickTimestamp > 0.48 {
-            capturedCoastingVelocityPx = 0
-            flywheelStage = 0
-        } else {
-            capturedCoastingVelocityPx = 0
-        }
+        let wasSliding = isCoastingInertia || abs(inertiaVelocityPx) > 0.22
+        capturedCoastingVelocityPx = 0
         inertiaVelocityPx = 0
         isCoastingInertia = false
         scrubSeekDirection = 0
         inertiaSeekDirection = 0
+        flywheelStage = 0
+        flywheelDirection = 0
+        if wasSliding {
+            scrubAudio.scheduleStop()
+            requestExactSettleCoalesced()
+        }
         return wasSliding
     }
 

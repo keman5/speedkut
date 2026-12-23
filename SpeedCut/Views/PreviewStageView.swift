@@ -6,22 +6,58 @@ struct PreviewStageView: View {
     let isLandscape: Bool
 
     var body: some View {
-        GeometryReader { geo in
-            let padH: CGFloat = isLandscape ? 8 : 8
-            let padV: CGFloat = isLandscape ? 4 : 6
-            let availW = max(1, geo.size.width - padH * 2)
-            let availH = max(1, geo.size.height - padV * 2)
-            let ratio = max(0.2, min(5.0, vm.videoAspectRatio))
-            let boxSize = maxFittedSize(aspectRatio: ratio, in: CGSize(width: availW, height: availH))
+        VStack(spacing: 0) {
+            // 视频标题置于画面正上方，不遮挡视频内容
+            HStack(spacing: 8) {
+                Text(vm.title)
+                    .font(.system(size: isLandscape ? 11.5 : 12, weight: .semibold))
+                    .foregroundStyle(ClipFlowTheme.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
 
-            ZStack {
-                ClipFlowTheme.bgPreview
-
-                previewBox
-                    .frame(width: boxSize.width, height: boxSize.height)
-                    .animation(.easeOut(duration: 0.16), value: vm.videoAspectRatio)
+                if vm.isLoadingVideo {
+                    HStack(spacing: 4) {
+                        ProgressView()
+                            .scaleEffect(0.58)
+                            .tint(.white)
+                        Text(analysisStatusText)
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(ClipFlowTheme.textSecondary)
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(ClipFlowTheme.bgSurface)
+                    .overlay(
+                        Capsule().stroke(ClipFlowTheme.borderSubtle, lineWidth: 1)
+                    )
+                    .clipShape(Capsule())
+                    .transition(.opacity)
+                }
             }
-            .frame(width: geo.size.width, height: geo.size.height)
+            .frame(maxWidth: .infinity, alignment: .center)
+            .padding(.horizontal, 12)
+            .padding(.top, isLandscape ? 2 : 4)
+            .padding(.bottom, isLandscape ? 2 : 3)
+            .background(ClipFlowTheme.bgPreview)
+
+            GeometryReader { geo in
+                let padH: CGFloat = isLandscape ? 8 : 8
+                let padV: CGFloat = isLandscape ? 3 : 4
+                let availW = max(1, geo.size.width - padH * 2)
+                let availH = max(1, geo.size.height - padV * 2)
+                let ratio = max(0.2, min(5.0, vm.videoAspectRatio))
+                let boxSize = maxFittedSize(aspectRatio: ratio, in: CGSize(width: availW, height: availH))
+
+                ZStack {
+                    ClipFlowTheme.bgPreview
+
+                    previewBox
+                        .frame(width: boxSize.width, height: boxSize.height)
+                        .animation(.easeOut(duration: 0.16), value: vm.videoAspectRatio)
+                }
+                .frame(width: geo.size.width, height: geo.size.height)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -70,49 +106,6 @@ struct PreviewStageView: View {
                     .clipShape(Capsule())
                     .shadow(color: .black.opacity(0.55), radius: 8, y: 3)
             }
-
-            // 顶部角标：左侧视频标题 + 右侧非阻塞分析状态胶囊
-            VStack {
-                HStack(spacing: 6) {
-                    Text(vm.title)
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.92))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .frame(maxWidth: 200, alignment: .leading)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Color.black.opacity(0.62))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6)
-                                .stroke(Color.white.opacity(0.14), lineWidth: 1)
-                        )
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
-
-                    Spacer()
-
-                    if vm.isLoadingVideo {
-                        HStack(spacing: 5) {
-                            ProgressView()
-                                .scaleEffect(0.62)
-                                .tint(.white)
-                            Text(analysisStatusText)
-                                .font(.system(size: 9.5, weight: .semibold))
-                                .foregroundStyle(Color.white.opacity(0.9))
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Color.black.opacity(0.66))
-                        .overlay(
-                            Capsule().stroke(Color.white.opacity(0.16), lineWidth: 1)
-                        )
-                        .clipShape(Capsule())
-                        .transition(.opacity)
-                    }
-                }
-                Spacer()
-            }
-            .padding(8)
 
             // 右下角当前片段状态角标
             VStack {

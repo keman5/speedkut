@@ -8,13 +8,17 @@ import Foundation
 @MainActor
 final class ScrubAudioEngine {
     private static let targetSampleRate: Double = 44_100
-    private static let scrubGrainDuration: Double = 0.065
+    private static let scrubGrainDuration: Double = 0.058
     private static let stepGrainDuration: Double = 0.075
-    private static let fadeInDuration: Double = 0.008
-    private static let fadeOutDuration: Double = 0.012
-    private static let minGrainInterval: CFAbsoluteTime = 0.048
+    private static let fadeInDuration: Double = 0.006
+    private static let fadeOutDuration: Double = 0.010
+    private static let minGrainInterval: CFAbsoluteTime = 0.042
     private static let minPositionDelta: Double = 0.012
     private static let maxQueuedBuffers: Int = 2
+    /// 若已排队缓冲超过该时长仍未收到回调（音频路由抖动或图暂停），自动解锁计数防止永久无声
+    private static let bufferStallTimeout: CFAbsoluteTime = 0.20
+    /// 解码返回时若播放头已远离该时间点，丢弃过期颗粒直接追赶最新画面
+    private static let staleGrainThresholdSec: Double = 0.35
 
     private let asset: AVAsset
     private let format = AVAudioFormat(standardFormatWithSampleRate: targetSampleRate, channels: 2)!
@@ -65,6 +69,11 @@ final class ScrubAudioEngine {
         guard !isStopped, hasAudioTrack, srcSec.isFinite else { return }
         let targetSec = max(0, srcSec)
         let now = CFAbsoluteTimeGetCurrent()
+
+        // 看门狗：避免某些音频路由切换/中断场景下 .dataPlayedBack 未回调导致 pendingBufferCount 永久卡死无声
+        if pendingBufferCount >= Self.maxQueuedBuffers && (now - lastEmitWallTime) > Self.bufferStallTimeout {
+            pendingBufferCount = 0
+        }
 
         if abs(targetSec - lastScheduledSec) < Self.minPositionDelta {
             return
@@ -152,6 +161,15 @@ final class ScrubAudioEngine {
                     return
                 }
 
+                // 若解码期间播放头已大幅移动（快速搓轨/惯性），丢弃过期音频颗粒，立刻追赶最新画面位置
+                if !bypassThrottle,
+                   let latestSec = self.pendingDecodeSec,
+                   abs(latestSec - sec) > Self.staleGrainThresholdSec {
+                    self.pendingDecodeSec = nil
+                    self.requestGrain(at: latestSec, duration: Self.scrubGrainDuration, bypassThrottle: false)
+                    return
+                }
+
                 if let buffer {
                     self.pendingBufferCount += 1
                     let playStopGen = self.stopGeneration
@@ -197,6 +215,9 @@ private final class AudioOutputController: @unchecked Sendable {
     private let playerNode = AVAudioPlayerNode()
 
     private var configChangeObserver: NSObjectProtocol?
+    #if os(iOS)
+    private var interruptionObserver: NSObjectProtocol?
+    #endif
     private var onConfigChange: (@Sendable () -> Void)?
 
     // 仅在 queue 串行队列内读写
@@ -213,16 +234,41 @@ private final class AudioOutputController: @unchecked Sendable {
             guard let self else { return }
             self.queue.async { [weak self] in
                 guard let self, !self.isTornDown else { return }
+                if self.playerNode.isPlaying {
+                    self.playerNode.stop()
+                }
                 self.engineRunning = false
                 self.onConfigChange?()
             }
         }
+        #if os(iOS)
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.queue.async { [weak self] in
+                guard let self, !self.isTornDown else { return }
+                if self.playerNode.isPlaying {
+                    self.playerNode.stop()
+                }
+                self.engineRunning = false
+                self.onConfigChange?()
+            }
+        }
+        #endif
     }
 
     deinit {
         if let observer = configChangeObserver {
             NotificationCenter.default.removeObserver(observer)
         }
+        #if os(iOS)
+        if let observer = interruptionObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        #endif
     }
 
     func setConfigChangeHandler(_ handler: @escaping @Sendable () -> Void) {
@@ -264,6 +310,12 @@ private final class AudioOutputController: @unchecked Sendable {
             NotificationCenter.default.removeObserver(observer)
             configChangeObserver = nil
         }
+        #if os(iOS)
+        if let observer = interruptionObserver {
+            NotificationCenter.default.removeObserver(observer)
+            interruptionObserver = nil
+        }
+        #endif
         queue.async { [weak self] in
             guard let self else { return }
             self.isTornDown = true
@@ -286,6 +338,11 @@ private final class AudioOutputController: @unchecked Sendable {
         }
         if !engineRunning || !engine.isRunning {
             do {
+                #if os(iOS)
+                let session = AVAudioSession.sharedInstance()
+                try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+                try? session.setActive(true)
+                #endif
                 if !engine.isRunning {
                     engine.prepare()
                     try engine.start()
@@ -313,10 +370,16 @@ private final class PCMGrainReader: @unchecked Sendable {
 
     // 与 CoreMedia / AVAssetReader 内部线程匹配，避免 User-interactive 等待 Default QoS 线程
     private let queue = DispatchQueue(label: "com.speedcut.scrubaudio.pcm", qos: .default)
-    private let lookBehindSec: Double = 0.3
-    private let lookAheadSec: Double = 1.5
+    /// 局部精细搓轨：前后对称 0.9s 窗口（正向和反向搓轨都 0ms 命中内存缓存）
+    private let localLookBehindSec: Double = 0.9
+    private let localLookAheadSec: Double = 0.9
+    /// 快速跳转/惯性快滑：极小窗口（0.20s，仅约 1/9 解码量），彻底避免 1.8s 窗口解码卡顿导致声音跟不上画面
+    private let fastJumpThresholdSec: Double = 1.2
+    private let fastLookBehindSec: Double = 0.04
+    private let fastLookAheadSec: Double = 0.16
 
     // 仅在 queue 串行队列内读写
+    private var lastDecodedSec: Double = -100
     private var cachedStartSec: Double = -1
     private var cachedEndSec: Double = -1
     private var cachedLeft: [Float] = []
@@ -366,8 +429,10 @@ private final class PCMGrainReader: @unchecked Sendable {
             }
 
             if !self.isCached(start: clampedStart, end: reqEnd) {
-                self.loadWindow(centeredNear: clampedStart)
+                let isFastJump = abs(clampedStart - self.lastDecodedSec) > self.fastJumpThresholdSec
+                self.loadWindow(centeredNear: clampedStart, fastJump: isFastJump)
             }
+            self.lastDecodedSec = clampedStart
 
             let buffer = self.makeWindowedBuffer(
                 startSec: clampedStart,
@@ -385,11 +450,18 @@ private final class PCMGrainReader: @unchecked Sendable {
         return start >= cachedStartSec && end <= cachedEndSec
     }
 
-    private func loadWindow(centeredNear targetSec: Double) {
-        let winStart = max(0, targetSec - lookBehindSec)
-        let winEnd = min(duration, targetSec + lookAheadSec)
+    private func loadWindow(centeredNear targetSec: Double, fastJump: Bool) {
+        let behind = fastJump ? fastLookBehindSec : localLookBehindSec
+        let ahead = fastJump ? fastLookAheadSec : localLookAheadSec
+        let winStart = max(0, targetSec - behind)
+        let winEnd = min(duration, targetSec + ahead)
         let winDur = winEnd - winStart
         guard winDur > 0.02 else { return }
+
+        // 略微提前 40ms 启动读取，避免 AAC 帧边界/priming 导致窗口起始处落空静音
+        let readerStart = max(0, winStart - 0.04)
+        let readerDur = min(duration - readerStart, winDur + (winStart - readerStart) + 0.04)
+        guard readerDur > 0.02 else { return }
 
         // 不显式指定 AVSampleRateKey / AVNumberOfChannelsKey，避免单声道或非常规音轨触发 NSInvalidArgumentException
         let outputSettings: [String: Any] = [
@@ -402,8 +474,8 @@ private final class PCMGrainReader: @unchecked Sendable {
 
         guard let reader = try? AVAssetReader(asset: asset) else { return }
         reader.timeRange = CMTimeRange(
-            start: CMTime(seconds: winStart, preferredTimescale: 600),
-            duration: CMTime(seconds: winDur, preferredTimescale: 600)
+            start: CMTime(seconds: readerStart, preferredTimescale: 600),
+            duration: CMTime(seconds: readerDur, preferredTimescale: 600)
         )
 
         let output = AVAssetReaderTrackOutput(track: audioTrack, outputSettings: outputSettings)
@@ -503,7 +575,11 @@ private final class PCMGrainReader: @unchecked Sendable {
         fadeOutDuration: Double,
         format: AVAudioFormat
     ) -> AVAudioPCMBuffer? {
-        guard !cachedLeft.isEmpty else { return nil }
+        guard !cachedLeft.isEmpty,
+              startSec >= cachedStartSec - 0.005,
+              startSec < cachedEndSec else {
+            return nil
+        }
         let startIdx = max(0, Int(((startSec - cachedStartSec) * targetSampleRate).rounded()))
         let frameCount = max(1, Int((duration * targetSampleRate).rounded()))
         let available = min(frameCount, cachedLeft.count - startIdx)

@@ -26,15 +26,6 @@ struct HeaderBarView: View {
                 }
                 .buttonStyle(.plain)
 
-                if isLandscape {
-                    Text(title)
-                        .font(.system(size: 13, weight: .heavy))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .frame(maxWidth: 150, alignment: .leading)
-                }
-
                 iconButton(systemName: "arrow.uturn.backward", disabled: !vm.canUndo) {
                     vm.undo()
                 }

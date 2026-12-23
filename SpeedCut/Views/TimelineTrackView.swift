@@ -1,4 +1,8 @@
 import SwiftUI
+#if os(iOS)
+import UIKit
+import UIKit.UIGestureRecognizerSubclass
+#endif
 
 struct TimelineTrackView: View {
     @ObservedObject var vm: EditorViewModel
@@ -53,6 +57,26 @@ struct TimelineTrackView: View {
                 .frame(width: viewportW, height: geo.size.height)
                 .background(ClipFlowTheme.bgTrack)
                 .contentShape(Rectangle())
+                #if os(iOS)
+                .overlay(
+                    TrackTouchDownMonitor(
+                        onTouchDown: {
+                            handleTrackTouchDown(now: CFAbsoluteTimeGetCurrent())
+                        },
+                        onTouchUp: {
+                            if isTouchActive && !isDraggingTrack {
+                                let shouldBrake = wasCoastingOnTouchDown
+                                isTouchActive = false
+                                wasCoastingOnTouchDown = false
+                                maxTouchTravel = 0
+                                if shouldBrake {
+                                    vm.brakeAndSettle()
+                                }
+                            }
+                        }
+                    )
+                )
+                #endif
                 .gesture(
                     scrubAndTapGesture(
                         offsetX: offsetX,
@@ -625,6 +649,17 @@ struct TimelineTrackView: View {
         .frame(height: height)
     }
 
+    private func handleTrackTouchDown(now: CFAbsoluteTime, initialDx: CGFloat = 0) {
+        guard !isTouchActive else { return }
+        isTouchActive = true
+        isDraggingTrack = false
+        maxTouchTravel = 0
+        lastDragTranslationX = initialDx
+        lastTouchTimestamp = now
+        emaFingerPtsPerSec = 0
+        wasCoastingOnTouchDown = vm.onTrackTouchDown()
+    }
+
     // MARK: - 手势：统一零死区搓轨 + 轻点切换标删 + 双指捏合缩放
 
     private func scrubAndTapGesture(
@@ -642,13 +677,7 @@ struct TimelineTrackView: View {
                 let dy = value.translation.height
 
                 if !isTouchActive {
-                    isTouchActive = true
-                    isDraggingTrack = false
-                    maxTouchTravel = 0
-                    lastDragTranslationX = dx
-                    lastTouchTimestamp = now
-                    emaFingerPtsPerSec = 0
-                    wasCoastingOnTouchDown = vm.onTrackTouchDown()
+                    handleTrackTouchDown(now: now, initialDx: dx)
                 }
 
                 let travel = hypot(dx, dy)
@@ -898,6 +927,86 @@ private struct MacTrackScrollMonitor: NSViewRepresentable {
             }
             settleWorkItem = work
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.14, execute: work)
+        }
+    }
+}
+#endif
+
+#if os(iOS)
+/// 零延迟监听手指按下轨道（touchesBegan）：
+/// 在 SwiftUI DragGesture 尚未触发位移前即刻刹停惯性滑行，且不拦截/不延迟后续拖拽与双指缩放手势。
+private struct TrackTouchDownMonitor: UIViewRepresentable {
+    let onTouchDown: () -> Void
+    let onTouchUp: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onTouchDown: onTouchDown, onTouchUp: onTouchUp)
+    }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = true
+
+        let recognizer = ImmediateTouchDownRecognizer(
+            onTouchDown: { context.coordinator.onTouchDown() },
+            onTouchUp: { context.coordinator.onTouchUp() }
+        )
+        recognizer.delegate = context.coordinator
+        recognizer.cancelsTouchesInView = false
+        recognizer.delaysTouchesBegan = false
+        recognizer.delaysTouchesEnded = false
+        view.addGestureRecognizer(recognizer)
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.onTouchDown = onTouchDown
+        context.coordinator.onTouchUp = onTouchUp
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var onTouchDown: () -> Void
+        var onTouchUp: () -> Void
+
+        init(onTouchDown: @escaping () -> Void, onTouchUp: @escaping () -> Void) {
+            self.onTouchDown = onTouchDown
+            self.onTouchUp = onTouchUp
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            true
+        }
+    }
+
+    private final class ImmediateTouchDownRecognizer: UIGestureRecognizer {
+        private let onTouchDown: () -> Void
+        private let onTouchUp: () -> Void
+
+        init(onTouchDown: @escaping () -> Void, onTouchUp: @escaping () -> Void) {
+            self.onTouchDown = onTouchDown
+            self.onTouchUp = onTouchUp
+            super.init(target: nil, action: nil)
+        }
+
+        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+            super.touchesBegan(touches, with: event)
+            onTouchDown()
+        }
+
+        override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+            super.touchesEnded(touches, with: event)
+            state = .failed
+            onTouchUp()
+        }
+
+        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+            super.touchesCancelled(touches, with: event)
+            state = .cancelled
+            onTouchUp()
         }
     }
 }
