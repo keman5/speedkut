@@ -163,7 +163,7 @@ struct EditorRootView: View {
 
     private var portraitSubBar: some View {
         HStack(spacing: 8) {
-            TimecodeReadoutView(clock: vm.clock, totalDuration: vm.totalDuration)
+            TimecodeReadoutView(keptDuration: vm.keptDuration, totalDuration: vm.totalDuration)
 
             Spacer(minLength: 4)
 

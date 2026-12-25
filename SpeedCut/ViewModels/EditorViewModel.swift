@@ -71,9 +71,12 @@ final class EditorViewModel: ObservableObject {
     @Published var clips: [ClipSegment] {
         didSet {
             syncActiveClipState()
-            schedulePersist()
+            if !isTrimmingBoundary {
+                schedulePersist()
+            }
         }
     }
+    private var isTrimmingBoundary: Bool = false
 
     // UI 反馈与弹窗状态
     @Published private(set) var markRangeAnchor: Double?
@@ -1211,6 +1214,7 @@ final class EditorViewModel: ObservableObject {
     }
 
     func beginTrimBoundary() {
+        isTrimmingBoundary = true
         pushHistory()
     }
 
@@ -1222,8 +1226,18 @@ final class EditorViewModel: ObservableObject {
         let minSrc = left.srcStart + 0.5
         let maxSrc = right.srcEnd - 0.5
         let clamped = (max(minSrc, min(maxSrc, newSrc)) * 100).rounded() / 100
-        clips[boundaryIndex].srcEnd = clamped
-        clips[boundaryIndex + 1].srcStart = clamped
+        guard abs(clamped - left.srcEnd) > 0.0001 || abs(clamped - right.srcStart) > 0.0001 else {
+            return
+        }
+        var updated = clips
+        updated[boundaryIndex].srcEnd = clamped
+        updated[boundaryIndex + 1].srcStart = clamped
+        clips = updated
+    }
+
+    func endTrimBoundary() {
+        isTrimmingBoundary = false
+        schedulePersist()
     }
 
     func toggleMarkDelete(at index: Int) {
@@ -1434,6 +1448,16 @@ final class EditorViewModel: ObservableObject {
         seekExactNow()
         haptics.light()
         toast(L10n.f("toast.jumped_to_clip", index + 1))
+    }
+
+    /// 立即跳转到时间轴指定位置（用于待删区域超出视口边缘时一键跳至起点/终点）
+    func jumpToTimelineTime(_ targetTime: Double) {
+        pause()
+        cancelInertia()
+        scrubAudio.scheduleStop()
+        currentTime = max(0, min(totalDuration, targetTime))
+        seekExactNow()
+        haptics.light()
     }
 
     // MARK: - 后台分片断点导出流程（不阻塞剪辑）

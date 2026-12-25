@@ -177,7 +177,7 @@ struct HeaderBarView: View {
     }
 
     var timecodeLabel: some View {
-        TimecodeReadoutView(clock: vm.clock, totalDuration: vm.totalDuration)
+        TimecodeReadoutView(keptDuration: vm.keptDuration, totalDuration: vm.totalDuration)
     }
 
     var modePill: some View {

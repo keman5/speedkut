@@ -25,15 +25,15 @@ final class PlayheadClock: ObservableObject {
     }
 }
 
-/// 独立订阅 `PlayheadClock.formattedTime`（10Hz）的轻量时间码组件
+/// 展示保留时长与视频总时长的轻量时间码组件（左侧保留时长 / 右侧视频总时长）
 struct TimecodeReadoutView: View {
-    @ObservedObject var clock: PlayheadClock
+    let keptDuration: Double
     let totalDuration: Double
 
     var body: some View {
         HStack(spacing: 2) {
-            Text(clock.formattedTime)
-                .foregroundStyle(.white)
+            Text(ClipFlowTheme.fmtShort(keptDuration))
+                .foregroundStyle(keptDuration < totalDuration - 0.05 ? ClipFlowTheme.iosGreen : .white)
             Text("/ \(ClipFlowTheme.fmtShort(totalDuration))")
                 .foregroundStyle(ClipFlowTheme.textMuted)
         }

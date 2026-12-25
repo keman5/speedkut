@@ -143,6 +143,17 @@ struct TimelineTrackView: View {
                 playheadView(height: geo.size.height)
                     .position(x: viewportW / 2, y: geo.size.height / 2)
 
+                // 当待删区域（实时区间标记或已标删片段）超出屏幕左/右侧时，在屏幕最左/最右边缘提供一键跳转至开始/结束位置
+                offscreenMarkedJumpButtons(
+                    viewportW: viewportW,
+                    offsetX: offsetX,
+                    trackW: trackW,
+                    contentTop: contentTop,
+                    trackH: trackH,
+                    total: total,
+                    curTime: curTime
+                )
+
                 // 初始化波形分析提示（居中悬浮在滑轨波形区，不拦截搓轨手势）
                 if vm.isLoadingVideo {
                     HStack(spacing: 6) {
@@ -563,7 +574,7 @@ struct TimelineTrackView: View {
             let isContinuous = abs(c.srcEnd - nextC.srcStart) < 0.05
             guard isContinuous else { continue }
             let sx = offsetX + CGFloat(acc / safeTotal) * trackW
-            if sx >= -20 && sx <= viewportW + 20 {
+            if (sx >= -20 && sx <= viewportW + 20) || activeBoundaryIndex == idx {
                 items.append((idx, sx))
             }
         }
@@ -611,7 +622,7 @@ struct TimelineTrackView: View {
                     .offset(y: 5)
             }
         }
-        .frame(width: 26, height: trackH)
+        .frame(width: 34, height: trackH)
         .contentShape(Rectangle())
         #if os(macOS)
         .onHover { hovering in
@@ -620,11 +631,11 @@ struct TimelineTrackView: View {
         }
         #endif
         .highPriorityGesture(
-            DragGesture(minimumDistance: 2)
+            DragGesture(minimumDistance: 2, coordinateSpace: .global)
                 .onChanged { value in
-                    vm.pause()
-                    vm.cancelInertia()
                     if activeBoundaryIndex != index {
+                        vm.pause()
+                        vm.cancelInertia()
                         activeBoundaryIndex = index
                         boundaryStartSrc = vm.clips[index].srcEnd
                         vm.beginTrimBoundary()
@@ -634,6 +645,7 @@ struct TimelineTrackView: View {
                 }
                 .onEnded { _ in
                     activeBoundaryIndex = nil
+                    vm.endTrimBoundary()
                     vm.toast(L10n.t("timeline.toast.trimmed"))
                 }
         )
@@ -671,6 +683,115 @@ struct TimelineTrackView: View {
             .buttonStyle(.plain)
         }
         .frame(height: height)
+    }
+
+    // MARK: - 待删区域超出屏幕左右边缘时的一键跳转按钮
+
+    private func offscreenMarkedTargets(
+        viewportW: CGFloat,
+        offsetX: CGFloat,
+        trackW: CGFloat,
+        total: Double,
+        curTime: Double
+    ) -> (leftStart: Double?, rightEnd: Double?) {
+        let safeTotal = max(0.1, total)
+        let safeTrackW = max(1, trackW)
+
+        func screenX(for time: Double) -> CGFloat {
+            offsetX + CGFloat(time / safeTotal) * safeTrackW
+        }
+
+        // 若正在进行实时区间标记，优先针对当前待删区间判断起点/终点是否超出屏幕左右边缘
+        if let anchor = vm.markRangeAnchor {
+            let rangeStart = min(anchor, curTime)
+            let rangeEnd = max(anchor, curTime)
+            let leftTarget = screenX(for: rangeStart) < -2 ? rangeStart : nil
+            let rightTarget = screenX(for: rangeEnd) > viewportW + 2 ? rangeEnd : nil
+            return (leftTarget, rightTarget)
+        }
+
+        // 合并相邻的已标删片段为连续待删区域 [(start, end)]
+        var regions: [(start: Double, end: Double)] = []
+        var acc = 0.0
+        for clip in vm.clips {
+            let start = acc
+            let end = acc + clip.duration
+            acc = end
+            if clip.markedDelete {
+                if let last = regions.last, abs(last.end - start) < 0.01 {
+                    regions[regions.count - 1].end = end
+                } else {
+                    regions.append((start, end))
+                }
+            }
+        }
+
+        guard !regions.isEmpty else { return (nil, nil) }
+
+        // 屏幕左侧之外的最近待删区域起点（开始位置）
+        let leftTarget = regions.last(where: { screenX(for: $0.start) < -2 })?.start
+        // 屏幕右侧之外的最近待删区域终点（结束位置）
+        let rightTarget = regions.first(where: { screenX(for: $0.end) > viewportW + 2 })?.end
+        return (leftTarget, rightTarget)
+    }
+
+    @ViewBuilder
+    private func offscreenMarkedJumpButtons(
+        viewportW: CGFloat,
+        offsetX: CGFloat,
+        trackW: CGFloat,
+        contentTop: CGFloat,
+        trackH: CGFloat,
+        total: Double,
+        curTime: Double
+    ) -> some View {
+        let targets = offscreenMarkedTargets(
+            viewportW: viewportW,
+            offsetX: offsetX,
+            trackW: trackW,
+            total: total,
+            curTime: curTime
+        )
+        let centerY = contentTop + trackH / 2
+
+        if let leftTime = targets.leftStart {
+            edgeJumpButton(isLeft: true) {
+                vm.jumpToTimelineTime(leftTime)
+            }
+            .position(x: 15, y: centerY)
+            .transition(.opacity)
+        }
+
+        if let rightTime = targets.rightEnd {
+            edgeJumpButton(isLeft: false) {
+                vm.jumpToTimelineTime(rightTime)
+            }
+            .position(x: viewportW - 15, y: centerY)
+            .transition(.opacity)
+        }
+    }
+
+    private func edgeJumpButton(isLeft: Bool, action: @escaping () -> Void) -> some View {
+        let shape = UnevenRoundedRectangle(
+            topLeadingRadius: isLeft ? 0 : 10,
+            bottomLeadingRadius: isLeft ? 0 : 10,
+            bottomTrailingRadius: isLeft ? 10 : 0,
+            topTrailingRadius: isLeft ? 10 : 0
+        )
+        return Button(action: action) {
+            Image(systemName: isLeft ? "arrowtriangle.left.fill" : "arrowtriangle.right.fill")
+                .font(.system(size: 11, weight: .bold))
+                .foregroundStyle(.white)
+                .frame(width: 30, height: 42)
+                .background(ClipFlowTheme.iosRed.opacity(0.92))
+                .overlay(
+                    shape.stroke(Color.white.opacity(0.32), lineWidth: 1)
+                )
+                .clipShape(shape)
+                .shadow(color: .black.opacity(0.55), radius: 6, x: isLeft ? 2 : -2, y: 1)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(isLeft ? "跳到待删区域开始位置" : "跳到待删区域结束位置")
     }
 
     private func handleTrackTouchDown(now: CFAbsoluteTime, initialDx: CGFloat = 0) {
