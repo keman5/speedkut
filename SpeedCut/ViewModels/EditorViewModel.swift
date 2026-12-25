@@ -133,10 +133,12 @@ final class EditorViewModel: ObservableObject {
     private var lastScrubWallTime: CFAbsoluteTime = 0
     private var emaScrubSpeed: Double = 0 // 视频秒 / 真实秒
     private var isSeekInProgress: Bool = false
-    private var inFlightSeekStartTime: CFAbsoluteTime = 0
-    private var inFlightSeekTargetSec: Double = -1
-    private var inFlightSeekExact: Bool = false
-    private var inFlightSeekDirection: Int = 0
+    private enum ScrubSpeedTier {
+        case slow
+        case medium
+        case fast
+    }
+    private var scrubTier: ScrubSpeedTier = .slow
     private var chaseTime: CMTime = .invalid
     private var chaseTolBefore: CMTime = .zero
     private var chaseTolAfter: CMTime = .zero
@@ -571,7 +573,9 @@ final class EditorViewModel: ObservableObject {
         haptics.light()
     }
 
-    /// 手指刚触碰轨道：若轨道正在惯性滑行，立即刹停滑行惯性与搓轨音频并精确落帧
+    /// 手指刚触碰轨道：若轨道正在惯性滑行，立即刹停滑行惯性与搓轨音频
+    /// （不在 touchesBegan 时立刻发 .zero 精确帧 seek，避免用户紧接着拖动时被整段 GOP 解码卡住；
+    ///  若只是轻点刹车未拖动，则由抬手时的 `brakeAndSettle()` 补齐精确落帧）
     @discardableResult
     func onTrackTouchDown() -> Bool {
         InteractionGate.shared.markActive()
@@ -586,7 +590,6 @@ final class EditorViewModel: ObservableObject {
         flywheelDirection = 0
         if wasSliding {
             scrubAudio.scheduleStop()
-            requestExactSettleCoalesced()
         }
         return wasSliding
     }
@@ -619,8 +622,9 @@ final class EditorViewModel: ObservableObject {
             flywheelStage = 0
         }
         flywheelDirection = dir
-        // 初始速度设为中速，避免手指刚拖动第一帧就被判为 <1x 触发 .zero 整段 GOP 阻塞解码
-        emaScrubSpeed = 2.0
+        // 初始速度设为慢速档，保证慢滑首帧即逐帧跟手；快滑时随速度自动平顺升档
+        emaScrubSpeed = 0.5
+        scrubTier = .slow
         lastScrubWallTime = CFAbsoluteTimeGetCurrent()
         lastScrubInputSec = currentResolution?.srcTime ?? 0
     }
@@ -664,7 +668,7 @@ final class EditorViewModel: ObservableObject {
             effectiveStepPx = carryPx + deltaDx * dragBoost
         }
 
-        if abs(effectiveStepPx) >= 0.3 {
+        if abs(effectiveStepPx) >= 3.0 {
             scrubSeekDirection = effectiveStepPx < 0 ? 1 : -1
         }
         currentTime = max(0, min(total, currentTime - (effectiveStepPx / max(1, trackW)) * total))
@@ -833,44 +837,74 @@ final class EditorViewModel: ObservableObject {
         }
     }
 
-    // MARK: - 单向无超前自适应容差 AVPlayer 搓轨（杜绝命中未来关键帧导致的时序错乱与回溯闪烁）
+    // MARK: - 单在途分档 Scrubber（绝不中途打断在途解码，按素材速度平滑分档 + 停手补精确帧）
 
-    /// 计算严格单向且不超前的搓轨容差：
-    /// - 严格遵循用户当前滑动方向（正向 `+1` / 反向 `-1`），若已显示帧不落后则直接跳过，杜绝反向回跳；
-    /// - 朝向「前进方向」一侧容差严格为 `0`，彻底避免 AVPlayer 命中未来关键帧造成画面超前及后续回溯闪烁；
-    /// - 仅在「已滑过区间」内给出 `< dist` 的关键帧友好容差，确保出帧时间严格单调推进且长距离快滑依然丝滑。
-    private func computeScrubTolerances(targetSec: Double, isInertia: Bool) -> (tolBefore: Double, tolAfter: Double)? {
-        let activeDir = isInertia ? inertiaSeekDirection : scrubSeekDirection
-        let minStep: Double = isInertia ? 0.06 : 0.02
-
-        if activeDir > 0 && targetSec <= lastActualPlayerSec + minStep {
-            return nil
+    /// 带滞回缓冲的速度分档，避免在临界速度附近来回抖动切档：
+    /// - 慢档（< 1.0×，退出 1.3×）：逐帧精确（.zero）
+    /// - 中档（1.0×–8.0×）：随速度平滑放宽容差 0.08s–0.50s
+    /// - 快档（>= 8.0× 或惯性滑行，退出 < 6.0×）：关键帧友好容差，追求高帧率连续追帧
+    private func updateScrubTier(speed: Double, isInertia: Bool) -> ScrubSpeedTier {
+        if isInertia {
+            scrubTier = .fast
+            return .fast
         }
-        if activeDir < 0 && targetSec >= lastActualPlayerSec - minStep {
-            return nil
+        switch scrubTier {
+        case .slow:
+            if speed >= 8.0 {
+                scrubTier = .fast
+            } else if speed >= 1.3 {
+                scrubTier = .medium
+            }
+        case .medium:
+            if speed >= 8.0 {
+                scrubTier = .fast
+            } else if speed < 0.9 {
+                scrubTier = .slow
+            }
+        case .fast:
+            if speed < 0.9 {
+                scrubTier = .slow
+            } else if speed < 6.0 {
+                scrubTier = .medium
+            }
+        }
+        return scrubTier
+    }
+
+    /// 根据当前速度档位计算非对称容差（后侧保护防回退旧帧，前侧按速度平滑放宽）
+    private func computeScrubTolerances(targetSec: Double, isInertia: Bool) -> (tolBefore: Double, tolAfter: Double)? {
+        let tier = updateScrubTier(speed: emaScrubSpeed, isInertia: isInertia)
+
+        if isInertia {
+            if inertiaSeekDirection > 0 && targetSec <= lastActualPlayerSec + 0.06 {
+                return nil
+            }
+            if inertiaSeekDirection < 0 && targetSec >= lastActualPlayerSec - 0.06 {
+                return nil
+            }
         }
 
         let dist = abs(targetSec - lastActualPlayerSec)
-        guard dist >= minStep else { return nil }
+        switch tier {
+        case .slow:
+            guard dist >= 0.015 else { return nil }
+            return (0.0, 0.0)
 
-        let maxBehindTol: Double
-        if emaScrubSpeed >= 18.0 {
-            maxBehindTol = 3.0
-        } else if emaScrubSpeed >= 6.0 {
-            maxBehindTol = 1.8
-        } else if emaScrubSpeed >= 2.0 {
-            maxBehindTol = 0.8
-        } else {
-            maxBehindTol = 0.25
-        }
+        case .medium:
+            guard dist >= 0.02 else { return nil }
+            let forwardTol = min(0.50, max(0.08, emaScrubSpeed * 0.06))
+            let trailingGuard = max(0.0, min(forwardTol, dist * 0.85))
+            return targetSec >= lastActualPlayerSec
+                ? (trailingGuard, forwardTol)
+                : (forwardTol, trailingGuard)
 
-        let behindTol = max(0.0, min(maxBehindTol, dist * 0.80))
-        if targetSec >= lastActualPlayerSec {
-            // 正向推进：允许落在 (lastActualPlayerSec, targetSec]，绝不超前到 targetSec 之后
-            return (behindTol, 0.0)
-        } else {
-            // 反向倒滑：允许落在 [targetSec, lastActualPlayerSec)，绝不超前到 targetSec 之前
-            return (0.0, behindTol)
+        case .fast:
+            guard dist >= 0.04 else { return nil }
+            let forwardTol = min(3.5, max(1.2, emaScrubSpeed * 0.14))
+            let trailingGuard = max(0.0, min(forwardTol, dist * 0.78))
+            return targetSec >= lastActualPlayerSec
+                ? (trailingGuard, forwardTol)
+                : (forwardTol, trailingGuard)
         }
     }
 
@@ -883,82 +917,47 @@ final class EditorViewModel: ObservableObject {
             let instSpeed = abs(targetSec - lastScrubInputSec) / wallDt
             emaScrubSpeed = emaScrubSpeed * 0.55 + instSpeed * 0.45
         } else if wallDt >= 0.25 {
-            emaScrubSpeed = 1.2
+            emaScrubSpeed = 0.5
+            scrubTier = .slow
         }
         lastScrubInputSec = targetSec
         lastScrubWallTime = now
 
-        // 先始终写入最新目标时间与状态，确保在途帧回调绝不漏掉最新位置
+        // 始终更新最新目标时间；若已有在途 seek，绝不 cancel 打断，等其解码完成立即追最新目标
         let targetCM = CMTime(seconds: targetSec, preferredTimescale: 600)
         chaseTime = targetCM
         chaseIsInertia = isInertia
 
-        // 仅在极慢速微调（< 0.55x）且距离已显示帧非常近（< 0.35s）时使用 .zero 逐帧跟随，
-        // 避免长 GOP 视频在拖动期间触发整段 GOP 解码卡顿；停手后由 settle 补齐精确帧。
-        let distFromDisplayed = abs(targetSec - lastActualPlayerSec)
-        if !isInertia && emaScrubSpeed < 0.55 && distFromDisplayed < 0.35 {
-            chaseTolBefore = .zero
-            chaseTolAfter = .zero
-            chaseRequiresExact = true
-            guard abs(targetSec - lastRequestedSeekSec) >= 0.008 else { return }
-            if !isSeekInProgress || shouldPreemptInFlightSeek(now: now, targetSec: targetSec, wantsExact: true) {
-                performSeek(to: targetCM, tolBefore: .zero, tolAfter: .zero, exact: true, cancelPending: isSeekInProgress)
-            }
-            return
-        }
-
-        chaseRequiresExact = false
         guard let tols = computeScrubTolerances(targetSec: targetSec, isInertia: isInertia) else {
             return
         }
 
-        chaseTolBefore = CMTime(seconds: tols.tolBefore, preferredTimescale: 600)
-        chaseTolAfter = CMTime(seconds: tols.tolAfter, preferredTimescale: 600)
+        let isExact = (tols.tolBefore == 0 && tols.tolAfter == 0)
+        chaseRequiresExact = isExact
+        chaseTolBefore = isExact ? .zero : CMTime(seconds: tols.tolBefore, preferredTimescale: 600)
+        chaseTolAfter = isExact ? .zero : CMTime(seconds: tols.tolAfter, preferredTimescale: 600)
 
-        if !isSeekInProgress || shouldPreemptInFlightSeek(now: now, targetSec: targetSec, wantsExact: false) {
-            performSeek(
-                to: targetCM,
-                tolBefore: chaseTolBefore,
-                tolAfter: chaseTolAfter,
-                exact: false,
-                cancelPending: isSeekInProgress
-            )
-        }
+        guard !isSeekInProgress else { return }
+        performSeek(
+            to: targetCM,
+            tolBefore: chaseTolBefore,
+            tolAfter: chaseTolAfter,
+            exact: isExact
+        )
     }
 
-    /// 防止慢速/陈旧的在途 seek 长时间卡死预览画面：
-    /// 1) 在途的是精确帧 seek，而用户已开始中高速拖动 -> 立即抢占取消；
-    /// 2) 在途 seek 超过 280ms 仍未回调，且目标已明显移动 -> 立即取消并跳到最新关键帧。
-    private func shouldPreemptInFlightSeek(now: CFAbsoluteTime, targetSec: Double, wantsExact: Bool) -> Bool {
-        guard isSeekInProgress else { return false }
-        let activeDir = chaseIsInertia ? inertiaSeekDirection : scrubSeekDirection
-        if activeDir != 0 && inFlightSeekDirection != 0 && activeDir != inFlightSeekDirection {
-            return true
-        }
-        let elapsed = now - inFlightSeekStartTime
-        if inFlightSeekExact && !wantsExact && abs(targetSec - inFlightSeekTargetSec) > 0.25 {
-            return true
-        }
-        if elapsed > 0.28 && abs(targetSec - inFlightSeekTargetSec) > 0.15 {
-            return true
-        }
-        if elapsed > 0.6 {
-            return true
-        }
-        return false
-    }
-
-    /// 手指按住停稳 140ms 或松手时：清空飞轮残余速度并在在途帧完成后补齐精确帧
+    /// 手指按住停稳 120ms 或松手时：清空飞轮残余速度并在在途帧完成后补齐精确帧
     private func scheduleFingerHoldSettle() {
         settleWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, !self.isPlaying, !self.isCoastingInertia else { return }
             self.capturedCoastingVelocityPx = 0
             self.flywheelStage = 0
+            self.scrubTier = .slow
             self.requestExactSettleCoalesced()
         }
         settleWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.14, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
     }
 
     private func requestExactSettleCoalesced() {
@@ -981,6 +980,7 @@ final class EditorViewModel: ObservableObject {
         chaseTolBefore = .zero
         chaseTolAfter = .zero
         chaseRequiresExact = true
+        scrubTier = .slow
 
         seekGeneration &+= 1
         player.currentItem?.cancelPendingSeeks()
@@ -992,17 +992,9 @@ final class EditorViewModel: ObservableObject {
         to time: CMTime,
         tolBefore: CMTime,
         tolAfter: CMTime,
-        exact: Bool,
-        cancelPending: Bool = false
+        exact: Bool
     ) {
-        if cancelPending {
-            player.currentItem?.cancelPendingSeeks()
-        }
         isSeekInProgress = true
-        inFlightSeekStartTime = CFAbsoluteTimeGetCurrent()
-        inFlightSeekTargetSec = time.seconds
-        inFlightSeekExact = exact
-        inFlightSeekDirection = chaseIsInertia ? inertiaSeekDirection : scrubSeekDirection
         seekGeneration &+= 1
         let gen = seekGeneration
         let requestedSec = time.seconds
@@ -1033,14 +1025,15 @@ final class EditorViewModel: ObservableObject {
                         self.isSeekInProgress = false
                     }
                 } else {
-                    // 每次回调都基于最新 lastActualPlayerSec 重新计算非对称容差，避免陈旧容差引起回跳或长 GOP 卡顿
-                    if abs(nextSec - requestedSec) >= 0.008,
+                    // 每次回调都基于最新 lastActualPlayerSec 与当前速度档位追赶最新手指位置
+                    if abs(nextSec - requestedSec) >= 0.01,
                        let tols = self.computeScrubTolerances(targetSec: nextSec, isInertia: self.chaseIsInertia) {
+                        let nextExact = (tols.tolBefore == 0 && tols.tolAfter == 0)
                         self.performSeek(
                             to: self.chaseTime,
-                            tolBefore: CMTime(seconds: tols.tolBefore, preferredTimescale: 600),
-                            tolAfter: CMTime(seconds: tols.tolAfter, preferredTimescale: 600),
-                            exact: false
+                            tolBefore: nextExact ? .zero : CMTime(seconds: tols.tolBefore, preferredTimescale: 600),
+                            tolAfter: nextExact ? .zero : CMTime(seconds: tols.tolAfter, preferredTimescale: 600),
+                            exact: nextExact
                         )
                     } else {
                         self.isSeekInProgress = false
