@@ -28,6 +28,7 @@ struct ExportJob: Identifiable, Codable, Equatable {
     let destinationFolderPath: String?
     let deleteOriginalAfterExport: Bool
     let keptClipCount: Int
+    let keptClips: [ClipSegment]?
     let chunks: [ExportChunk]
     var completedChunkIndices: [Int]
     var status: ExportJobStatus
@@ -121,8 +122,60 @@ final class ExportManager: ObservableObject {
 
     func attachStore(_ store: ProjectStore) {
         self.store = store
-        // 应用启动恢复后，自动续导之前因后台/终止而暂停的任务
+        // 应用启动恢复后，为已完成的历史导出任务与已完成项目补齐缺失的同名分割点 JSON
+        backfillCompletedSplitPointsJSON()
+        store.backfillCompletedProjectsSplitPointsJSON()
+        // 自动续导之前因后台/终止而暂停的任务
         resumeBackgroundPausedJobs()
+    }
+
+    /// 查询某导出文件对应的已完成导出任务片段（供已替换原文件的已完成项目补齐精确分割点）
+    func completedExportClips(
+        forOutputFileName fileName: String,
+        inFolderPath folderPath: String
+    ) -> (clips: [ClipSegment], sourceFileName: String, exportedAt: Date)? {
+        guard let job = jobs.first(where: {
+            $0.status == .completed
+                && $0.isToFolder
+                && $0.destinationFolderPath == folderPath
+                && $0.outputFileName == fileName
+        }) else {
+            return nil
+        }
+        let clips = job.keptClips ?? MediaEngine.reconstructClips(from: job.chunks)
+        guard !clips.isEmpty else { return nil }
+        let srcName = URL(fileURLWithPath: job.sourceFilePath).lastPathComponent
+        return (clips, srcName, job.updatedAt)
+    }
+
+    /// 为所有已完成的文件夹导出任务补齐缺失的同名分割点 `.json` 文件（与导出文件同路径）
+    func backfillCompletedSplitPointsJSON() {
+        for job in jobs where job.status == .completed && job.isToFolder {
+            guard let folderPath = job.destinationFolderPath,
+                  let outputName = job.outputFileName,
+                  !outputName.isEmpty else {
+                continue
+            }
+            let folderURL = URL(fileURLWithPath: folderPath)
+            let exportedURL = folderURL.appendingPathComponent(outputName)
+            guard fileManager.fileExists(atPath: exportedURL.path) else { continue }
+
+            let jsonURL = MediaEngine.splitPointsURL(for: exportedURL)
+            guard !fileManager.fileExists(atPath: jsonURL.path) else { continue }
+
+            let clips = job.keptClips ?? MediaEngine.reconstructClips(from: job.chunks)
+            guard !clips.isEmpty else { continue }
+
+            let srcName = URL(fileURLWithPath: job.sourceFilePath).lastPathComponent
+            MediaEngine.writeSplitPointsJSON(
+                forExportedVideoURL: exportedURL,
+                sourceFileName: srcName,
+                title: job.title,
+                keptClips: clips,
+                exportedAt: job.updatedAt,
+                overwrite: false
+            )
+        }
     }
 
     // MARK: - 聚合状态（用于首页/编辑器入口角标与进度环）
@@ -194,6 +247,7 @@ final class ExportManager: ObservableObject {
             destinationFolderPath: destPath,
             deleteOriginalAfterExport: deleteOriginalAfterExport,
             keptClipCount: keptClips.count,
+            keptClips: keptClips,
             chunks: chunks,
             completedChunkIndices: [],
             status: .queued,
@@ -543,6 +597,15 @@ final class ExportManager: ObservableObject {
             }
 
             if isToFolder {
+                let exportClips = snapshot.keptClips ?? MediaEngine.reconstructClips(from: snapshot.chunks)
+                MediaEngine.writeSplitPointsJSON(
+                    forExportedVideoURL: deliveredURL,
+                    sourceFileName: sourceURL.lastPathComponent,
+                    title: snapshot.title,
+                    keptClips: exportClips,
+                    exportedAt: Date(),
+                    overwrite: true
+                )
                 await store?.refreshFolder(
                     markCompletedFileName: movedOriginalBox.value ? deliveredURL.lastPathComponent : nil
                 )

@@ -52,6 +52,28 @@ struct ExportChunk: Codable, Equatable, Sendable, Identifiable {
     var duration: Double { max(0.05, srcEnd - srcStart) }
 }
 
+struct ExportSplitPointsSegment: Codable, Equatable, Sendable {
+    let index: Int
+    let start: Double
+    let end: Double
+    let duration: Double
+    let sourceStart: Double
+    let sourceEnd: Double
+    let tag: String?
+}
+
+struct ExportSplitPointsDocument: Codable, Equatable, Sendable {
+    let version: Int
+    let videoFileName: String
+    let sourceFileName: String
+    let title: String
+    let exportedAt: Date
+    let totalDuration: Double
+    let segmentCount: Int
+    let splitPoints: [Double]
+    let segments: [ExportSplitPointsSegment]
+}
+
 final class ActiveExportSessionBox: @unchecked Sendable {
     private let lock = NSLock()
     private weak var session: AVAssetExportSession?
@@ -489,6 +511,12 @@ actor MediaEngine {
                 do {
                     try FileManager.default.copyItem(at: tempURL, to: destURL)
                     try? FileManager.default.removeItem(at: tempURL)
+                    Self.writeSplitPointsJSON(
+                        forExportedVideoURL: destURL,
+                        sourceFileName: sourceURL.lastPathComponent,
+                        title: baseFileName,
+                        keptClips: keptClips
+                    )
                     return destURL
                 } catch {
                     try? FileManager.default.removeItem(at: tempURL)
@@ -820,6 +848,107 @@ actor MediaEngine {
             )
             try fm.copyItem(at: stitchedURL, to: destURL)
             return destURL
+        }
+    }
+
+    // MARK: - 导出同名分割点 JSON 文件
+
+    /// 返回与视频文件同路径、同名的 `.json` 文件路径
+    nonisolated static func splitPointsURL(for videoURL: URL) -> URL {
+        videoURL.deletingPathExtension().appendingPathExtension("json")
+    }
+
+    /// 从历史分片列表还原保留片段（合并仅因 12s 编码分片产生的连续边界，保留真实删段分割点）
+    nonisolated static func reconstructClips(from chunks: [ExportChunk]) -> [ClipSegment] {
+        guard !chunks.isEmpty else { return [] }
+        let sorted = chunks.sorted { $0.index < $1.index }
+        var merged: [(Double, Double)] = []
+        for chunk in sorted {
+            if let last = merged.last, abs(last.1 - chunk.srcStart) < 0.02 {
+                merged[merged.count - 1].1 = max(last.1, chunk.srcEnd)
+            } else {
+                merged.append((chunk.srcStart, chunk.srcEnd))
+            }
+        }
+        return merged.map { start, end in
+            ClipSegment(
+                id: ClipSegment.newID(),
+                srcStart: start,
+                srcEnd: max(start + 0.05, end),
+                markedDelete: false,
+                tag: ""
+            )
+        }
+    }
+
+    /// 在导出视频同路径生成同名分割点 `.json` 文件
+    @discardableResult
+    nonisolated static func writeSplitPointsJSON(
+        forExportedVideoURL videoURL: URL,
+        sourceFileName: String,
+        title: String,
+        keptClips: [ClipSegment],
+        exportedAt: Date = Date(),
+        overwrite: Bool = true
+    ) -> URL? {
+        let jsonURL = splitPointsURL(for: videoURL)
+        let fm = FileManager.default
+        if !overwrite && fm.fileExists(atPath: jsonURL.path) {
+            return jsonURL
+        }
+
+        func round3(_ value: Double) -> Double {
+            (value * 1000.0).rounded() / 1000.0
+        }
+
+        var cursor = 0.0
+        var segments: [ExportSplitPointsSegment] = []
+        var splitPoints: [Double] = []
+
+        for (idx, clip) in keptClips.enumerated() {
+            let dur = max(0.05, clip.srcEnd - clip.srcStart)
+            let segStart = round3(cursor)
+            cursor += dur
+            let segEnd = round3(cursor)
+
+            segments.append(
+                ExportSplitPointsSegment(
+                    index: idx,
+                    start: segStart,
+                    end: segEnd,
+                    duration: round3(dur),
+                    sourceStart: round3(clip.srcStart),
+                    sourceEnd: round3(clip.srcEnd),
+                    tag: clip.tag.isEmpty ? nil : clip.tag
+                )
+            )
+            if idx < keptClips.count - 1 {
+                splitPoints.append(segEnd)
+            }
+        }
+
+        let doc = ExportSplitPointsDocument(
+            version: 1,
+            videoFileName: videoURL.lastPathComponent,
+            sourceFileName: sourceFileName,
+            title: title,
+            exportedAt: exportedAt,
+            totalDuration: round3(cursor),
+            segmentCount: segments.count,
+            splitPoints: splitPoints,
+            segments: segments
+        )
+
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+
+        guard let data = try? encoder.encode(doc) else { return nil }
+        do {
+            try data.write(to: jsonURL, options: [.atomic])
+            return jsonURL
+        } catch {
+            return nil
         }
     }
 }

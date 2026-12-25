@@ -289,8 +289,90 @@ final class ProjectStore: ObservableObject {
 
         projects = scanned.sorted { $0.updatedAt > $1.updatedAt }
         saveIndex()
+        backfillCompletedProjectsSplitPointsJSON()
         isScanning = false
         scanMessage = nil
+    }
+
+    /// 为当前文件夹内所有已标记完成的项目补齐缺失的同名分割点 `.json` 文件（与导出文件同路径）
+    func backfillCompletedProjectsSplitPointsJSON() {
+        for project in projects where project.completed {
+            ensureSplitPointsJSON(for: project, overwrite: false)
+        }
+    }
+
+    private func ensureSplitPointsJSON(for project: VideoProject, overwrite: Bool = false) {
+        guard let folderURL = selectedFolderURL else { return }
+        let videoFile = folderURL.appendingPathComponent(project.videoFileName)
+        guard fileManager.fileExists(atPath: videoFile.path) else { return }
+
+        let jsonURL = MediaEngine.splitPointsURL(for: videoFile)
+        if !overwrite && fileManager.fileExists(atPath: jsonURL.path) {
+            return
+        }
+
+        // 优先 1：匹配 ExportManager 中已完成的导出任务（导出并删原文件场景下可保留最精确分割点）
+        if let jobInfo = ExportManager.shared.completedExportClips(
+            forOutputFileName: project.videoFileName,
+            inFolderPath: folderURL.path
+        ) {
+            MediaEngine.writeSplitPointsJSON(
+                forExportedVideoURL: videoFile,
+                sourceFileName: jobInfo.sourceFileName,
+                title: project.title,
+                keptClips: jobInfo.clips,
+                exportedAt: jobInfo.exportedAt,
+                overwrite: overwrite
+            )
+            return
+        }
+
+        // 优先 2：项目自身已有分割/删段记录
+        let ownKept = project.clips.filter { !$0.markedDelete }
+        if project.clips.count > 1 && !ownKept.isEmpty {
+            MediaEngine.writeSplitPointsJSON(
+                forExportedVideoURL: videoFile,
+                sourceFileName: project.videoFileName,
+                title: project.title,
+                keptClips: ownKept,
+                exportedAt: project.updatedAt,
+                overwrite: overwrite
+            )
+            return
+        }
+
+        // 优先 3：回收站中同名原项目的剪辑记录（导出后删除原文件，原项目保存在回收站）
+        let projectBase = project.originalBaseName ?? videoFile.deletingPathExtension().lastPathComponent
+        if let trashed = trashedProjects.first(where: {
+            ($0.videoFileName == project.videoFileName || $0.originalBaseName == projectBase)
+                && $0.clips.count > 1
+        }) {
+            let trashedKept = trashed.clips.filter { !$0.markedDelete }
+            if !trashedKept.isEmpty {
+                MediaEngine.writeSplitPointsJSON(
+                    forExportedVideoURL: videoFile,
+                    sourceFileName: trashed.videoFileName,
+                    title: project.title,
+                    keptClips: trashedKept,
+                    exportedAt: project.updatedAt,
+                    overwrite: overwrite
+                )
+                return
+            }
+        }
+
+        // 兜底：无分割记录的已完成文件也补齐同名 JSON（单段完整区间，splitPoints 为空数组）
+        let fallbackClips = ownKept.isEmpty
+            ? [ClipSegment(id: ClipSegment.newID(), srcStart: 0, srcEnd: max(0.05, project.duration), markedDelete: false, tag: "")]
+            : ownKept
+        MediaEngine.writeSplitPointsJSON(
+            forExportedVideoURL: videoFile,
+            sourceFileName: project.videoFileName,
+            title: project.title,
+            keptClips: fallbackClips,
+            exportedAt: project.updatedAt,
+            overwrite: overwrite
+        )
     }
 
     private func generateCoverFile(for videoURL: URL, projectID: UUID, duration: Double) async -> String? {
@@ -367,12 +449,97 @@ final class ProjectStore: ObservableObject {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               let idx = projects.firstIndex(where: { $0.id == id }) else { return }
-        projects[idx].title = trimmed
+
+        let oldProject = projects[idx]
+        let oldFileName = oldProject.videoFileName
+        let oldVideoURL = videoURL(for: oldProject)
+        let ext = oldVideoURL.pathExtension
+
+        // 清理非法路径字符；若用户顺手输入了原扩展名则去重
+        var sanitizedBase = trimmed
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+            .replacingOccurrences(of: "\0", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !ext.isEmpty && sanitizedBase.lowercased().hasSuffix(".\(ext.lowercased())") {
+            sanitizedBase = String(sanitizedBase.dropLast(ext.count + 1))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        if let folderURL = selectedFolderURL,
+           !sanitizedBase.isEmpty,
+           fileManager.fileExists(atPath: oldVideoURL.path) {
+            let desiredFileName = ext.isEmpty ? sanitizedBase : "\(sanitizedBase).\(ext)"
+            if desiredFileName != oldFileName {
+                let isCaseOnlyChange = desiredFileName.lowercased() == oldFileName.lowercased()
+                let targetVideoURL = isCaseOnlyChange
+                    ? folderURL.appendingPathComponent(desiredFileName)
+                    : uniqueDestinationURL(in: folderURL, preferredFileName: desiredFileName)
+
+                let oldJSONURL = MediaEngine.splitPointsURL(for: oldVideoURL)
+                let targetJSONURL = MediaEngine.splitPointsURL(for: targetVideoURL)
+
+                do {
+                    try fileManager.moveItem(at: oldVideoURL, to: targetVideoURL)
+
+                    // 若存在同名分割点 .json 文件，同步重命名并更新其内部文件名与标题
+                    if oldJSONURL != targetJSONURL && fileManager.fileExists(atPath: oldJSONURL.path) {
+                        if !isCaseOnlyChange && fileManager.fileExists(atPath: targetJSONURL.path) {
+                            try? fileManager.removeItem(at: targetJSONURL)
+                        }
+                        try? fileManager.moveItem(at: oldJSONURL, to: targetJSONURL)
+                        updateSplitPointsJSONMetadata(
+                            at: targetJSONURL,
+                            newVideoFileName: targetVideoURL.lastPathComponent,
+                            newTitle: sanitizedBase
+                        )
+                    }
+
+                    savedProjectsByFile.removeValue(forKey: oldFileName)
+                    projects[idx].videoFileName = targetVideoURL.lastPathComponent
+                    projects[idx].originalBaseName = targetVideoURL.deletingPathExtension().lastPathComponent
+                } catch {
+                    // 磁盘重命名失败时保持原文件名，仅更新标题，避免视频与 JSON 失步
+                }
+            }
+        }
+
+        projects[idx].title = sanitizedBase.isEmpty ? trimmed : sanitizedBase
         projects[idx].updatedAt = Date()
         let updated = projects[idx]
         savedProjectsByFile[updated.videoFileName] = updated
         projects.sort { $0.updatedAt > $1.updatedAt }
         saveIndex()
+    }
+
+    private func updateSplitPointsJSONMetadata(
+        at jsonURL: URL,
+        newVideoFileName: String,
+        newTitle: String
+    ) {
+        guard let data = try? Data(contentsOf: jsonURL) else { return }
+        let dec = JSONDecoder()
+        dec.dateDecodingStrategy = .iso8601
+        guard let doc = try? dec.decode(ExportSplitPointsDocument.self, from: data) else { return }
+
+        let updatedDoc = ExportSplitPointsDocument(
+            version: doc.version,
+            videoFileName: newVideoFileName,
+            sourceFileName: doc.sourceFileName,
+            title: newTitle,
+            exportedAt: doc.exportedAt,
+            totalDuration: doc.totalDuration,
+            segmentCount: doc.segmentCount,
+            splitPoints: doc.splitPoints,
+            segments: doc.segments
+        )
+
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .iso8601
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let newData = try? enc.encode(updatedDoc) {
+            try? newData.write(to: jsonURL, options: [.atomic])
+        }
     }
 
     func toggleCompleted(_ id: UUID) {
@@ -381,6 +548,9 @@ final class ProjectStore: ObservableObject {
         let updated = projects[idx]
         savedProjectsByFile[updated.videoFileName] = updated
         saveIndex()
+        if updated.completed {
+            ensureSplitPointsJSON(for: updated, overwrite: false)
+        }
     }
 
     func delete(_ id: UUID) {
