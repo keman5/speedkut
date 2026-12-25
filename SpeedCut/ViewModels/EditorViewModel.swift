@@ -117,6 +117,9 @@ final class EditorViewModel: ObservableObject {
     private var flywheelDirection: Double = 0
     private var lastFastFlickTimestamp: CFAbsoluteTime = 0
     private var hasBumpedStageThisSwipe: Bool = false
+    private var predictedLandingTlTime: Double?
+    private var predictedLandingSrcTime: Double?
+    private var hasPrewarmedLandingFrame: Bool = false
     private var isCoastingInertia: Bool = false {
         didSet { updateDisplayLinkRunning() }
     }
@@ -584,6 +587,7 @@ final class EditorViewModel: ObservableObject {
         capturedCoastingVelocityPx = 0
         inertiaVelocityPx = 0
         isCoastingInertia = false
+        clearPredictedLanding()
         scrubSeekDirection = 0
         inertiaSeekDirection = 0
         flywheelStage = 0
@@ -601,6 +605,7 @@ final class EditorViewModel: ObservableObject {
         capturedCoastingVelocityPx = 0
         inertiaVelocityPx = 0
         isCoastingInertia = false
+        clearPredictedLanding()
         scrubSeekDirection = 0
         inertiaSeekDirection = 0
         flywheelStage = 0
@@ -734,7 +739,56 @@ final class EditorViewModel: ObservableObject {
         }
 
         capturedCoastingVelocityPx = 0
+        let friction = inertiaFrictionPer60Hz(for: flywheelStage)
+        let landingTl = predictInertiaLandingTime(
+            from: currentTime,
+            velocityPx: inertiaVelocityPx,
+            friction: friction
+        )
+        predictedLandingTlTime = landingTl
+        predictedLandingSrcTime = resolve(timelineTime: landingTl)?.srcTime
+        hasPrewarmedLandingFrame = false
         isCoastingInertia = true
+    }
+
+    private func inertiaFrictionPer60Hz(for stage: Int) -> Double {
+        stage >= 2
+            ? min(0.982, 0.965 + Double(stage) * 0.0025)
+            : 0.962
+    }
+
+    /// 等比衰减级数解析解：松手瞬间精确预判惯性最终停稳的时间轴落点
+    private func predictInertiaLandingTime(
+        from startTime: Double,
+        velocityPx: Double,
+        friction: Double
+    ) -> Double {
+        let stopVel = 0.22
+        guard abs(velocityPx) > stopVel else { return startTime }
+        let sign: Double = velocityPx >= 0 ? 1.0 : -1.0
+        let totalDispPx = (velocityPx - sign * stopVel) / max(0.001, 1.0 - friction)
+        let total = totalDuration
+        let tw = max(1.0, trackWidthPt)
+        return max(0, min(total, startTime - (totalDispPx / tw) * total))
+    }
+
+    private func clearPredictedLanding() {
+        predictedLandingTlTime = nil
+        predictedLandingSrcTime = nil
+        hasPrewarmedLandingFrame = false
+    }
+
+    /// 在惯性减速尾段提前发起落点精确帧预热（不打断在途 seek，停稳时零等待直接命中）
+    private func prewarmLandingFrame(at srcSec: Double) {
+        let target = CMTime(seconds: srcSec, preferredTimescale: 600)
+        chaseTime = target
+        chaseTolBefore = .zero
+        chaseTolAfter = .zero
+        chaseRequiresExact = true
+        chaseIsInertia = false
+        if !isSeekInProgress {
+            performSeek(to: target, tolBefore: .zero, tolAfter: .zero, exact: true)
+        }
     }
 
     func cancelInertia() {
@@ -742,6 +796,7 @@ final class EditorViewModel: ObservableObject {
         capturedCoastingVelocityPx = 0
         inertiaVelocityPx = 0
         isCoastingInertia = false
+        clearPredictedLanding()
         scrubSeekDirection = 0
         inertiaSeekDirection = 0
         flywheelStage = 0
@@ -783,12 +838,21 @@ final class EditorViewModel: ObservableObject {
             let nextTime = max(0, min(total, currentTime - (stepPx / tw) * total))
             currentTime = nextTime
             // ProMotion 60/120Hz 帧率无关阻尼；连续快滑高档位时采用更低飞轮阻尼以维持长距离高速滑行
-            let frictionPer60Hz = flywheelStage >= 2
-                ? min(0.982, 0.965 + Double(flywheelStage) * 0.0025)
-                : 0.962
+            let frictionPer60Hz = inertiaFrictionPer60Hz(for: flywheelStage)
             inertiaVelocityPx *= pow(frictionPer60Hz, frames60)
             inertiaSeekDirection = inertiaVelocityPx < 0 ? 1 : -1
-            seekForScrub(isInertia: true)
+
+            // 预判落点预热：进入最后 ~150-250ms 减速尾段（或短惯性滑行）时，提前解码落点精确帧，停稳即零等待
+            if !hasPrewarmedLandingFrame,
+               let landTl = predictedLandingTlTime,
+               let landSrc = predictedLandingSrcTime,
+               (abs(inertiaVelocityPx) <= 2.2 || abs(landTl - nextTime) <= 0.35) {
+                hasPrewarmedLandingFrame = true
+                prewarmLandingFrame(at: landSrc)
+            } else if !hasPrewarmedLandingFrame {
+                seekForScrub(isInertia: true)
+            }
+
             if let srcSec = currentResolution?.srcTime {
                 scrubAudio.scrub(to: srcSec)
             }
@@ -796,6 +860,7 @@ final class EditorViewModel: ObservableObject {
             if (nextTime <= 0.0001 && inertiaVelocityPx > 0) || (nextTime >= total - 0.0001 && inertiaVelocityPx < 0) {
                 inertiaVelocityPx = 0
                 isCoastingInertia = false
+                clearPredictedLanding()
                 inertiaSeekDirection = 0
                 flywheelStage = 0
                 scrubAudio.scheduleStop()
@@ -803,11 +868,20 @@ final class EditorViewModel: ObservableObject {
             }
             return
         } else if !isPlaying && isCoastingInertia {
+            let wasPrewarmed = hasPrewarmedLandingFrame
             inertiaVelocityPx = 0
             isCoastingInertia = false
+            clearPredictedLanding()
             inertiaSeekDirection = 0
             flywheelStage = 0
             scrubAudio.scheduleStop()
+            // 若已提前预热并命中落点精确帧（误差 <= 30ms），无需二次 seek，停稳瞬间即刻清晰
+            if let curSrc = currentResolution?.srcTime,
+               wasPrewarmed,
+               abs(curSrc - lastActualPlayerSec) <= 0.03,
+               !isSeekInProgress {
+                return
+            }
             requestExactSettleCoalesced()
             return
         }
