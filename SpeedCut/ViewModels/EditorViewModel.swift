@@ -644,14 +644,14 @@ final class EditorViewModel: ObservableObject {
             hasBumpedStageThisSwipe = false
         }
 
-        if abs(fingerPtsPerSec) < 110 {
+        if abs(fingerPtsPerSec) < 150 {
             // 慢速拖动：清空飞轮叠加，保持严格 1:1 像素跟手
             capturedCoastingVelocityPx = 0
             flywheelStage = 0
         }
 
         var effectiveStepPx = deltaDx
-        if abs(fingerPtsPerSec) >= 240 && (abs(capturedCoastingVelocityPx) > 1.5 || flywheelStage > 0) {
+        if abs(fingerPtsPerSec) >= 260 && (abs(capturedCoastingVelocityPx) > 1.5 || flywheelStage > 0) {
             if !hasBumpedStageThisSwipe {
                 flywheelStage = min(8, flywheelStage + 1)
                 hasBumpedStageThisSwipe = true
@@ -682,11 +682,18 @@ final class EditorViewModel: ObservableObject {
         }
     }
 
-    /// 松手惯性：同向连续快滑在原有滑行速度基础上累加并逐档放大，反向或慢速松手则重新起算/停稳
+    /// 松手惯性：
+    /// - 慢速松手（< 190 pt/s）：零惯性、松手即停，保证精细跟手定位；
+    /// - 中速轻滑（190~340 pt/s）：平滑过渡起步惯性（0.78x → 1.0x），保证正常滑动顺畅有惯性；
+    /// - 快速甩滑（>= 340 pt/s）及同向连续快滑（>= 260 pt/s）：保留畅快惯性与飞轮逐档叠加。
     func applyInertia(releasePtsPerSec: Double) {
         let now = CFAbsoluteTimeGetCurrent()
         let absSpeed = abs(releasePtsPerSec)
-        guard absSpeed > 90 else {
+        let inertiaThreshold: Double = 190.0
+        let fullInertiaSpeed: Double = 340.0
+        let comboMinSpeed: Double = 260.0
+
+        guard absSpeed >= inertiaThreshold else {
             capturedCoastingVelocityPx = 0
             inertiaVelocityPx = 0
             isCoastingInertia = false
@@ -695,11 +702,12 @@ final class EditorViewModel: ObservableObject {
         }
 
         let dir: Double = releasePtsPerSec >= 0 ? 1.0 : -1.0
-        let baseVelPer60Hz = (releasePtsPerSec / 60.0) * 1.05
+        let ramp = min(1.0, 0.78 + 0.22 * ((absSpeed - inertiaThreshold) / (fullInertiaSpeed - inertiaThreshold)))
+        let baseVelPer60Hz = (releasePtsPerSec / 60.0) * 1.08 * ramp
         let isSameDirCombo = (capturedCoastingVelocityPx * dir > 0 && abs(capturedCoastingVelocityPx) > 1.5)
             || (flywheelDirection == dir && flywheelStage > 0 && (now - lastFastFlickTimestamp) < 0.48)
 
-        if isSameDirCombo && absSpeed >= 240 {
+        if isSameDirCombo && absSpeed >= comboMinSpeed {
             if !hasBumpedStageThisSwipe {
                 flywheelStage = min(8, max(1, flywheelStage + 1))
             }
@@ -711,9 +719,9 @@ final class EditorViewModel: ObservableObject {
             lastFastFlickTimestamp = now
         } else {
             flywheelDirection = dir
-            flywheelStage = absSpeed >= 340 ? 1 : 0
+            flywheelStage = absSpeed >= 360 ? 1 : 0
             inertiaVelocityPx = baseVelPer60Hz
-            if absSpeed >= 340 {
+            if absSpeed >= 360 {
                 lastFastFlickTimestamp = now
             }
         }
@@ -1228,9 +1236,83 @@ final class EditorViewModel: ObservableObject {
         toast(L10n.f(msgKey, index + 1))
     }
 
+    /// 轨道轻点片段切换标删：
+    /// 若当前处于「开始标记」状态（存在 `markRangeAnchor`），则把标记起点直接当作分割点切开，
+    /// 并切换所点前段/后段整段的可删/正常状态（一步可撤销）。
+    func handleTapOnTrack(at timelineTime: Double) {
+        if let anchor = markRangeAnchor {
+            toggleMarkWithAnchorSplit(anchor: anchor, targetTime: timelineTime)
+            return
+        }
+        if let idx = resolve(timelineTime: timelineTime)?.index {
+            toggleMarkDelete(at: idx)
+        }
+    }
+
     func toggleCurrentMarkDelete() {
+        if let anchor = markRangeAnchor {
+            toggleMarkWithAnchorSplit(anchor: anchor, targetTime: currentTime)
+            return
+        }
         guard let res = currentResolution else { return }
         toggleMarkDelete(at: res.index)
+    }
+
+    private func toggleMarkWithAnchorSplit(anchor: Double, targetTime: Double) {
+        markRangeAnchor = nil
+        let minSliver = 0.15
+        guard let anchorRes = resolve(timelineTime: anchor) else {
+            if let idx = resolve(timelineTime: targetTime)?.index {
+                toggleMarkDelete(at: idx)
+            }
+            return
+        }
+
+        pushHistory()
+        var didSplit = false
+        let splitIdx = anchorRes.index
+
+        if anchorRes.localOffset >= minSliver && anchorRes.duration - anchorRes.localOffset >= minSliver {
+            let splitSrc = (anchorRes.srcTime * 100).rounded() / 100
+            let orig = anchorRes.clip
+            if splitSrc - orig.srcStart >= 0.1 && orig.srcEnd - splitSrc >= 0.1 {
+                let leftClip = ClipSegment(
+                    id: orig.id,
+                    srcStart: orig.srcStart,
+                    srcEnd: splitSrc,
+                    markedDelete: orig.markedDelete,
+                    tag: ""
+                )
+                let rightClip = ClipSegment(
+                    id: ClipSegment.newID(),
+                    srcStart: splitSrc,
+                    srcEnd: orig.srcEnd,
+                    markedDelete: orig.markedDelete,
+                    tag: ""
+                )
+                clips.replaceSubrange(splitIdx...splitIdx, with: [leftClip, rightClip])
+                didSplit = true
+            }
+        }
+
+        let targetIdx: Int?
+        if didSplit && targetTime >= anchorRes.tlStart && targetTime <= anchorRes.tlEnd {
+            targetIdx = targetTime < anchor ? splitIdx : splitIdx + 1
+        } else {
+            targetIdx = resolve(timelineTime: targetTime)?.index
+        }
+
+        guard let idx = targetIdx, idx >= 0, idx < clips.count else { return }
+        clips[idx].markedDelete.toggle()
+        syncActiveClipState()
+        if didSplit {
+            cutFlashToken += 1
+            haptics.medium()
+        } else {
+            haptics.light()
+        }
+        let msgKey = clips[idx].markedDelete ? "toast.clip.marked" : "toast.clip.unmarked"
+        toast(L10n.f(msgKey, idx + 1))
     }
 
     func smartMarkWaste() {
@@ -1383,6 +1465,7 @@ final class EditorViewModel: ObservableObject {
         isExporting = false
         showBatchModal = false
         if !wasError && deletedOriginal {
+            restorePortraitOrientation()
             teardown()
             onCloseEditor?()
         } else if !wasError {
@@ -1405,6 +1488,19 @@ final class EditorViewModel: ObservableObject {
                 _ = error
             }
         }
+        #endif
+    }
+
+    func restorePortraitOrientation() {
+        #if os(iOS)
+        guard !ProcessInfo.processInfo.isiOSAppOnMac,
+              UIDevice.current.userInterfaceIdiom == .phone,
+              let windowScene = UIApplication.shared.connectedScenes
+                  .compactMap({ $0 as? UIWindowScene })
+                  .first,
+              windowScene.interfaceOrientation.isLandscape else { return }
+
+        windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { _ in }
         #endif
     }
 }

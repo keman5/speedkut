@@ -143,6 +143,30 @@ struct TimelineTrackView: View {
                 playheadView(height: geo.size.height)
                     .position(x: viewportW / 2, y: geo.size.height / 2)
 
+                // 初始化波形分析提示（居中悬浮在滑轨波形区，不拦截搓轨手势）
+                if vm.isLoadingVideo {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .scaleEffect(0.65)
+                            .tint(.white)
+                        Text(L10n.t("preview.analyzing_wave"))
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(ClipFlowTheme.textPrimary)
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 5)
+                    .background(.ultraThinMaterial)
+                    .background(Color(hex: 0x14141C, opacity: 0.82))
+                    .overlay(
+                        Capsule().stroke(ClipFlowTheme.borderStrong, lineWidth: 1)
+                    )
+                    .clipShape(Capsule())
+                    .shadow(color: .black.opacity(0.55), radius: 8, y: 2)
+                    .position(x: viewportW / 2, y: contentTop + trackH / 2)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+                }
+
                 // 缩放毛玻璃悬浮 HUD
                 if vm.showZoomHud {
                     HStack(spacing: 4) {
@@ -732,12 +756,16 @@ struct TimelineTrackView: View {
 
                 if isDraggingTrack {
                     let timeSinceLastMove = CFAbsoluteTimeGetCurrent() - lastTouchTimestamp
+                    let totalTravelX = abs(Double(value.translation.width))
                     let predictedVel = Double(value.predictedEndTranslation.width - value.translation.width) * 4.0
                     let releasePtsPerSec: Double
-                    if timeSinceLastMove > 0.09 {
-                        // 手指已经按住停稳再抬起：不触发惯性滑行
+                    if timeSinceLastMove > 0.085 || totalTravelX < 12.0 {
+                        // 手指已停稳再抬起，或仅做了极短距离微调：不触发惯性滑行
                         releasePtsPerSec = 0
-                    } else if emaFingerPtsPerSec * predictedVel > 0 && abs(predictedVel) > abs(emaFingerPtsPerSec) {
+                    } else if abs(emaFingerPtsPerSec) >= 130
+                                && emaFingerPtsPerSec * predictedVel > 0
+                                && abs(predictedVel) > abs(emaFingerPtsPerSec) {
+                        // 慢速拖动(<130)不叠加预测速度；正常及以上滑动融合预测末速度，避免抬手末帧减速吃掉惯性
                         releasePtsPerSec = emaFingerPtsPerSec * 0.4 + predictedVel * 0.6
                     } else {
                         releasePtsPerSec = emaFingerPtsPerSec
@@ -757,9 +785,7 @@ struct TimelineTrackView: View {
                     let ratio = Double((loc.x - offsetX) / safeTrackW)
                     guard ratio >= 0 && ratio <= 1 else { return }
                     let tappedTime = ratio * total
-                    if let idx = vm.resolve(timelineTime: tappedTime)?.index {
-                        vm.toggleMarkDelete(at: idx)
-                    }
+                    vm.handleTapOnTrack(at: tappedTime)
                 }
             }
     }

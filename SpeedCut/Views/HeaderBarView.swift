@@ -75,10 +75,11 @@ struct HeaderBarView: View {
 
             Spacer(minLength: 4)
 
-            // 中间（仅横屏显示）：时间码 + 原片/跳删模式切换
+            // 中间（仅横屏显示）：时间码 + 播放/后退/前进 + 原片/跳删模式切换
             if isLandscape {
                 HStack(spacing: 8) {
                     timecodeLabel
+                    PlaybackTransportControls(vm: vm)
                     modePill
                 }
                 Spacer(minLength: 4)
@@ -232,5 +233,64 @@ struct HeaderBarView: View {
         .buttonStyle(.plain)
         .disabled(disabled)
         .opacity(disabled ? 0.34 : 1.0)
+    }
+}
+
+/// 播放/暂停与 ±0.1s 前进后退控件组（横屏位于顶部栏、竖屏位于时间码与原片/跳删切换之间）
+struct PlaybackTransportControls: View {
+    @ObservedObject var vm: EditorViewModel
+    #if os(macOS)
+    @ObservedObject private var shortcutStore = ShortcutStore.shared
+    #endif
+
+    var body: some View {
+        HStack(spacing: 5) {
+            stepButton(systemName: "chevron.left") {
+                vm.step(by: -0.1)
+            }
+            #if os(macOS)
+            .help("\(L10n.t("shortcut.action.step_back")) (\(shortcutStore.key(for: .stepBack).displayLabel))")
+            #endif
+
+            Button {
+                vm.togglePlay()
+            } label: {
+                Image(systemName: vm.isPlaying ? "pause.fill" : "play.fill")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(ClipFlowTheme.bgPhone)
+                    .offset(x: vm.isPlaying ? 0 : 1)
+                    .frame(width: 26, height: 26)
+                    .background(Color.white)
+                    .clipShape(Circle())
+            }
+            .buttonStyle(.plain)
+            #if os(macOS)
+            .help("\(L10n.t("shortcut.action.play_pause")) (\(shortcutStore.key(for: .playPause).displayLabel))")
+            #endif
+
+            stepButton(systemName: "chevron.right") {
+                vm.step(by: 0.1)
+            }
+            #if os(macOS)
+            .help("\(L10n.t("shortcut.action.step_forward")) (\(shortcutStore.key(for: .stepForward).displayLabel))")
+            #endif
+        }
+        .fixedSize()
+    }
+
+    private func stepButton(systemName: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 9.5, weight: .bold))
+                .foregroundStyle(ClipFlowTheme.textPrimary)
+                .frame(width: 24, height: 24)
+                .background(ClipFlowTheme.bgCard)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(ClipFlowTheme.borderSubtle, lineWidth: 1)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+        }
+        .buttonStyle(.plain)
     }
 }

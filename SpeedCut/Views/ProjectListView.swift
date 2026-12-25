@@ -81,12 +81,9 @@ struct RootTabView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             if !isEditing {
-                LiquidGlassTabBar(
-                    selectedTab: $selectedTab,
-                    trashCount: store.trashedProjects.count
-                )
-                .padding(.bottom, 12)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+                LiquidGlassTabBar(selectedTab: $selectedTab)
+                    .padding(.bottom, 12)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
         .preferredColorScheme(.dark)
@@ -1646,7 +1643,6 @@ private struct TrashSheetView: View {
 
 private struct LiquidGlassTabBar: View {
     @Binding var selectedTab: AppTab
-    let trashCount: Int
     @Namespace private var tabNamespace
 
     var body: some View {
@@ -1662,17 +1658,8 @@ private struct LiquidGlassTabBar: View {
                     }
                 } label: {
                     HStack(spacing: 6) {
-                        ZStack(alignment: .topTrailing) {
-                            Image(systemName: isSelected ? tab.activeSystemImage : tab.systemImage)
-                                .font(.system(size: 15, weight: isSelected ? .bold : .semibold))
-
-                            if tab == .settings && trashCount > 0 {
-                                Circle()
-                                    .fill(ClipFlowTheme.iosRed)
-                                    .frame(width: 7, height: 7)
-                                    .offset(x: 4, y: -3)
-                            }
-                        }
+                        Image(systemName: isSelected ? tab.activeSystemImage : tab.systemImage)
+                            .font(.system(size: 15, weight: isSelected ? .bold : .semibold))
 
                         Text(L10n.t(tab.titleKey))
                             .font(.system(size: 13.5, weight: isSelected ? .bold : .semibold))

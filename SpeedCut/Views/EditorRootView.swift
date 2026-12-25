@@ -75,6 +75,7 @@ struct EditorRootView: View {
                         isLandscape: isLandscape,
                         title: vm.title,
                         onBack: {
+                            vm.restorePortraitOrientation()
                             vm.teardown()
                             onClose()
                         },
@@ -103,7 +104,7 @@ struct EditorRootView: View {
                             }
                         )
                     }
-                    .frame(height: isLandscape ? 162 : 228)
+                    .frame(height: isLandscape ? 162 : 192)
                     .background(ClipFlowTheme.bgTrack)
                     .overlay(alignment: .top) {
                         Rectangle()
@@ -161,10 +162,14 @@ struct EditorRootView: View {
     }
 
     private var portraitSubBar: some View {
-        HStack {
+        HStack(spacing: 8) {
             TimecodeReadoutView(clock: vm.clock, totalDuration: vm.totalDuration)
 
-            Spacer()
+            Spacer(minLength: 4)
+
+            PlaybackTransportControls(vm: vm)
+
+            Spacer(minLength: 4)
 
             HStack(spacing: 2) {
                 Button {

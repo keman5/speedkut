@@ -6,58 +6,35 @@ struct PreviewStageView: View {
     let isLandscape: Bool
 
     var body: some View {
-        VStack(spacing: 0) {
-            // 视频标题置于画面正上方，不遮挡视频内容
-            HStack(spacing: 8) {
-                Text(vm.title)
-                    .font(.system(size: isLandscape ? 11.5 : 12, weight: .semibold))
-                    .foregroundStyle(ClipFlowTheme.textPrimary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+        GeometryReader { geo in
+            let padH: CGFloat = 8
+            let padV: CGFloat = isLandscape ? 3 : 4
+            let titleHeight: CGFloat = isLandscape ? 18 : 20
+            let titleSpacing: CGFloat = isLandscape ? 4 : 6
+            let availW = max(1, geo.size.width - padH * 2)
+            let availH = max(1, geo.size.height - padV * 2 - titleHeight - titleSpacing)
+            let ratio = max(0.2, min(5.0, vm.videoAspectRatio))
+            let boxSize = maxFittedSize(aspectRatio: ratio, in: CGSize(width: availW, height: availH))
 
-                if vm.isLoadingVideo {
-                    HStack(spacing: 4) {
-                        ProgressView()
-                            .scaleEffect(0.58)
-                            .tint(.white)
-                        Text(analysisStatusText)
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(ClipFlowTheme.textSecondary)
-                    }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(ClipFlowTheme.bgSurface)
-                    .overlay(
-                        Capsule().stroke(ClipFlowTheme.borderSubtle, lineWidth: 1)
-                    )
-                    .clipShape(Capsule())
-                    .transition(.opacity)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .center)
-            .padding(.horizontal, 12)
-            .padding(.top, isLandscape ? 2 : 4)
-            .padding(.bottom, isLandscape ? 2 : 3)
-            .background(ClipFlowTheme.bgPreview)
+            ZStack {
+                ClipFlowTheme.bgPreview
 
-            GeometryReader { geo in
-                let padH: CGFloat = isLandscape ? 8 : 8
-                let padV: CGFloat = isLandscape ? 3 : 4
-                let availW = max(1, geo.size.width - padH * 2)
-                let availH = max(1, geo.size.height - padV * 2)
-                let ratio = max(0.2, min(5.0, vm.videoAspectRatio))
-                let boxSize = maxFittedSize(aspectRatio: ratio, in: CGSize(width: availW, height: availH))
-
-                ZStack {
-                    ClipFlowTheme.bgPreview
+                // 视频标题紧贴视频预览画布正上方（无论横竖屏或视频比例均不留空隙）
+                VStack(spacing: titleSpacing) {
+                    Text(vm.title)
+                        .font(.system(size: isLandscape ? 11.5 : 12, weight: .semibold))
+                        .foregroundStyle(ClipFlowTheme.textPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .frame(maxWidth: max(boxSize.width, min(availW, 240)), alignment: .center)
+                        .frame(height: titleHeight)
 
                     previewBox
                         .frame(width: boxSize.width, height: boxSize.height)
                         .animation(.easeOut(duration: 0.16), value: vm.videoAspectRatio)
                 }
-                .frame(width: geo.size.width, height: geo.size.height)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(width: geo.size.width, height: geo.size.height)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -146,10 +123,6 @@ struct PreviewStageView: View {
         .onTapGesture {
             vm.togglePlay()
         }
-    }
-
-    private var analysisStatusText: String {
-        return L10n.t("preview.analyzing_wave")
     }
 }
 
