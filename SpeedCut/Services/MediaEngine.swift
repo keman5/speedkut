@@ -77,6 +77,7 @@ struct ExportSplitPointsDocument: Codable, Equatable, Sendable {
 final class ActiveExportSessionBox: @unchecked Sendable {
     private let lock = NSLock()
     private weak var session: AVAssetExportSession?
+    private var cancelHandler: (() -> Void)?
     private var cancelled = false
 
     func set(_ newSession: AVAssetExportSession?) {
@@ -89,12 +90,25 @@ final class ActiveExportSessionBox: @unchecked Sendable {
         }
     }
 
+    func setCancelHandler(_ handler: (() -> Void)?) {
+        lock.lock()
+        let shouldCancel = cancelled
+        cancelHandler = handler
+        lock.unlock()
+        if shouldCancel {
+            handler?()
+        }
+    }
+
     func cancel() {
         lock.lock()
         cancelled = true
         let s = session
+        let handler = cancelHandler
+        cancelHandler = nil
         lock.unlock()
         s?.cancelExport()
+        handler?()
     }
 
     var isCancelled: Bool {
@@ -592,34 +606,19 @@ actor MediaEngine {
 
     // MARK: - 分片断点续导引擎（Chunked Resumable Export）
 
-    /// 将保留片段切分为不超过 `maxChunkDuration` 秒的检查点分片，支持随时暂停与断点续导
-    nonisolated static func buildChunks(from keptClips: [ClipSegment], maxChunkDuration: Double = 12.0) -> [ExportChunk] {
-        var chunks: [ExportChunk] = []
-        var idx = 0
-        for clip in keptClips {
-            let start = max(0, clip.srcStart)
-            let end = max(start + 0.05, clip.srcEnd)
-            var cursor = start
-            while cursor < end - 0.01 {
-                let remaining = end - cursor
-                let step = remaining <= maxChunkDuration + 2.5 ? remaining : maxChunkDuration
-                let chunkEnd = min(end, cursor + step)
-                chunks.append(ExportChunk(index: idx, srcStart: cursor, srcEnd: chunkEnd))
-                idx += 1
-                cursor = chunkEnd
-            }
-        }
-        return chunks
-    }
-
-    /// 导出单个检查点分片到指定路径（先写临时文件，完成后原子替换，确保磁盘上存在的分片 100% 完整）
-    nonisolated static func exportSingleChunk(
+    /// 单次无损直出通道（AVAssetExportPresetPassthrough）：
+    /// 零重编码、单次遍历、关闭 moov 重排，通常可在数秒内导出数 GB 视频。
+    /// 返回 `true` 表示成功写出非空文件；返回 `false` 表示不支持直出或非取消错误，交由调用方回退至分片重编码。
+    nonisolated static func exportDirectPassthrough(
         sourceURL: URL,
-        chunk: ExportChunk,
+        keptClips: [ClipSegment],
         outputURL: URL,
         sessionBox: ActiveExportSessionBox,
         progressHandler: @escaping @Sendable (Double) -> Void
-    ) async throws {
+    ) async throws -> Bool {
+        guard !keptClips.isEmpty else {
+            throw MediaEngineError.noKeptClips
+        }
         if sessionBox.isCancelled || Task.isCancelled {
             throw MediaEngineError.exportCancelled
         }
@@ -640,6 +639,139 @@ actor MediaEngine {
         if let srcVideoTrack, let compVideo,
            let transform = try? await srcVideoTrack.load(.preferredTransform) {
             compVideo.preferredTransform = transform
+        }
+
+        var cursor = CMTime.zero
+        for clip in keptClips {
+            if sessionBox.isCancelled || Task.isCancelled {
+                throw MediaEngineError.exportCancelled
+            }
+            let start = CMTime(seconds: max(0, clip.srcStart), preferredTimescale: 600)
+            let dur = CMTime(seconds: max(0.05, clip.duration), preferredTimescale: 600)
+            let range = CMTimeRange(start: start, duration: dur)
+
+            if let srcVideoTrack, let compVideo {
+                try? compVideo.insertTimeRange(range, of: srcVideoTrack, at: cursor)
+            }
+            if let srcAudioTrack, let compAudio {
+                try? compAudio.insertTimeRange(range, of: srcAudioTrack, at: cursor)
+            }
+            cursor = cursor + dur
+        }
+
+        guard let session = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough) else {
+            return false
+        }
+        guard session.supportedFileTypes.contains(.mp4) else {
+            return false
+        }
+
+        let fm = FileManager.default
+        let dir = outputURL.deletingLastPathComponent()
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let tmpURL = dir.appendingPathComponent("tmp_passthrough_\(UUID().uuidString).mp4")
+        try? fm.removeItem(at: tmpURL)
+
+        session.outputURL = tmpURL
+        session.outputFileType = .mp4
+        // 关闭 moov 前置重排，避免写完后二次拷贝整部多 GB 视频
+        session.shouldOptimizeForNetworkUse = false
+        sessionBox.set(session)
+
+        let progressTask = Task {
+            while !Task.isCancelled {
+                progressHandler(Double(session.progress))
+                try? await Task.sleep(nanoseconds: 80_000_000)
+            }
+        }
+
+        await session.export()
+        progressTask.cancel()
+        sessionBox.set(nil)
+
+        switch session.status {
+        case .completed:
+            let fileSize = (try? fm.attributesOfItem(atPath: tmpURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+            guard fileSize > 0 else {
+                try? fm.removeItem(at: tmpURL)
+                return false
+            }
+            try? fm.removeItem(at: outputURL)
+            try fm.moveItem(at: tmpURL, to: outputURL)
+            progressHandler(1.0)
+            return true
+        case .cancelled:
+            try? fm.removeItem(at: tmpURL)
+            throw MediaEngineError.exportCancelled
+        default:
+            try? fm.removeItem(at: tmpURL)
+            if sessionBox.isCancelled || Task.isCancelled {
+                throw MediaEngineError.exportCancelled
+            }
+            return false
+        }
+    }
+
+    /// 将保留片段切分为不超过 `maxChunkDuration` 秒的检查点分片，支持随时暂停与断点续导
+    nonisolated static func buildChunks(from keptClips: [ClipSegment], maxChunkDuration: Double = 45.0) -> [ExportChunk] {
+        var chunks: [ExportChunk] = []
+        var idx = 0
+        for clip in keptClips {
+            let start = max(0, clip.srcStart)
+            let end = max(start + 0.05, clip.srcEnd)
+            var cursor = start
+            while cursor < end - 0.01 {
+                let remaining = end - cursor
+                let step = remaining <= maxChunkDuration + 8.0 ? remaining : maxChunkDuration
+                let chunkEnd = min(end, cursor + step)
+                chunks.append(ExportChunk(index: idx, srcStart: cursor, srcEnd: chunkEnd))
+                idx += 1
+                cursor = chunkEnd
+            }
+        }
+        return chunks
+    }
+
+    /// 导出单个检查点分片到指定路径（先写临时文件，完成后原子替换，确保磁盘上存在的分片 100% 完整）
+    nonisolated static func exportSingleChunk(
+        sourceURL: URL,
+        chunk: ExportChunk,
+        outputURL: URL,
+        sessionBox: ActiveExportSessionBox,
+        preloadedVideoTrack: AVAssetTrack? = nil,
+        preloadedAudioTrack: AVAssetTrack? = nil,
+        preferredTransform: CGAffineTransform? = nil,
+        progressHandler: @escaping @Sendable (Double) -> Void
+    ) async throws {
+        if sessionBox.isCancelled || Task.isCancelled {
+            throw MediaEngineError.exportCancelled
+        }
+
+        let srcVideoTrack: AVAssetTrack?
+        let srcAudioTrack: AVAssetTrack?
+        if preloadedVideoTrack != nil || preloadedAudioTrack != nil {
+            srcVideoTrack = preloadedVideoTrack
+            srcAudioTrack = preloadedAudioTrack
+        } else {
+            let asset = AVURLAsset(url: sourceURL)
+            srcVideoTrack = try? await asset.loadTracks(withMediaType: .video).first
+            srcAudioTrack = try? await asset.loadTracks(withMediaType: .audio).first
+        }
+
+        let composition = AVMutableComposition()
+        let compVideo = srcVideoTrack != nil
+            ? composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)
+            : nil
+        let compAudio = srcAudioTrack != nil
+            ? composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
+            : nil
+
+        if let compVideo {
+            if let preferredTransform {
+                compVideo.preferredTransform = preferredTransform
+            } else if let srcVideoTrack, let transform = try? await srcVideoTrack.load(.preferredTransform) {
+                compVideo.preferredTransform = transform
+            }
         }
 
         let start = CMTime(seconds: chunk.srcStart, preferredTimescale: 600)
@@ -696,7 +828,9 @@ actor MediaEngine {
         }
     }
 
-    /// 将所有已完成分片无损极速拼接为最终成品（优先 Passthrough 毫秒级封装，失败时自动降级 HighestQuality）
+    /// 将所有已完成分片无损极速拼接为最终成品：
+    /// 优先使用顺序 AVAssetReader/AVAssetWriter 零重编码 remux（每次仅打开 1 个分片文件，磁盘拷贝速度），
+    /// 若遇编码格式不兼容等非取消错误再回退至 HighestQuality（关闭 shouldOptimizeForNetworkUse）。
     nonisolated static func stitchChunks(
         chunkURLs: [URL],
         outputURL: URL,
@@ -715,9 +849,31 @@ actor MediaEngine {
 
         if chunkURLs.count == 1 {
             try? fm.removeItem(at: outputURL)
-            try fm.copyItem(at: chunkURLs[0], to: outputURL)
+            do {
+                try fm.moveItem(at: chunkURLs[0], to: outputURL)
+            } catch {
+                try fm.copyItem(at: chunkURLs[0], to: outputURL)
+            }
             progressHandler(1.0)
             return
+        }
+
+        // 主路径：顺序 AVAssetReader + AVAssetWriter 无损直通封装（不重编码、不卡死在 96%）
+        do {
+            try await stitchChunksSequentialRemux(
+                chunkURLs: chunkURLs,
+                outputURL: outputURL,
+                sessionBox: sessionBox,
+                progressHandler: progressHandler
+            )
+            return
+        } catch MediaEngineError.exportCancelled {
+            throw MediaEngineError.exportCancelled
+        } catch {
+            if sessionBox.isCancelled || Task.isCancelled {
+                throw MediaEngineError.exportCancelled
+            }
+            // 非取消错误（如分片格式描述不一致）回退到 AVAssetExportSession HighestQuality
         }
 
         let composition = AVMutableComposition()
@@ -768,59 +924,423 @@ actor MediaEngine {
         if !hasVideo, let compVideo { composition.removeTrack(compVideo) }
         if !hasAudio, let compAudio { composition.removeTrack(compAudio) }
 
-        let presets = [AVAssetExportPresetPassthrough, AVAssetExportPresetHighestQuality]
-        var lastError: Error = MediaEngineError.exportSessionCreationFailed
+        let tmpURL = outputURL.deletingLastPathComponent()
+            .appendingPathComponent("tmp_stitch_\(UUID().uuidString).mp4")
+        try? fm.removeItem(at: tmpURL)
 
-        for preset in presets {
-            if sessionBox.isCancelled || Task.isCancelled {
-                throw MediaEngineError.exportCancelled
-            }
-            let tmpURL = outputURL.deletingLastPathComponent()
-                .appendingPathComponent("tmp_stitch_\(UUID().uuidString).mp4")
-            try? fm.removeItem(at: tmpURL)
+        guard let session = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetHighestQuality) else {
+            throw MediaEngineError.exportSessionCreationFailed
+        }
+        session.outputURL = tmpURL
+        session.outputFileType = .mp4
+        // 严禁在多 GB 成品回退路径开启 moov 重排
+        session.shouldOptimizeForNetworkUse = false
+        sessionBox.set(session)
 
-            guard let session = AVAssetExportSession(asset: composition, presetName: preset) else {
-                continue
-            }
-            session.outputURL = tmpURL
-            session.outputFileType = .mp4
-            session.shouldOptimizeForNetworkUse = true
-            sessionBox.set(session)
-
-            let progressTask = Task {
-                while !Task.isCancelled {
-                    progressHandler(Double(session.progress))
-                    try? await Task.sleep(nanoseconds: 80_000_000)
-                }
-            }
-
-            await session.export()
-            progressTask.cancel()
-            sessionBox.set(nil)
-
-            switch session.status {
-            case .completed:
-                try? fm.removeItem(at: outputURL)
-                try fm.moveItem(at: tmpURL, to: outputURL)
-                progressHandler(1.0)
-                return
-            case .cancelled:
-                try? fm.removeItem(at: tmpURL)
-                throw MediaEngineError.exportCancelled
-            default:
-                try? fm.removeItem(at: tmpURL)
-                if sessionBox.isCancelled || Task.isCancelled {
-                    throw MediaEngineError.exportCancelled
-                }
-                let msg = session.error?.localizedDescription ?? L10n.t("error.unknown")
-                lastError = MediaEngineError.exportFailed(msg)
+        let progressTask = Task {
+            while !Task.isCancelled {
+                progressHandler(Double(session.progress))
+                try? await Task.sleep(nanoseconds: 80_000_000)
             }
         }
 
-        throw lastError
+        await session.export()
+        progressTask.cancel()
+        sessionBox.set(nil)
+
+        switch session.status {
+        case .completed:
+            try? fm.removeItem(at: outputURL)
+            try fm.moveItem(at: tmpURL, to: outputURL)
+            progressHandler(1.0)
+        case .cancelled:
+            try? fm.removeItem(at: tmpURL)
+            throw MediaEngineError.exportCancelled
+        default:
+            try? fm.removeItem(at: tmpURL)
+            if sessionBox.isCancelled || Task.isCancelled {
+                throw MediaEngineError.exportCancelled
+            }
+            let msg = session.error?.localizedDescription ?? L10n.t("error.unknown")
+            throw MediaEngineError.exportFailed(msg)
+        }
+    }
+
+    private final class RemuxSession: @unchecked Sendable {
+        let writer: AVAssetWriter
+        let videoInput: AVAssetWriterInput?
+        let audioInput: AVAssetWriterInput?
+        var chunkBaseTime: CMTime = .zero
+        var lastVideoDTS: CMTime = .invalid
+        var lastAudioPTS: CMTime = .invalid
+
+        init(writer: AVAssetWriter, videoInput: AVAssetWriterInput?, audioInput: AVAssetWriterInput?) {
+            self.writer = writer
+            self.videoInput = videoInput
+            self.audioInput = audioInput
+        }
+
+        func cancel() {
+            writer.cancelWriting()
+        }
+
+        func waitUntilReady(_ input: AVAssetWriterInput, sessionBox: ActiveExportSessionBox) -> Bool {
+            while !input.isReadyForMoreMediaData && writer.status == .writing && !sessionBox.isCancelled {
+                Thread.sleep(forTimeInterval: 0.002)
+            }
+            return writer.status == .writing && !sessionBox.isCancelled
+        }
+
+        func appendChunk(
+            asset: AVURLAsset,
+            vTrack: AVAssetTrack?,
+            aTrack: AVAssetTrack?,
+            sessionBox: ActiveExportSessionBox
+        ) -> Error? {
+            autoreleasepool {
+                guard let reader = try? AVAssetReader(asset: asset) else {
+                    return MediaEngineError.exportFailed(L10n.t("error.unknown"))
+                }
+
+                var vOutput: AVAssetReaderTrackOutput?
+                if videoInput != nil, let vTrack {
+                    let out = AVAssetReaderTrackOutput(track: vTrack, outputSettings: nil)
+                    out.alwaysCopiesSampleData = false
+                    if reader.canAdd(out) {
+                        reader.add(out)
+                        vOutput = out
+                    }
+                }
+
+                var aOutput: AVAssetReaderTrackOutput?
+                if audioInput != nil, let aTrack {
+                    let out = AVAssetReaderTrackOutput(track: aTrack, outputSettings: nil)
+                    out.alwaysCopiesSampleData = false
+                    if reader.canAdd(out) {
+                        reader.add(out)
+                        aOutput = out
+                    }
+                }
+
+                guard vOutput != nil || aOutput != nil else {
+                    return nil
+                }
+                guard reader.startReading() else {
+                    return reader.error ?? MediaEngineError.exportFailed(L10n.t("error.unknown"))
+                }
+                defer {
+                    reader.cancelReading()
+                }
+
+                var pendingVideo: CMSampleBuffer? = vOutput?.copyNextSampleBuffer()
+                var pendingAudio: CMSampleBuffer? = aOutput?.copyNextSampleBuffer()
+
+                var videoOffset = CMTime.zero
+                if let firstV = pendingVideo {
+                    let firstPTS = CMSampleBufferGetPresentationTimeStamp(firstV)
+                    let firstDTS = CMSampleBufferGetDecodeTimeStamp(firstV)
+                    let minStart = (firstDTS.isValid && firstDTS.isNumeric) ? firstDTS : firstPTS
+                    let base = lastVideoDTS.isValid
+                        ? CMTimeMaximum(chunkBaseTime, lastVideoDTS + CMTime(value: 1, timescale: 600))
+                        : chunkBaseTime
+                    videoOffset = base - minStart
+                }
+
+                var audioOffset = CMTime.zero
+                if let firstA = pendingAudio {
+                    let firstPTS = CMSampleBufferGetPresentationTimeStamp(firstA)
+                    let base = lastAudioPTS.isValid
+                        ? CMTimeMaximum(chunkBaseTime, lastAudioPTS + CMTime(value: 1, timescale: 48000))
+                        : chunkBaseTime
+                    audioOffset = base - firstPTS
+                }
+
+                var maxChunkEnd = chunkBaseTime
+
+                while pendingVideo != nil || pendingAudio != nil {
+                    if sessionBox.isCancelled || writer.status == .cancelled {
+                        return MediaEngineError.exportCancelled
+                    }
+                    if writer.status == .failed {
+                        return writer.error ?? MediaEngineError.exportFailed(L10n.t("error.unknown"))
+                    }
+
+                    let takeVideo: Bool
+                    if let pv = pendingVideo, let pa = pendingAudio {
+                        let vPTS = CMSampleBufferGetPresentationTimeStamp(pv) + videoOffset
+                        let aPTS = CMSampleBufferGetPresentationTimeStamp(pa) + audioOffset
+                        takeVideo = vPTS <= aPTS
+                    } else {
+                        takeVideo = (pendingVideo != nil)
+                    }
+
+                    if takeVideo, let sb = pendingVideo, let vIn = videoInput {
+                        if let shifted = MediaEngine.shiftSampleTiming(sb, offset: videoOffset) {
+                            let sPTS = CMSampleBufferGetPresentationTimeStamp(shifted)
+                            let sDTS = CMSampleBufferGetDecodeTimeStamp(shifted)
+                            let sDur = CMSampleBufferGetDuration(shifted)
+                            let orderTime = (sDTS.isValid && sDTS.isNumeric) ? sDTS : sPTS
+
+                            let isMonotonic = !lastVideoDTS.isValid || orderTime > lastVideoDTS
+                            if isMonotonic && sPTS.isValid && sPTS.isNumeric {
+                                guard waitUntilReady(vIn, sessionBox: sessionBox) else {
+                                    return sessionBox.isCancelled ? MediaEngineError.exportCancelled : (writer.error ?? MediaEngineError.exportFailed(L10n.t("error.unknown")))
+                                }
+                                if vIn.append(shifted) {
+                                    lastVideoDTS = orderTime
+                                    let end = sPTS + ((sDur.isValid && sDur.isNumeric && sDur.seconds > 0) ? sDur : .zero)
+                                    if end > maxChunkEnd { maxChunkEnd = end }
+                                } else if writer.status == .failed {
+                                    return writer.error ?? MediaEngineError.exportFailed(L10n.t("error.unknown"))
+                                }
+                            }
+                        }
+                        pendingVideo = vOutput?.copyNextSampleBuffer()
+                    } else if let sb = pendingAudio, let aIn = audioInput {
+                        if let shifted = MediaEngine.shiftSampleTiming(sb, offset: audioOffset) {
+                            let sPTS = CMSampleBufferGetPresentationTimeStamp(shifted)
+                            let sDur = CMSampleBufferGetDuration(shifted)
+
+                            let isMonotonic = !lastAudioPTS.isValid || sPTS > lastAudioPTS
+                            if isMonotonic && sPTS.isValid && sPTS.isNumeric {
+                                guard waitUntilReady(aIn, sessionBox: sessionBox) else {
+                                    return sessionBox.isCancelled ? MediaEngineError.exportCancelled : (writer.error ?? MediaEngineError.exportFailed(L10n.t("error.unknown")))
+                                }
+                                if aIn.append(shifted) {
+                                    lastAudioPTS = sPTS
+                                    let end = sPTS + ((sDur.isValid && sDur.isNumeric && sDur.seconds > 0) ? sDur : .zero)
+                                    if end > maxChunkEnd { maxChunkEnd = end }
+                                } else if writer.status == .failed {
+                                    return writer.error ?? MediaEngineError.exportFailed(L10n.t("error.unknown"))
+                                }
+                            }
+                        }
+                        pendingAudio = aOutput?.copyNextSampleBuffer()
+                    } else {
+                        break
+                    }
+                }
+
+                if reader.status == .failed {
+                    return reader.error ?? MediaEngineError.exportFailed(L10n.t("error.unknown"))
+                }
+
+                if maxChunkEnd > chunkBaseTime {
+                    chunkBaseTime = maxChunkEnd
+                }
+                return nil
+            }
+        }
+    }
+
+    private final class SendableBox<T>: @unchecked Sendable {
+        let value: T
+        init(_ value: T) { self.value = value }
+    }
+
+    /// 顺序无损封装分片：每次仅打开 1 个分片文件，音视频按 PTS 交错写入，杜绝多文件同时打开与二次编码
+    nonisolated private static func stitchChunksSequentialRemux(
+        chunkURLs: [URL],
+        outputURL: URL,
+        sessionBox: ActiveExportSessionBox,
+        progressHandler: @escaping @Sendable (Double) -> Void
+    ) async throws {
+        var videoFormatHint: CMFormatDescription?
+        var videoTransform: CGAffineTransform = .identity
+        var audioFormatHint: CMFormatDescription?
+
+        for url in chunkURLs {
+            if sessionBox.isCancelled || Task.isCancelled {
+                throw MediaEngineError.exportCancelled
+            }
+            let asset = AVURLAsset(url: url)
+            if videoFormatHint == nil, let vTrack = try? await asset.loadTracks(withMediaType: .video).first {
+                if let descs = try? await vTrack.load(.formatDescriptions), let first = descs.first {
+                    videoFormatHint = first
+                }
+                if let t = try? await vTrack.load(.preferredTransform) {
+                    videoTransform = t
+                }
+            }
+            if audioFormatHint == nil, let aTrack = try? await asset.loadTracks(withMediaType: .audio).first {
+                if let descs = try? await aTrack.load(.formatDescriptions), let first = descs.first {
+                    audioFormatHint = first
+                }
+            }
+            if videoFormatHint != nil && audioFormatHint != nil {
+                break
+            }
+        }
+
+        guard videoFormatHint != nil || audioFormatHint != nil else {
+            throw MediaEngineError.exportFailed(L10n.t("error.unknown"))
+        }
+
+        let fm = FileManager.default
+        let tmpURL = outputURL.deletingLastPathComponent()
+            .appendingPathComponent("tmp_remux_\(UUID().uuidString).mp4")
+        try? fm.removeItem(at: tmpURL)
+
+        let writer = try AVAssetWriter(outputURL: tmpURL, fileType: .mp4)
+        writer.shouldOptimizeForNetworkUse = false
+
+        var videoInput: AVAssetWriterInput?
+        if let vHint = videoFormatHint {
+            let input = AVAssetWriterInput(mediaType: .video, outputSettings: nil, sourceFormatHint: vHint)
+            input.transform = videoTransform
+            input.expectsMediaDataInRealTime = false
+            if writer.canAdd(input) {
+                writer.add(input)
+                videoInput = input
+            }
+        }
+
+        var audioInput: AVAssetWriterInput?
+        if let aHint = audioFormatHint {
+            let input = AVAssetWriterInput(mediaType: .audio, outputSettings: nil, sourceFormatHint: aHint)
+            input.expectsMediaDataInRealTime = false
+            if writer.canAdd(input) {
+                writer.add(input)
+                audioInput = input
+            }
+        }
+
+        guard videoInput != nil || audioInput != nil else {
+            throw MediaEngineError.exportSessionCreationFailed
+        }
+
+        guard writer.startWriting() else {
+            throw MediaEngineError.exportFailed(writer.error?.localizedDescription ?? L10n.t("error.unknown"))
+        }
+        writer.startSession(atSourceTime: .zero)
+
+        let remux = RemuxSession(writer: writer, videoInput: videoInput, audioInput: audioInput)
+        let queue = DispatchQueue(label: "com.speedcut.remux", qos: .userInitiated)
+        let totalChunks = Double(max(1, chunkURLs.count))
+
+        sessionBox.setCancelHandler {
+            remux.cancel()
+        }
+        defer {
+            sessionBox.setCancelHandler(nil)
+        }
+
+        for (i, url) in chunkURLs.enumerated() {
+            if sessionBox.isCancelled || Task.isCancelled || remux.writer.status == .cancelled {
+                remux.cancel()
+                try? FileManager.default.removeItem(at: tmpURL)
+                throw MediaEngineError.exportCancelled
+            }
+
+            let asset = AVURLAsset(url: url)
+            let vTrack = remux.videoInput != nil ? (try? await asset.loadTracks(withMediaType: .video).first) : nil
+            let aTrack = remux.audioInput != nil ? (try? await asset.loadTracks(withMediaType: .audio).first) : nil
+            let assetBox = SendableBox(asset)
+            let vTrackBox = SendableBox(vTrack)
+            let aTrackBox = SendableBox(aTrack)
+
+            let chunkError: Error? = await withCheckedContinuation { continuation in
+                queue.async {
+                    let err = remux.appendChunk(
+                        asset: assetBox.value,
+                        vTrack: vTrackBox.value,
+                        aTrack: aTrackBox.value,
+                        sessionBox: sessionBox
+                    )
+                    continuation.resume(returning: err)
+                }
+            }
+
+            if let chunkError {
+                remux.cancel()
+                try? FileManager.default.removeItem(at: tmpURL)
+                throw chunkError
+            }
+
+            progressHandler(Double(i + 1) / totalChunks)
+        }
+
+        if sessionBox.isCancelled || Task.isCancelled || remux.writer.status == .cancelled {
+            remux.cancel()
+            try? FileManager.default.removeItem(at: tmpURL)
+            throw MediaEngineError.exportCancelled
+        }
+
+        remux.videoInput?.markAsFinished()
+        remux.audioInput?.markAsFinished()
+
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            remux.writer.finishWriting {
+                let localFM = FileManager.default
+                if sessionBox.isCancelled || remux.writer.status == .cancelled {
+                    try? localFM.removeItem(at: tmpURL)
+                    continuation.resume(throwing: MediaEngineError.exportCancelled)
+                    return
+                }
+                if remux.writer.status == .completed {
+                    do {
+                        try? localFM.removeItem(at: outputURL)
+                        try localFM.moveItem(at: tmpURL, to: outputURL)
+                        progressHandler(1.0)
+                        continuation.resume(returning: ())
+                    } catch {
+                        try? localFM.removeItem(at: tmpURL)
+                        continuation.resume(throwing: error)
+                    }
+                } else {
+                    try? localFM.removeItem(at: tmpURL)
+                    let msg = remux.writer.error?.localizedDescription ?? L10n.t("error.unknown")
+                    continuation.resume(throwing: MediaEngineError.exportFailed(msg))
+                }
+            }
+        }
+    }
+
+    nonisolated private static func shiftSampleTiming(_ sampleBuffer: CMSampleBuffer, offset: CMTime) -> CMSampleBuffer? {
+        var count: CMItemCount = 0
+        guard CMSampleBufferGetSampleTimingInfoArray(
+            sampleBuffer,
+            entryCount: 0,
+            arrayToFill: nil,
+            entriesNeededOut: &count
+        ) == noErr, count > 0 else {
+            return nil
+        }
+
+        var timingInfos = Array(repeating: CMSampleTimingInfo(), count: count)
+        guard CMSampleBufferGetSampleTimingInfoArray(
+            sampleBuffer,
+            entryCount: count,
+            arrayToFill: &timingInfos,
+            entriesNeededOut: &count
+        ) == noErr else {
+            return nil
+        }
+
+        for i in 0..<timingInfos.count {
+            if timingInfos[i].presentationTimeStamp.isValid && timingInfos[i].presentationTimeStamp.isNumeric {
+                timingInfos[i].presentationTimeStamp = timingInfos[i].presentationTimeStamp + offset
+            }
+            if timingInfos[i].decodeTimeStamp.isValid && timingInfos[i].decodeTimeStamp.isNumeric {
+                timingInfos[i].decodeTimeStamp = timingInfos[i].decodeTimeStamp + offset
+            }
+        }
+
+        var shifted: CMSampleBuffer?
+        guard CMSampleBufferCreateCopyWithNewTiming(
+            allocator: kCFAllocatorDefault,
+            sampleBuffer: sampleBuffer,
+            sampleTimingEntryCount: timingInfos.count,
+            sampleTimingArray: &timingInfos,
+            sampleBufferOut: &shifted
+        ) == noErr else {
+            return nil
+        }
+        return shifted
     }
 
     /// 将拼接完成的成品文件写入最终目标（系统相册或原文件夹）
+    /// 同卷优先使用 moveItem（APFS O(1) 瞬时完成），避免二次拷贝多 GB 成品文件
     nonisolated static func deliverExportedFile(
         stitchedURL: URL,
         baseFileName: String,
@@ -834,7 +1354,11 @@ actor MediaEngine {
             let namedTempURL = fm.temporaryDirectory
                 .appendingPathComponent("\(safeBase).mp4")
             try? fm.removeItem(at: namedTempURL)
-            try fm.copyItem(at: stitchedURL, to: namedTempURL)
+            do {
+                try fm.moveItem(at: stitchedURL, to: namedTempURL)
+            } catch {
+                try fm.copyItem(at: stitchedURL, to: namedTempURL)
+            }
             defer { try? fm.removeItem(at: namedTempURL) }
             try await MediaEngine.shared.saveVideoToPhotos(url: namedTempURL)
             return namedTempURL
@@ -846,7 +1370,11 @@ actor MediaEngine {
                 baseFileName: baseFileName,
                 ext: "mp4"
             )
-            try fm.copyItem(at: stitchedURL, to: destURL)
+            do {
+                try fm.moveItem(at: stitchedURL, to: destURL)
+            } catch {
+                try fm.copyItem(at: stitchedURL, to: destURL)
+            }
             return destURL
         }
     }

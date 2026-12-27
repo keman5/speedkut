@@ -468,15 +468,119 @@ final class ExportManager: ObservableObject {
         }
         saveManifest()
 
-        // 阶段 1：逐分片导出（已完成的检查点直接跳过，绝不重复导出）
-        for chunk in snapshot.chunks {
-            if completedSet.contains(chunk.index) {
-                continue
+        let chunkURLs = snapshot.chunks.map { chunkURL(jobID: jobID, chunkIndex: $0.index) }
+        let stitchedURL = jobDir.appendingPathComponent("stitched.mp4")
+        let keptClips = snapshot.keptClips ?? MediaEngine.reconstructClips(from: snapshot.chunks)
+        var didDirectPassthrough = false
+
+        // 快速通道：未有历史分片时优先尝试单次无损直出（零重编码、数秒内完成）
+        if completedSet.isEmpty && !keptClips.isEmpty {
+            do {
+                didDirectPassthrough = try await MediaEngine.exportDirectPassthrough(
+                    sourceURL: sourceURL,
+                    keptClips: keptClips,
+                    outputURL: stitchedURL,
+                    sessionBox: sessionBox
+                ) { [weak self] prog in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.updateJob(jobID) { job in
+                            guard job.status == .running else { return }
+                            job.progress = min(0.96, max(0.0, prog * 0.96))
+                        }
+                    }
+                }
+            } catch {
+                if handleInterruptionOrPause(jobID: jobID, error: error) {
+                    return
+                }
+                didDirectPassthrough = false
             }
 
-            if cancelledJobIDs.contains(jobID) {
-                return
+            if didDirectPassthrough {
+                updateJob(jobID) { job in
+                    job.completedChunkIndices = snapshot.chunks.map(\.index)
+                    job.progress = 0.97
+                    job.updatedAt = Date()
+                }
+                saveManifest()
             }
+        }
+
+        if !didDirectPassthrough {
+            // 阶段 1：预加载源轨道一次，逐分片导出（已完成的检查点直接跳过，绝不重复导出）
+            let sourceAsset = AVURLAsset(url: sourceURL)
+            let preloadedVideoTrack = try? await sourceAsset.loadTracks(withMediaType: .video).first
+            let preloadedAudioTrack = try? await sourceAsset.loadTracks(withMediaType: .audio).first
+            let preferredTransform = preloadedVideoTrack != nil
+                ? (try? await preloadedVideoTrack?.load(.preferredTransform))
+                : nil
+
+            for chunk in snapshot.chunks {
+                if completedSet.contains(chunk.index) {
+                    continue
+                }
+
+                if cancelledJobIDs.contains(jobID) {
+                    return
+                }
+                if userPausedJobIDs.contains(jobID) {
+                    markPaused(jobID: jobID, reason: .user)
+                    return
+                }
+                if isPausingForBackground {
+                    markPaused(jobID: jobID, reason: .background)
+                    return
+                }
+
+                let outChunkURL = chunkURL(jobID: jobID, chunkIndex: chunk.index)
+                do {
+                    try await MediaEngine.exportSingleChunk(
+                        sourceURL: sourceURL,
+                        chunk: chunk,
+                        outputURL: outChunkURL,
+                        sessionBox: sessionBox,
+                        preloadedVideoTrack: preloadedVideoTrack,
+                        preloadedAudioTrack: preloadedAudioTrack,
+                        preferredTransform: preferredTransform
+                    ) { [weak self] chunkProg in
+                        Task { @MainActor [weak self] in
+                            guard let self else { return }
+                            self.updateJob(jobID) { job in
+                                guard job.status == .running else { return }
+                                job.progress = Self.computeProgress(
+                                    chunks: job.chunks,
+                                    completed: completedSet,
+                                    activeChunkIndex: chunk.index,
+                                    activeChunkProgress: chunkProg
+                                )
+                            }
+                        }
+                    }
+
+                    completedSet.insert(chunk.index)
+                    updateJob(jobID) { job in
+                        job.completedChunkIndices = completedSet.sorted()
+                        job.progress = Self.computeProgress(
+                            chunks: job.chunks,
+                            completed: completedSet,
+                            activeChunkIndex: nil,
+                            activeChunkProgress: 0
+                        )
+                        job.updatedAt = Date()
+                    }
+                    saveManifest()
+                } catch {
+                    if handleInterruptionOrPause(jobID: jobID, error: error) {
+                        return
+                    }
+                    markFailed(jobID: jobID, message: error.localizedDescription)
+                    return
+                }
+            }
+
+            // 阶段 2：顺序无损快速拼接所有分片
+            if cancelledJobIDs.contains(jobID) { return }
             if userPausedJobIDs.contains(jobID) {
                 markPaused(jobID: jobID, reason: .user)
                 return
@@ -486,40 +590,20 @@ final class ExportManager: ObservableObject {
                 return
             }
 
-            let outChunkURL = chunkURL(jobID: jobID, chunkIndex: chunk.index)
             do {
-                try await MediaEngine.exportSingleChunk(
-                    sourceURL: sourceURL,
-                    chunk: chunk,
-                    outputURL: outChunkURL,
+                try await MediaEngine.stitchChunks(
+                    chunkURLs: chunkURLs,
+                    outputURL: stitchedURL,
                     sessionBox: sessionBox
-                ) { [weak self] chunkProg in
+                ) { [weak self] stitchProg in
                     Task { @MainActor [weak self] in
                         guard let self else { return }
                         self.updateJob(jobID) { job in
                             guard job.status == .running else { return }
-                            job.progress = Self.computeProgress(
-                                chunks: job.chunks,
-                                completed: completedSet,
-                                activeChunkIndex: chunk.index,
-                                activeChunkProgress: chunkProg
-                            )
+                            job.progress = 0.96 + 0.03 * min(1.0, max(0.0, stitchProg))
                         }
                     }
                 }
-
-                completedSet.insert(chunk.index)
-                updateJob(jobID) { job in
-                    job.completedChunkIndices = completedSet.sorted()
-                    job.progress = Self.computeProgress(
-                        chunks: job.chunks,
-                        completed: completedSet,
-                        activeChunkIndex: nil,
-                        activeChunkProgress: 0
-                    )
-                    job.updatedAt = Date()
-                }
-                saveManifest()
             } catch {
                 if handleInterruptionOrPause(jobID: jobID, error: error) {
                     return
@@ -527,42 +611,6 @@ final class ExportManager: ObservableObject {
                 markFailed(jobID: jobID, message: error.localizedDescription)
                 return
             }
-        }
-
-        // 阶段 2：无损快速拼接所有分片
-        if cancelledJobIDs.contains(jobID) { return }
-        if userPausedJobIDs.contains(jobID) {
-            markPaused(jobID: jobID, reason: .user)
-            return
-        }
-        if isPausingForBackground {
-            markPaused(jobID: jobID, reason: .background)
-            return
-        }
-
-        let chunkURLs = snapshot.chunks.map { chunkURL(jobID: jobID, chunkIndex: $0.index) }
-        let stitchedURL = jobDir.appendingPathComponent("stitched.mp4")
-
-        do {
-            try await MediaEngine.stitchChunks(
-                chunkURLs: chunkURLs,
-                outputURL: stitchedURL,
-                sessionBox: sessionBox
-            ) { [weak self] stitchProg in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    self.updateJob(jobID) { job in
-                        guard job.status == .running else { return }
-                        job.progress = 0.96 + 0.03 * min(1.0, max(0.0, stitchProg))
-                    }
-                }
-            }
-        } catch {
-            if handleInterruptionOrPause(jobID: jobID, error: error) {
-                return
-            }
-            markFailed(jobID: jobID, message: error.localizedDescription)
-            return
         }
 
         // 阶段 3：交付至目标目录或系统相册
