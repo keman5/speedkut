@@ -190,6 +190,29 @@ struct ExportTasksSheet: View {
                 .padding(.top, 16)
                 .padding(.bottom, 12)
 
+                if manager.isLowPowerModeEnabled && !manager.jobs.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "bolt.batteryblock.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(ClipFlowTheme.iosAmber)
+                        Text(L10n.t("export.low_power_banner"))
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(ClipFlowTheme.iosAmber)
+                            .lineLimit(2)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(ClipFlowTheme.iosAmber.opacity(0.14))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10)
+                            .stroke(ClipFlowTheme.iosAmber.opacity(0.35), lineWidth: 1)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
+                }
+
                 if manager.jobs.isEmpty {
                     emptyState
                 } else {
@@ -257,6 +280,18 @@ struct ExportTasksSheet: View {
                         Text(statusText(for: job))
                             .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(accent)
+
+                        if let isPassthrough = job.usedPassthrough {
+                            Text(L10n.t(isPassthrough ? "export.mode.passthrough" : "export.mode.reencode"))
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundStyle(isPassthrough ? ClipFlowTheme.iosGreen : ClipFlowTheme.textSecondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(
+                                    (isPassthrough ? ClipFlowTheme.iosGreen : Color.white).opacity(isPassthrough ? 0.16 : 0.08)
+                                )
+                                .clipShape(Capsule())
+                        }
                     }
                 }
 

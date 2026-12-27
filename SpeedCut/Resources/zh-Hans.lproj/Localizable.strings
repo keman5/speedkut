@@ -248,3 +248,8 @@
 "export.status.paused_short" = "已暂停";
 "export.status.completed" = "已完成";
 "export.status.failed" = "导出失败";
+"settings.export_keep_screen_awake" = "导出时保持屏幕常亮";
+"settings.export_keep_screen_awake.desc" = "前台导出期间防止自动锁屏，低电量模式下可避免 30 秒熄屏导致导出降速暂停";
+"export.low_power_banner" = "当前处于低电量模式，系统已限制硬件编码速度，关闭后可明显提速";
+"export.mode.passthrough" = "无损直出";
+"export.mode.reencode" = "重编码";

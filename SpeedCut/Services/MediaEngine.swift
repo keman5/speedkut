@@ -14,6 +14,7 @@ final class InteractionGate: @unchecked Sendable {
 
     private let lock = NSLock()
     private var activeUntil: CFAbsoluteTime = 0
+    private var exportActive: Bool = false
 
     func markActive(duration: CFAbsoluteTime = 0.28) {
         let deadline = CFAbsoluteTimeGetCurrent() + duration
@@ -24,9 +25,15 @@ final class InteractionGate: @unchecked Sendable {
         lock.unlock()
     }
 
+    func setExportActive(_ active: Bool) {
+        lock.lock()
+        exportActive = active
+        lock.unlock()
+    }
+
     var isActive: Bool {
         lock.lock()
-        let active = CFAbsoluteTimeGetCurrent() < activeUntil
+        let active = exportActive || CFAbsoluteTimeGetCurrent() < activeUntil
         lock.unlock()
         return active
     }
@@ -607,15 +614,15 @@ actor MediaEngine {
     // MARK: - 分片断点续导引擎（Chunked Resumable Export）
 
     /// 单次无损直出通道（AVAssetExportPresetPassthrough）：
-    /// 零重编码、单次遍历、关闭 moov 重排，通常可在数秒内导出数 GB 视频。
-    /// 返回 `true` 表示成功写出非空文件；返回 `false` 表示不支持直出或非取消错误，交由调用方回退至分片重编码。
+    /// 优先输出 .mp4，若仅支持 .mov（如 iPhone 杜比视界/特殊音轨）则无损直出 .mov，避免回退到全量重编码。
+    /// 返回写出的成品文件 URL（stitched.mp4 / stitched.mov），返回 `nil` 表示不支持直出或非取消错误，交由调用方回退至分片重编码。
     nonisolated static func exportDirectPassthrough(
         sourceURL: URL,
         keptClips: [ClipSegment],
-        outputURL: URL,
+        outputDir: URL,
         sessionBox: ActiveExportSessionBox,
         progressHandler: @escaping @Sendable (Double) -> Void
-    ) async throws -> Bool {
+    ) async throws -> URL? {
         guard !keptClips.isEmpty else {
             throw MediaEngineError.noKeptClips
         }
@@ -660,20 +667,29 @@ actor MediaEngine {
         }
 
         guard let session = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough) else {
-            return false
+            return nil
         }
-        guard session.supportedFileTypes.contains(.mp4) else {
-            return false
+
+        let fileType: AVFileType
+        let ext: String
+        if session.supportedFileTypes.contains(.mp4) {
+            fileType = .mp4
+            ext = "mp4"
+        } else if session.supportedFileTypes.contains(.mov) {
+            fileType = .mov
+            ext = "mov"
+        } else {
+            return nil
         }
 
         let fm = FileManager.default
-        let dir = outputURL.deletingLastPathComponent()
-        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        let tmpURL = dir.appendingPathComponent("tmp_passthrough_\(UUID().uuidString).mp4")
+        try? fm.createDirectory(at: outputDir, withIntermediateDirectories: true)
+        let tmpURL = outputDir.appendingPathComponent("tmp_passthrough_\(UUID().uuidString).\(ext)")
+        let finalURL = outputDir.appendingPathComponent("stitched.\(ext)")
         try? fm.removeItem(at: tmpURL)
 
         session.outputURL = tmpURL
-        session.outputFileType = .mp4
+        session.outputFileType = fileType
         // 关闭 moov 前置重排，避免写完后二次拷贝整部多 GB 视频
         session.shouldOptimizeForNetworkUse = false
         sessionBox.set(session)
@@ -694,12 +710,12 @@ actor MediaEngine {
             let fileSize = (try? fm.attributesOfItem(atPath: tmpURL.path)[.size] as? NSNumber)?.int64Value ?? 0
             guard fileSize > 0 else {
                 try? fm.removeItem(at: tmpURL)
-                return false
+                return nil
             }
-            try? fm.removeItem(at: outputURL)
-            try fm.moveItem(at: tmpURL, to: outputURL)
+            try? fm.removeItem(at: finalURL)
+            try fm.moveItem(at: tmpURL, to: finalURL)
             progressHandler(1.0)
-            return true
+            return finalURL
         case .cancelled:
             try? fm.removeItem(at: tmpURL)
             throw MediaEngineError.exportCancelled
@@ -708,7 +724,7 @@ actor MediaEngine {
             if sessionBox.isCancelled || Task.isCancelled {
                 throw MediaEngineError.exportCancelled
             }
-            return false
+            return nil
         }
     }
 
@@ -1348,11 +1364,12 @@ actor MediaEngine {
         beforeWriteToFolder: (@MainActor @Sendable () -> Void)? = nil
     ) async throws -> URL {
         let fm = FileManager.default
+        let ext = stitchedURL.pathExtension.isEmpty ? "mp4" : stitchedURL.pathExtension.lowercased()
         switch destination {
         case .photos:
             let safeBase = sanitizeBaseFileName(baseFileName)
             let namedTempURL = fm.temporaryDirectory
-                .appendingPathComponent("\(safeBase).mp4")
+                .appendingPathComponent("\(safeBase).\(ext)")
             try? fm.removeItem(at: namedTempURL)
             do {
                 try fm.moveItem(at: stitchedURL, to: namedTempURL)
@@ -1368,7 +1385,7 @@ actor MediaEngine {
             let destURL = nextVersionedURL(
                 in: folderURL,
                 baseFileName: baseFileName,
-                ext: "mp4"
+                ext: ext
             )
             do {
                 try fm.moveItem(at: stitchedURL, to: destURL)

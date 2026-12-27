@@ -248,3 +248,8 @@
 "export.status.paused_short" = "Paused";
 "export.status.completed" = "Completed";
 "export.status.failed" = "Failed";
+"settings.export_keep_screen_awake" = "Keep Screen Awake While Exporting";
+"settings.export_keep_screen_awake.desc" = "Prevents auto-lock during foreground export so Low Power Mode won't throttle or pause after 30s";
+"export.low_power_banner" = "Low Power Mode is on — iOS throttles hardware encoding. Turn it off for faster exports.";
+"export.mode.passthrough" = "Lossless";
+"export.mode.reencode" = "Re-encode";

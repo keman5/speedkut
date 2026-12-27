@@ -34,6 +34,7 @@ struct ExportJob: Identifiable, Codable, Equatable {
     var status: ExportJobStatus
     var pauseReason: ExportPauseReason?
     var progress: Double
+    var usedPassthrough: Bool?
     var outputFileName: String?
     var errorMessage: String?
     let createdAt: Date
@@ -66,9 +67,11 @@ struct ExportJob: Identifiable, Codable, Equatable {
 @MainActor
 final class ExportManager: ObservableObject {
     static let shared = ExportManager()
+    static let keepScreenAwakeKey = "speedcut.export.keepScreenAwake"
 
     @Published private(set) var jobs: [ExportJob] = []
     @Published var showTasksSheet: Bool = false
+    @Published private(set) var isLowPowerModeEnabled: Bool = ProcessInfo.processInfo.isLowPowerModeEnabled
 
     private weak var store: ProjectStore?
     private let fileManager = FileManager.default
@@ -81,11 +84,27 @@ final class ExportManager: ObservableObject {
     private var isPausingForBackground = false
     private var userPausedJobIDs: Set<UUID> = []
     private var cancelledJobIDs: Set<UUID> = []
+    private var powerObserver: NSObjectProtocol?
 
     #if os(iOS)
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     private var lifecycleObservers: [NSObjectProtocol] = []
     #endif
+
+    private var shouldKeepScreenAwake: Bool {
+        if UserDefaults.standard.object(forKey: Self.keepScreenAwakeKey) == nil {
+            return true
+        }
+        return UserDefaults.standard.bool(forKey: Self.keepScreenAwakeKey)
+    }
+
+    func syncRuntimeState() {
+        let running = hasRunningJob
+        InteractionGate.shared.setExportActive(running)
+        #if os(iOS)
+        UIApplication.shared.isIdleTimerDisabled = shouldKeepScreenAwake && running && !isAppInBackground
+        #endif
+    }
 
     private let encoder: JSONEncoder = {
         let e = JSONEncoder()
@@ -113,6 +132,9 @@ final class ExportManager: ObservableObject {
     }
 
     deinit {
+        if let powerObserver {
+            NotificationCenter.default.removeObserver(powerObserver)
+        }
         #if os(iOS)
         for obs in lifecycleObservers {
             NotificationCenter.default.removeObserver(obs)
@@ -253,6 +275,7 @@ final class ExportManager: ObservableObject {
             status: .queued,
             pauseReason: nil,
             progress: 0,
+            usedPassthrough: nil,
             outputFileName: nil,
             errorMessage: nil,
             createdAt: Date(),
@@ -278,6 +301,7 @@ final class ExportManager: ObservableObject {
         if activeJobID == id {
             activeSessionBox?.cancel()
         }
+        syncRuntimeState()
     }
 
     func resumeJob(_ id: UUID) {
@@ -303,6 +327,7 @@ final class ExportManager: ObservableObject {
         jobs.removeAll { $0.id == id }
         cleanupJobDirectory(id)
         saveManifest()
+        syncRuntimeState()
     }
 
     func clearCompleted() {
@@ -317,6 +342,16 @@ final class ExportManager: ObservableObject {
     // MARK: - 生命周期与后台保活 / 自动断点续导
 
     private func setupLifecycleObservers() {
+        powerObserver = NotificationCenter.default.addObserver(
+            forName: .NSProcessInfoPowerStateDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.isLowPowerModeEnabled = ProcessInfo.processInfo.isLowPowerModeEnabled
+            }
+        }
+
         #if os(iOS)
         let bgObs = NotificationCenter.default.addObserver(
             forName: UIApplication.didEnterBackgroundNotification,
@@ -344,6 +379,7 @@ final class ExportManager: ObservableObject {
 
     #if os(iOS)
     private func handleDidEnterBackground() {
+        syncRuntimeState()
         guard incompleteJobsCount > 0 else { return }
         isPausingForBackground = false
         beginBackgroundTaskIfNeeded()
@@ -352,7 +388,9 @@ final class ExportManager: ObservableObject {
     private func handleDidBecomeActive() {
         isPausingForBackground = false
         endBackgroundTaskIfNeeded()
+        isLowPowerModeEnabled = ProcessInfo.processInfo.isLowPowerModeEnabled
         resumeBackgroundPausedJobs()
+        syncRuntimeState()
     }
 
     private func beginBackgroundTaskIfNeeded() {
@@ -446,6 +484,8 @@ final class ExportManager: ObservableObject {
         jobs[startIdx].errorMessage = nil
         jobs[startIdx].updatedAt = Date()
         saveManifest()
+        syncRuntimeState()
+        defer { syncRuntimeState() }
 
         let jobDir = directoryForJob(jobID)
         try? fileManager.createDirectory(at: jobDir, withIntermediateDirectories: true)
@@ -470,25 +510,33 @@ final class ExportManager: ObservableObject {
 
         let chunkURLs = snapshot.chunks.map { chunkURL(jobID: jobID, chunkIndex: $0.index) }
         let stitchedURL = jobDir.appendingPathComponent("stitched.mp4")
+        var deliveredSourceURL = stitchedURL
         let keptClips = snapshot.keptClips ?? MediaEngine.reconstructClips(from: snapshot.chunks)
         var didDirectPassthrough = false
 
-        // 快速通道：未有历史分片时优先尝试单次无损直出（零重编码、数秒内完成）
+        // 快速通道：未有历史分片时优先尝试单次无损直出（支持 .mp4 / .mov，零重编码、数秒内完成）
         if completedSet.isEmpty && !keptClips.isEmpty {
+            updateJob(jobID) { job in
+                job.usedPassthrough = true
+            }
             do {
-                didDirectPassthrough = try await MediaEngine.exportDirectPassthrough(
+                if let passthroughURL = try await MediaEngine.exportDirectPassthrough(
                     sourceURL: sourceURL,
                     keptClips: keptClips,
-                    outputURL: stitchedURL,
-                    sessionBox: sessionBox
-                ) { [weak self] prog in
-                    Task { @MainActor [weak self] in
-                        guard let self else { return }
-                        self.updateJob(jobID) { job in
-                            guard job.status == .running else { return }
-                            job.progress = min(0.96, max(0.0, prog * 0.96))
+                    outputDir: jobDir,
+                    sessionBox: sessionBox,
+                    progressHandler: { [weak self] prog in
+                        Task { @MainActor [weak self] in
+                            guard let self else { return }
+                            self.updateJob(jobID) { job in
+                                guard job.status == .running else { return }
+                                job.progress = min(0.96, max(0.0, prog * 0.96))
+                            }
                         }
                     }
+                ) {
+                    deliveredSourceURL = passthroughURL
+                    didDirectPassthrough = true
                 }
             } catch {
                 if handleInterruptionOrPause(jobID: jobID, error: error) {
@@ -501,9 +549,21 @@ final class ExportManager: ObservableObject {
                 updateJob(jobID) { job in
                     job.completedChunkIndices = snapshot.chunks.map(\.index)
                     job.progress = 0.97
+                    job.usedPassthrough = true
                     job.updatedAt = Date()
                 }
                 saveManifest()
+            } else {
+                updateJob(jobID) { job in
+                    job.usedPassthrough = false
+                }
+                saveManifest()
+            }
+        } else {
+            updateJob(jobID) { job in
+                if job.usedPassthrough == nil {
+                    job.usedPassthrough = false
+                }
             }
         }
 
@@ -633,7 +693,7 @@ final class ExportManager: ObservableObject {
 
         do {
             let deliveredURL = try await MediaEngine.deliverExportedFile(
-                stitchedURL: stitchedURL,
+                stitchedURL: deliveredSourceURL,
                 baseFileName: snapshot.baseFileName,
                 destination: snapshot.destination,
                 beforeWriteToFolder: beforeWriteToFolder

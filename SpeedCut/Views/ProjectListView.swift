@@ -1721,6 +1721,9 @@ private struct SettingsView: View {
     @Binding var showTrashSheet: Bool
     @Binding var showExportTasksSheet: Bool
     @AppStorage("speedcut.export.deleteOriginalAfterExport") private var deleteOriginalAfterExport = true
+    #if os(iOS)
+    @AppStorage(ExportManager.keepScreenAwakeKey) private var keepScreenAwake = true
+    #endif
 
     private var appVersion: String {
         (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
@@ -1806,6 +1809,32 @@ private struct SettingsView: View {
                             }
                             .padding(.horizontal, 14)
                             .padding(.vertical, 12)
+
+                            #if os(iOS)
+                            rowDivider
+
+                            HStack(spacing: 12) {
+                                settingsIcon("sun.max.fill", color: ClipFlowTheme.iosAmber)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(L10n.t("settings.export_keep_screen_awake"))
+                                        .font(.system(size: 14.5, weight: .medium))
+                                        .foregroundStyle(.white)
+                                    Text(L10n.t("settings.export_keep_screen_awake.desc"))
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(ClipFlowTheme.textMuted)
+                                        .lineLimit(2)
+                                }
+                                Spacer(minLength: 8)
+                                Toggle("", isOn: $keepScreenAwake)
+                                    .labelsHidden()
+                                    .tint(ClipFlowTheme.iosGreen)
+                                    .onChange(of: keepScreenAwake) { _, _ in
+                                        ExportManager.shared.syncRuntimeState()
+                                    }
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 12)
+                            #endif
                         }
 
                         // 数据与存储
