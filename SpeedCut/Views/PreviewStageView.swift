@@ -79,7 +79,7 @@ struct PreviewStageView: View {
             if let preview = vm.decodedPreview, !vm.isUsingProxy {
                 DecodedFrameView(preview: preview)
             } else {
-                AVPlayerLayerView(player: vm.player)
+                AVPlayerLayerView(player: vm.player, scrubPreview: vm.scrubPreviewLayer)
             }
 
             // 已标删斜向红色条纹遮罩
@@ -147,9 +147,12 @@ struct PreviewStageView: View {
 #if os(iOS)
 private struct AVPlayerLayerView: UIViewRepresentable {
     let player: AVPlayer
+    let scrubPreview: CALayer
 
     func makeUIView(context: Context) -> PlayerContainerView {
         let view = PlayerContainerView()
+        view.scrubPreview = scrubPreview
+        view.layer.addSublayer(scrubPreview)
         view.playerLayer.player = player
         view.playerLayer.videoGravity = .resizeAspect
         view.backgroundColor = .black
@@ -168,6 +171,12 @@ private struct AVPlayerLayerView: UIViewRepresentable {
     final class PlayerContainerView: UIView {
         override static var layerClass: AnyClass { AVPlayerLayer.self }
         var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+        weak var scrubPreview: CALayer?
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            scrubPreview?.frame = bounds
+        }
     }
 }
 #elseif os(macOS)
@@ -176,8 +185,12 @@ import AppKit
 private struct AVPlayerLayerView: NSViewRepresentable {
     let player: AVPlayer
 
+    let scrubPreview: CALayer
+
     func makeNSView(context: Context) -> PlayerContainerView {
         let view = PlayerContainerView()
+        scrubPreview.frame = view.playerLayer.bounds
+        view.playerLayer.addSublayer(scrubPreview)
         view.playerLayer.player = player
         view.playerLayer.videoGravity = .resizeAspect
         return view

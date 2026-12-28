@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+
+echo "=== [1/5] 静态红线扫描 ==="
+# 1. 禁止重复 include <stdatomic.h>
+if [[ "$(grep -c '#include <stdatomic.h>' SpeedCut/Services/MediaDecoder.c)" -gt 1 ]]; then
+  echo "FAIL: MediaDecoder.c contains duplicate #include <stdatomic.h>" >&2
+  exit 1
+fi
+
+# 2. INV-2: 禁止 SCAtomicLoadU64/SCAtomicStoreU64 使用 memory_order_relaxed
+if grep -n 'memory_order_relaxed' SpeedCut/Services/MediaDecoder.c; then
+  echo "FAIL: INV-2 violation - memory_order_relaxed found in MediaDecoder.c" >&2
+  exit 1
+fi
+
+# 3. INV-9: 禁止 AVAssetResourceLoaderDelegate 使用 else if let data = request.dataRequest
+if grep -rn 'else if let data = request\.dataRequest' SpeedCut/Services/; then
+  echo "FAIL: INV-9 violation - mutually exclusive contentInformationRequest/dataRequest handling" >&2
+  exit 1
+fi
+
+# 4. 禁止废弃死符号重新出现
+if grep -rnE 'SCExtractPCMToFile|prepareAudioPCMAndWaveform|WaveformCancelFlag|stitchChunksSequentialRemux|RemuxSession' SpeedCut/; then
+  echo "FAIL: Dead/banned symbol reintroduced" >&2
+  exit 1
+fi
+
+# 5. INV-4: 禁止将 cacheDir 设回 Documents 目录
+if grep -rnE 'cacheDir[[:space:]]*=[[:space:]]*rootDir\.appendingPathComponent\("Cache"' SpeedCut/; then
+  echo "FAIL: INV-4 violation - cacheDir must live under Library/Caches, not Documents" >&2
+  exit 1
+fi
+
+# 6. INV-7: 禁止在主循环或 render 中每帧读 AVAudioSession outputLatency（仅限 refreshCachedLatency）
+latency_hits="$(grep -rn 'AVAudioSession\.sharedInstance()\.outputLatency' SpeedCut/ | wc -l | tr -d ' ')"
+if [[ "$latency_hits" -gt 1 ]]; then
+  echo "FAIL: INV-7 violation - AVAudioSession.sharedInstance().outputLatency accessed in multiple places ($latency_hits)" >&2
+  exit 1
+fi
+
+# 7. INV-9: 禁止在 ExportManager/MediaEngine 丢失 edit list 的裸重封装路径；确保分层归并存在
+if ! grep -q 'stitchBatchWithComposition' SpeedCut/Services/MediaEngine.swift; then
+  echo "FAIL: INV-9 violation - missing hierarchical stitchBatchWithComposition" >&2
+  exit 1
+fi
+
+# 8. INV-2: 确保不再从 Swift 裸传 Swift class 属性地址给 SCAtomic（仅允许堆分配的 shared.pointee）
+if grep -rnE 'SCAtomic(Load|Store)U64\(&state\.' SpeedCut/Services/ScrubAudioEngine.swift | grep -v 'state\.shared\.pointee\.'; then
+  echo "FAIL: INV-2 violation - direct Swift class field address passed to SCAtomic" >&2
+  exit 1
+fi
+
+# 9. Round 1 新增：禁止在 RootTabView/ProjectListView 顶层订阅 ExportManager.shared（防止后台导出进度拖累前台重绘）
+if awk '/struct RootTabView/,/struct ProjectListView/' SpeedCut/Views/ProjectListView.swift | grep -q '@ObservedObject.*ExportManager\.shared'; then
+  echo "FAIL: Performance invariant - RootTabView must not observe ExportManager.shared" >&2
+  exit 1
+fi
+if awk '/struct ProjectListView/,/MARK: - 顶部标题栏/' SpeedCut/Views/ProjectListView.swift | grep -q '@ObservedObject.*ExportManager\.shared'; then
+  echo "FAIL: Performance invariant - ProjectListView must not observe ExportManager.shared" >&2
+  exit 1
+fi
+
+echo "PASS: 静态红线扫描通过"
+
+echo "=== [2/5] 生成 Xcode 工程 ==="
+xcodegen generate --spec project.yml
+
+echo "=== [3/5] 后台运行 SpeedCutMacTests（含搓轨音调、未缓存试听、长 GOP 反滑预览、松手定位、音画同步、iOS 拖动预览与波形） ==="
+test_host_settings=(GENERATE_INFOPLIST_FILE=YES INFOPLIST_KEY_LSBackgroundOnly=YES)
+TEST_DD="$ROOT/Build/VerifyTests"
+xcodebuild -quiet -project SpeedCut.xcodeproj \
+  -scheme SpeedCutMacTests \
+  -destination "platform=macOS,arch=$(uname -m)" \
+  -derivedDataPath "$TEST_DD" \
+  "${test_host_settings[@]}" \
+  CODE_SIGNING_ALLOWED=NO \
+  test
+
+echo "=== [4/5] 运行 SpeedCutMacTests (Thread Sanitizer) ==="
+TSAN_DD="$ROOT/Build/VerifyTSan"
+xcodebuild -quiet -project SpeedCut.xcodeproj \
+  -scheme SpeedCutMacTests \
+  -destination "platform=macOS,arch=$(uname -m)" \
+  -derivedDataPath "$TSAN_DD" \
+  "${test_host_settings[@]}" \
+  -enableThreadSanitizer YES \
+  CODE_SIGNING_ALLOWED=NO \
+  test
+
+echo "=== [5/5] 验证 macOS 与 iOS 目标构建 ==="
+MAC_DD="$ROOT/Build/VerifyMac"
+xcodebuild -quiet -project SpeedCut.xcodeproj \
+  -scheme SpeedCutMac \
+  -configuration Debug \
+  -destination "platform=macOS,arch=$(uname -m)" \
+  -derivedDataPath "$MAC_DD" \
+  CODE_SIGNING_ALLOWED=NO \
+  build
+
+IOS_DD="$ROOT/Build/VerifyiOS"
+xcodebuild -quiet -project SpeedCut.xcodeproj \
+  -scheme SpeedCut \
+  -configuration Debug \
+  -destination "generic/platform=iOS" \
+  -derivedDataPath "$IOS_DD" \
+  CODE_SIGNING_ALLOWED=NO \
+  build
+
+echo "ALL CHECKS PASSED"

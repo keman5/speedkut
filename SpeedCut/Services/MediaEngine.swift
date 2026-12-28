@@ -15,6 +15,21 @@ final class InteractionGate: @unchecked Sendable {
     private let lock = NSLock()
     private var activeUntil: CFAbsoluteTime = 0
     private var exportActive: Bool = false
+    private var exportActivatedHandlers: [UUID: () -> Void] = [:]
+
+    func addExportActivatedHandler(_ handler: @escaping () -> Void) -> UUID {
+        let id = UUID()
+        lock.lock()
+        exportActivatedHandlers[id] = handler
+        lock.unlock()
+        return id
+    }
+
+    func removeExportActivatedHandler(_ id: UUID) {
+        lock.lock()
+        exportActivatedHandlers.removeValue(forKey: id)
+        lock.unlock()
+    }
 
     func markActive(duration: CFAbsoluteTime = 0.28) {
         let deadline = CFAbsoluteTimeGetCurrent() + duration
@@ -26,9 +41,15 @@ final class InteractionGate: @unchecked Sendable {
     }
 
     func setExportActive(_ active: Bool) {
+        let handlers: [() -> Void]
         lock.lock()
+        let becameActive = active && !exportActive
         exportActive = active
+        handlers = becameActive ? Array(exportActivatedHandlers.values) : []
         lock.unlock()
+        for handler in handlers {
+            handler()
+        }
     }
 
     var isExportActive: Bool {
@@ -312,41 +333,80 @@ actor MediaEngine {
 
     nonisolated static let pcmFileName = "audio_48k_f32.pcm"
     nonisolated static let pcmReadyMarkerName = "audio_48k_f32.pcm.ready"
+    nonisolated static let proxyFileName = "proxy_720p_allintra.mp4"
 
-    nonisolated static func pcmReadyMarkerURL(in cacheDir: URL) -> URL {
-        cacheDir.appendingPathComponent(pcmReadyMarkerName)
+    nonisolated static func sourceFingerprint(for url: URL) -> String {
+        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+        let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        let mtime = Int64(((attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0).rounded())
+        return "\(mtime)_\(size)"
+    }
+
+    nonisolated static func pcmURL(in cacheDir: URL, fingerprint: String) -> URL {
+        cacheDir.appendingPathComponent("audio_\(fingerprint)_48k_f32.pcm")
+    }
+
+    nonisolated static func pcmReadyMarkerURL(in cacheDir: URL, fingerprint: String) -> URL {
+        cacheDir.appendingPathComponent("audio_\(fingerprint)_48k_f32.pcm.ready")
+    }
+
+    nonisolated static func waveURL(in cacheDir: URL, fingerprint: String, bins: Int) -> URL {
+        cacheDir.appendingPathComponent("wave_\(fingerprint)_\(max(1, bins)).json")
+    }
+
+    nonisolated static func proxyURL(in cacheDir: URL, fingerprint: String) -> URL {
+        cacheDir.appendingPathComponent("proxy_\(fingerprint)_720p_allintra.mp4")
     }
 
     nonisolated static func loadCachedPCMAndWaveform(
         cacheDir: URL?,
+        sourceURL: URL,
         bins: Int
     ) -> (pcmURL: URL, waveform: [Float])? {
         guard let cacheDir else { return nil }
         let fm = FileManager.default
-        let pcmURL = cacheDir.appendingPathComponent(pcmFileName)
-        let readyURL = pcmReadyMarkerURL(in: cacheDir)
-        let waveFile = cacheDir.appendingPathComponent("wave_\(max(1, bins)).json")
+        let fp = sourceFingerprint(for: sourceURL)
+        let pcmFile = pcmURL(in: cacheDir, fingerprint: fp)
+        let readyURL = pcmReadyMarkerURL(in: cacheDir, fingerprint: fp)
+        let waveFile = waveURL(in: cacheDir, fingerprint: fp, bins: bins)
         guard fm.fileExists(atPath: readyURL.path),
-              let size = (try? fm.attributesOfItem(atPath: pcmURL.path)[.size] as? NSNumber)?.int64Value,
+              let marker = try? String(contentsOf: readyURL, encoding: .utf8),
+              marker.trimmingCharacters(in: .whitespacesAndNewlines) == fp,
+              let size = (try? fm.attributesOfItem(atPath: pcmFile.path)[.size] as? NSNumber)?.int64Value,
               size >= 16,
               let data = try? Data(contentsOf: waveFile),
               let wave = try? JSONDecoder().decode([Float].self, from: data),
               wave.count == max(1, bins) else {
             return nil
         }
-        return (pcmURL, wave)
+        return (pcmFile, wave)
     }
 
-    nonisolated static func loadCachedWaveform(cacheDir: URL?, bins: Int) -> [Float]? {
+    nonisolated static func loadCachedWaveform(cacheDir: URL?, sourceURL: URL, bins: Int) -> [Float]? {
         guard let cacheDir else { return nil }
         let safeBins = max(1, bins)
-        let waveFile = cacheDir.appendingPathComponent("wave_\(safeBins).json")
+        let fp = sourceFingerprint(for: sourceURL)
+        let waveFile = waveURL(in: cacheDir, fingerprint: fp, bins: safeBins)
         guard let data = try? Data(contentsOf: waveFile),
               let wave = try? JSONDecoder().decode([Float].self, from: data),
               wave.count == safeBins else {
             return nil
         }
         return wave
+    }
+
+    /// 清理同一项目缓存目录中不属于当前源文件指纹的旧 PCM / 波形 / 代理文件
+    nonisolated static func pruneStaleProjectCache(in cacheDir: URL, keepFingerprint: String) {
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(at: cacheDir, includingPropertiesForKeys: nil) else { return }
+        for url in items {
+            let name = url.lastPathComponent
+            if name == PreExportCache.folderName { continue }
+            if (name.hasPrefix("audio_") || name.hasPrefix("wave_") || name.hasPrefix("proxy_") || name.hasPrefix("tmp_"))
+                && !name.contains("_\(keepFingerprint)_") {
+                try? fm.removeItem(at: url)
+            }
+        }
     }
 
     private final class CancellableFlagBox: @unchecked Sendable {
@@ -357,40 +417,41 @@ actor MediaEngine {
     }
 
     /// 非原生格式后台流式将 48kHz 单声道 Float32 PCM 写入 mmap 缓冲区（实时发布 validSamplesAtomic）
+    /// 强持有 `context` 直到 C 写入线程彻底返回，杜绝 UAF。
     nonisolated static func streamDecodedPCM(
         url: URL,
-        mapped: MappedPCMFile,
-        validSamplesPtr: UnsafeMutablePointer<SCAtomicU64>,
-        readyMarkerURL: URL
+        context: PCMStreamContext,
+        readyMarkerURL: URL,
+        fingerprint: String
     ) async -> Bool {
-        guard url.isFileURL, let mutableBuf = mapped.mutableSamples, let basePtr = mutableBuf.baseAddress else {
-            return false
-        }
-        let maxSamples = Int64(mutableBuf.count)
+        guard url.isFileURL, let capacity = context.mapped.mutableSamples?.count else { return false }
         let cancelBox = CancellableFlagBox()
 
         return await withTaskCancellationHandler {
-            let ok: Bool = await Task.detached(priority: .utility) {
-                var written: Int64 = 0
-                let ctx = Unmanaged.passUnretained(cancelBox).toOpaque()
-                let cb: @convention(c) (UnsafeMutableRawPointer?) -> Bool = { rawCtx in
-                    guard let rawCtx else { return true }
-                    return Unmanaged<CancellableFlagBox>.fromOpaque(rawCtx).takeUnretainedValue().isCancelled()
+            // C 解码循环只能同步等待，把它放到独立的后台队列，避免占用预览任务的执行线程。
+            let ok: Bool = await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .utility).async {
+                    var written: Int64 = 0
+                    let cb: @convention(c) (UnsafeMutableRawPointer?) -> Bool = { rawCtx in
+                        guard let rawCtx else { return true }
+                        let flag = Unmanaged<CancellableFlagBox>.fromOpaque(rawCtx).takeUnretainedValue()
+                        while InteractionGate.shared.isActive && !flag.isCancelled() {
+                            Thread.sleep(forTimeInterval: 0.025)
+                        }
+                        return flag.isCancelled()
+                    }
+                    let result = withExtendedLifetime((context, cancelBox)) {
+                        SCExtractPCMIntoMappedBuffer(
+                            url.path, context.mapped.mutableSamples?.baseAddress, Int64(capacity),
+                            context.validSampleCountPtr, &written, cb, Unmanaged.passUnretained(cancelBox).toOpaque()
+                        )
+                    }
+                    continuation.resume(returning: result && written >= 2)
                 }
-                let result = SCExtractPCMIntoMappedBuffer(
-                    url.path,
-                    basePtr,
-                    maxSamples,
-                    validSamplesPtr,
-                    &written,
-                    cb,
-                    ctx
-                )
-                return result && written >= 2
-            }.value
+            }
 
             if ok && !Task.isCancelled {
-                try? Data("ok".utf8).write(to: readyMarkerURL, options: [.atomic])
+                try? Data(fingerprint.utf8).write(to: readyMarkerURL, options: [.atomic])
                 return true
             }
             return false
@@ -399,31 +460,31 @@ actor MediaEngine {
         }
     }
 
-    /// 原生格式单遍流式写入 mmap PCM 缓冲区 + 同步计算波形（零 `FileHandle.write` 系统调用，首 50ms 即可出声）
+    /// 原生格式单遍流式写入 mmap PCM 缓冲区 + 同步计算波形（支持 hev1 虚拟资产，首 50ms 即可出声）
     nonisolated static func streamNativePCMAndWaveform(
         for url: URL,
         duration: Double,
         bins: Int,
-        mapped: MappedPCMFile,
-        validSamplesPtr: UnsafeMutablePointer<SCAtomicU64>,
+        context: PCMStreamContext,
         waveFile: URL?,
-        readyMarkerURL: URL?
+        readyMarkerURL: URL?,
+        fingerprint: String
     ) async -> (completed: Bool, waveform: [Float]) {
         let safeBins = max(1, bins)
         let safeDuration = max(0.1, duration)
-        guard let mutableBuf = mapped.mutableSamples, let basePtr = mutableBuf.baseAddress else {
+        guard let mutableBuf = context.mapped.mutableSamples, let basePtr = mutableBuf.baseAddress else {
             let fallback = await extractWaveform(for: url, duration: safeDuration, bins: safeBins, decodedInfo: nil, cacheFile: waveFile)
             return (false, fallback)
         }
         let maxSamples = mutableBuf.count
-        let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
+        let asset = await AVURLAsset.editingAsset(for: url)
+        defer { withExtendedLifetime(asset) {} }
         guard let tracks = try? await asset.loadTracks(withMediaType: .audio), !tracks.isEmpty else {
-            // 兜底 C 层探测音轨
             let ok = await streamDecodedPCM(
                 url: url,
-                mapped: mapped,
-                validSamplesPtr: validSamplesPtr,
-                readyMarkerURL: readyMarkerURL ?? mapped.fileURL.appendingPathExtension("ready")
+                context: context,
+                readyMarkerURL: readyMarkerURL ?? context.mapped.fileURL.appendingPathExtension("ready"),
+                fingerprint: fingerprint
             )
             let wave = ok
                 ? (extractWaveformViaC(url: url, duration: safeDuration, bins: safeBins, cacheFile: waveFile) ?? Array(repeating: 0.3, count: safeBins))
@@ -444,9 +505,9 @@ actor MediaEngine {
         guard let reader = try? AVAssetReader(asset: asset) else {
             let ok = await streamDecodedPCM(
                 url: url,
-                mapped: mapped,
-                validSamplesPtr: validSamplesPtr,
-                readyMarkerURL: readyMarkerURL ?? mapped.fileURL.appendingPathExtension("ready")
+                context: context,
+                readyMarkerURL: readyMarkerURL ?? context.mapped.fileURL.appendingPathExtension("ready"),
+                fingerprint: fingerprint
             )
             let wave = await extractWaveform(for: url, duration: safeDuration, bins: safeBins, decodedInfo: nil, cacheFile: waveFile)
             return (ok, wave)
@@ -462,9 +523,9 @@ actor MediaEngine {
         guard reader.startReading() else {
             let ok = await streamDecodedPCM(
                 url: url,
-                mapped: mapped,
-                validSamplesPtr: validSamplesPtr,
-                readyMarkerURL: readyMarkerURL ?? mapped.fileURL.appendingPathExtension("ready")
+                context: context,
+                readyMarkerURL: readyMarkerURL ?? context.mapped.fileURL.appendingPathExtension("ready"),
+                fingerprint: fingerprint
             )
             let wave = await extractWaveform(for: url, duration: safeDuration, bins: safeBins, decodedInfo: nil, cacheFile: waveFile)
             return (ok, wave)
@@ -480,6 +541,9 @@ actor MediaEngine {
         var scratchBytes = [UInt8]()
 
         while reader.status == .reading {
+            if InteractionGate.shared.isActive {
+                await InteractionGate.shared.waitIfActive()
+            }
             if Task.isCancelled {
                 reader.cancelReading()
                 return (false, Array(repeating: 0.3, count: safeBins))
@@ -488,9 +552,21 @@ actor MediaEngine {
             let pts = CMSampleBufferGetPresentationTimeStamp(sb)
             guard pts.isNumeric, let block = CMSampleBufferGetDataBuffer(sb) else { continue }
 
-            // PTS 对齐：文件由 ftruncate 预置零静音，只需推进游标即可
+            let totalBytes = CMBlockBufferGetDataLength(block)
+            let incomingCount = totalBytes / MemoryLayout<Float>.size
+            guard incomingCount > 0 else { continue }
+
+            var srcByteOffset = 0
+            var validIncoming = incomingCount
             let ptsSec = pts.seconds
-            if ptsSec.isFinite && ptsSec > 0 {
+            if ptsSec.isFinite && ptsSec < 0 {
+                let startSample = Int((ptsSec * targetSR).rounded())
+                let endSample = startSample + incomingCount
+                if endSample <= 0 { continue }
+                let skip = -startSample
+                srcByteOffset = skip * MemoryLayout<Float>.size
+                validIncoming = incomingCount - skip
+            } else if ptsSec.isFinite && ptsSec > 0 {
                 let startSample = Int((ptsSec * targetSR).rounded())
                 if startSample > writtenSamples + 240 {
                     let gap = min(maxGapSamples, startSample - writtenSamples)
@@ -499,10 +575,7 @@ actor MediaEngine {
             }
             if writtenSamples >= maxSamples { break }
 
-            let totalBytes = CMBlockBufferGetDataLength(block)
-            let incomingCount = totalBytes / MemoryLayout<Float>.size
-            guard incomingCount > 0 else { continue }
-            let sampleCount = min(incomingCount, maxSamples - writtenSamples)
+            let sampleCount = min(validIncoming, maxSamples - writtenSamples)
             guard sampleCount > 0 else { break }
             let copyBytes = sampleCount * MemoryLayout<Float>.size
 
@@ -511,7 +584,7 @@ actor MediaEngine {
             var dataPtr: UnsafeMutablePointer<CChar>?
             let status = CMBlockBufferGetDataPointer(
                 block,
-                atOffset: 0,
+                atOffset: srcByteOffset,
                 lengthAtOffsetOut: &lengthAtOffset,
                 totalLengthOut: &totalLenOut,
                 dataPointerOut: &dataPtr
@@ -526,7 +599,7 @@ actor MediaEngine {
                 }
                 let copyStatus = scratchBytes.withUnsafeMutableBytes { rawBuf -> OSStatus in
                     guard let base = rawBuf.baseAddress else { return kCMBlockBufferBadPointerParameterErr }
-                    return CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: copyBytes, destination: base)
+                    return CMBlockBufferCopyDataBytes(block, atOffset: srcByteOffset, dataLength: copyBytes, destination: base)
                 }
                 guard copyStatus == kCMBlockBufferNoErr else { continue }
                 scratchBytes.withUnsafeBytes { rawBuf in
@@ -536,7 +609,6 @@ actor MediaEngine {
                 }
             }
 
-            // 同步累计波形包络（零二次解码）
             let baseSec = Double(writtenSamples) / targetSR
             let invDur = 1.0 / safeDuration
             let binsDouble = Double(safeBins)
@@ -554,25 +626,25 @@ actor MediaEngine {
 
             writtenSamples += sampleCount
             if (writtenSamples - lastPublished) >= publishStep {
-                SCAtomicStoreU64(validSamplesPtr, UInt64(writtenSamples))
+                context.updateValidSampleCount(writtenSamples)
                 lastPublished = writtenSamples
             }
-        }
-
-        if writtenSamples > lastPublished {
-            SCAtomicStoreU64(validSamplesPtr, UInt64(writtenSamples))
         }
 
         if Task.isCancelled {
             return (false, Array(repeating: 0.3, count: safeBins))
         }
 
+        if writtenSamples > lastPublished {
+            context.updateValidSampleCount(writtenSamples)
+        }
+
         guard reader.status == .completed, writtenSamples >= 2 else {
             let ok = await streamDecodedPCM(
                 url: url,
-                mapped: mapped,
-                validSamplesPtr: validSamplesPtr,
-                readyMarkerURL: readyMarkerURL ?? mapped.fileURL.appendingPathExtension("ready")
+                context: context,
+                readyMarkerURL: readyMarkerURL ?? context.mapped.fileURL.appendingPathExtension("ready"),
+                fingerprint: fingerprint
             )
             let wave = await extractWaveform(for: url, duration: safeDuration, bins: safeBins, decodedInfo: nil, cacheFile: waveFile)
             return (ok, wave)
@@ -580,276 +652,12 @@ actor MediaEngine {
 
         let normalized = Self.finalizeWaveform(sumAbs: sumAbs, counts: counts, safeBins: safeBins, cacheFile: waveFile)
         if let readyMarkerURL {
-            try? Data("ok".utf8).write(to: readyMarkerURL, options: [.atomic])
+            try? Data(fingerprint.utf8).write(to: readyMarkerURL, options: [.atomic])
         }
         return (true, normalized)
     }
 
-    /// 单遍预处理：一次性将音轨解为 48kHz 单声道 Float32 PCM 文件（供 mmap 实时搓轨主时钟），并同步产出波形振幅数组。
-    nonisolated static func prepareAudioPCMAndWaveform(
-        for url: URL,
-        duration: Double,
-        bins: Int,
-        decodedInfo: SCMediaInfo? = nil,
-        cacheDir: URL? = nil
-    ) async -> (pcmURL: URL?, waveform: [Float]) {
-        let safeBins = max(1, bins)
-        let safeDuration = max(0.1, duration)
-        let fm = FileManager.default
-
-        let pcmURL = cacheDir?.appendingPathComponent("audio_48k_f32.pcm")
-        let waveFile = cacheDir?.appendingPathComponent("wave_\(safeBins).json")
-
-        if let pcmURL, let waveFile {
-            let pcmSize = (try? fm.attributesOfItem(atPath: pcmURL.path)[.size] as? NSNumber)?.int64Value ?? 0
-            if pcmSize >= 16,
-               let data = try? Data(contentsOf: waveFile),
-               let cachedWave = try? JSONDecoder().decode([Float].self, from: data),
-               cachedWave.count == safeBins {
-                return (pcmURL, cachedWave)
-            }
-        }
-
-        if let cacheDir {
-            try? fm.createDirectory(at: cacheDir, withIntermediateDirectories: true)
-        }
-
-        // 若无缓存目录，仍回退到纯波形提取
-        guard let pcmURL else {
-            let wave = await extractWaveform(for: url, duration: safeDuration, bins: safeBins, decodedInfo: decodedInfo, cacheFile: waveFile)
-            return (nil, wave)
-        }
-
-        // 非原生格式（MKV/TS/AV1 等）：直接走 C 层 FFmpeg 单遍导出 48kHz Float32 PCM + 波形
-        if let decodedInfo {
-            guard decodedInfo.hasAudio else {
-                let flat = Array(repeating: Float(0.3), count: safeBins)
-                return (nil, flat)
-            }
-            var waveOut = Array(repeating: Float(0.3), count: safeBins)
-            let ok = waveOut.withUnsafeMutableBufferPointer { buf -> Bool in
-                guard let base = buf.baseAddress else { return false }
-                return SCExtractPCMToFile(url.path, pcmURL.path, safeDuration, Int32(safeBins), base)
-            }
-            if ok && !Task.isCancelled {
-                if let waveFile, let encoded = try? JSONEncoder().encode(waveOut) {
-                    try? encoded.write(to: waveFile, options: [.atomic])
-                }
-                return (pcmURL, waveOut)
-            }
-            let fallbackWave = await extractWaveform(for: url, duration: safeDuration, bins: safeBins, decodedInfo: decodedInfo, cacheFile: waveFile)
-            return (nil, fallbackWave)
-        }
-
-        // 原生格式（MP4/MOV/hev1）：使用 AVAssetReaderAudioMixOutput 单遍解出 48kHz 单声道 Float32 PCM + 波形
-        let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
-        guard let tracks = try? await asset.loadTracks(withMediaType: .audio), !tracks.isEmpty else {
-            // 兜底尝试 C 层探测音轨
-            var waveOut = Array(repeating: Float(0.3), count: safeBins)
-            let ok = waveOut.withUnsafeMutableBufferPointer { buf -> Bool in
-                guard let base = buf.baseAddress else { return false }
-                return SCExtractPCMToFile(url.path, pcmURL.path, safeDuration, Int32(safeBins), base)
-            }
-            if ok && !Task.isCancelled {
-                if let waveFile, let encoded = try? JSONEncoder().encode(waveOut) {
-                    try? encoded.write(to: waveFile, options: [.atomic])
-                }
-                return (pcmURL, waveOut)
-            }
-            return (nil, Array(repeating: Float(0.3), count: safeBins))
-        }
-
-        let tmpURL = pcmURL.deletingLastPathComponent()
-            .appendingPathComponent("tmp_audio_\(UUID().uuidString).pcm")
-        try? fm.removeItem(at: tmpURL)
-        guard fm.createFile(atPath: tmpURL.path, contents: nil),
-              let handle = try? FileHandle(forWritingTo: tmpURL) else {
-            return (nil, Array(repeating: Float(0.3), count: safeBins))
-        }
-
-        let outputSettings: [String: Any] = [
-            AVFormatIDKey: kAudioFormatLinearPCM,
-            AVSampleRateKey: 48_000,
-            AVNumberOfChannelsKey: 1,
-            AVLinearPCMBitDepthKey: 32,
-            AVLinearPCMIsFloatKey: true,
-            AVLinearPCMIsBigEndianKey: false,
-            AVLinearPCMIsNonInterleaved: false,
-        ]
-
-        guard let reader = try? AVAssetReader(asset: asset) else {
-            try? handle.close()
-            try? fm.removeItem(at: tmpURL)
-            return await fallbackPCMWithFFmpeg(url: url, pcmURL: pcmURL, waveFile: waveFile, duration: safeDuration, bins: safeBins)
-        }
-
-        let output = AVAssetReaderAudioMixOutput(audioTracks: tracks, audioSettings: outputSettings)
-        output.alwaysCopiesSampleData = false
-        guard reader.canAdd(output) else {
-            try? handle.close()
-            try? fm.removeItem(at: tmpURL)
-            return await fallbackPCMWithFFmpeg(url: url, pcmURL: pcmURL, waveFile: waveFile, duration: safeDuration, bins: safeBins)
-        }
-        reader.add(output)
-        guard reader.startReading() else {
-            try? handle.close()
-            try? fm.removeItem(at: tmpURL)
-            return await fallbackPCMWithFFmpeg(url: url, pcmURL: pcmURL, waveFile: waveFile, duration: safeDuration, bins: safeBins)
-        }
-
-        let targetSR = 48_000.0
-        let maxGapSamples = 48_000 * 10
-        let zeroChunk = Data(count: 4096 * MemoryLayout<Float>.size)
-        var writtenSamples = 0
-        var sumAbs = Array(repeating: Float(0), count: safeBins)
-        var counts = Array(repeating: Int(0), count: safeBins)
-        var scratchBytes = [UInt8]()
-        var writeFailed = false
-
-        while reader.status == .reading {
-            if Task.isCancelled {
-                reader.cancelReading()
-                try? handle.close()
-                try? fm.removeItem(at: tmpURL)
-                return (nil, Array(repeating: Float(0.3), count: safeBins))
-            }
-            guard let sb = output.copyNextSampleBuffer() else { break }
-            let pts = CMSampleBufferGetPresentationTimeStamp(sb)
-            guard pts.isNumeric, let block = CMSampleBufferGetDataBuffer(sb) else { continue }
-
-            // PTS 对齐补静音（单次空隙上限 10s，防异常时间戳撑爆磁盘）
-            let ptsSec = pts.seconds
-            if ptsSec.isFinite && ptsSec > 0 {
-                let startSample = Int((ptsSec * targetSR).rounded())
-                if startSample > writtenSamples + 240 {
-                    var gap = min(maxGapSamples, startSample - writtenSamples)
-                    while gap > 0 {
-                        let step = min(4096, gap)
-                        do {
-                            if step == 4096 {
-                                try handle.write(contentsOf: zeroChunk)
-                            } else {
-                                try handle.write(contentsOf: zeroChunk.prefix(step * MemoryLayout<Float>.size))
-                            }
-                        } catch {
-                            writeFailed = true
-                            break
-                        }
-                        writtenSamples += step
-                        gap -= step
-                    }
-                    if writeFailed { break }
-                }
-            }
-
-            let totalBytes = CMBlockBufferGetDataLength(block)
-            let sampleCount = totalBytes / MemoryLayout<Float>.size
-            guard sampleCount > 0 else { continue }
-            let alignedBytes = sampleCount * MemoryLayout<Float>.size
-
-            var lengthAtOffset = 0
-            var totalLenOut = 0
-            var dataPtr: UnsafeMutablePointer<CChar>?
-            let status = CMBlockBufferGetDataPointer(
-                block,
-                atOffset: 0,
-                lengthAtOffsetOut: &lengthAtOffset,
-                totalLengthOut: &totalLenOut,
-                dataPointerOut: &dataPtr
-            )
-
-            let baseSec = Double(writtenSamples) / targetSR
-            let invDur = 1.0 / safeDuration
-            let binsDouble = Double(safeBins)
-            let stride = sampleCount > 256 ? max(1, sampleCount / 64) : 1
-
-            @inline(__always)
-            func accumulateAndWrite(raw: UnsafeRawBufferPointer) -> Bool {
-                var i = 0
-                while i < sampleCount {
-                    let s = raw.loadUnaligned(fromByteOffset: i * 4, as: Float.self)
-                    let t = baseSec + Double(i) / targetSR
-                    let ratio = min(0.9999, max(0.0, t * invDur))
-                    let b = min(safeBins - 1, max(0, Int(ratio * binsDouble)))
-                    sumAbs[b] += s.isFinite ? abs(s) : 0
-                    counts[b] += 1
-                    i += stride
-                }
-                do {
-                    try handle.write(contentsOf: Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: raw.baseAddress!), count: alignedBytes, deallocator: .none))
-                    return true
-                } catch {
-                    return false
-                }
-            }
-
-            if status == kCMBlockBufferNoErr, let dataPtr, lengthAtOffset >= alignedBytes {
-                if !accumulateAndWrite(raw: UnsafeRawBufferPointer(start: dataPtr, count: alignedBytes)) {
-                    writeFailed = true
-                    break
-                }
-            } else {
-                if scratchBytes.count < alignedBytes {
-                    scratchBytes = [UInt8](repeating: 0, count: alignedBytes)
-                }
-                let copyStatus = scratchBytes.withUnsafeMutableBytes { rawBuf -> OSStatus in
-                    guard let base = rawBuf.baseAddress else { return kCMBlockBufferBadPointerParameterErr }
-                    return CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: alignedBytes, destination: base)
-                }
-                guard copyStatus == kCMBlockBufferNoErr else { continue }
-                let wrote = scratchBytes.withUnsafeBytes { rawBuf in
-                    accumulateAndWrite(raw: UnsafeRawBufferPointer(start: rawBuf.baseAddress!, count: alignedBytes))
-                }
-                if !wrote {
-                    writeFailed = true
-                    break
-                }
-            }
-            writtenSamples += sampleCount
-        }
-
-        try? handle.close()
-
-        guard !writeFailed, reader.status == .completed, writtenSamples >= 2 else {
-            try? fm.removeItem(at: tmpURL)
-            return await fallbackPCMWithFFmpeg(url: url, pcmURL: pcmURL, waveFile: waveFile, duration: safeDuration, bins: safeBins)
-        }
-
-        try? fm.removeItem(at: pcmURL)
-        do {
-            try fm.moveItem(at: tmpURL, to: pcmURL)
-        } catch {
-            try? fm.removeItem(at: tmpURL)
-            return await fallbackPCMWithFFmpeg(url: url, pcmURL: pcmURL, waveFile: waveFile, duration: safeDuration, bins: safeBins)
-        }
-
-        let normalized = Self.finalizeWaveform(sumAbs: sumAbs, counts: counts, safeBins: safeBins, cacheFile: waveFile)
-        return (pcmURL, normalized)
-    }
-
-    private nonisolated static func fallbackPCMWithFFmpeg(
-        url: URL,
-        pcmURL: URL,
-        waveFile: URL?,
-        duration: Double,
-        bins: Int
-    ) async -> (pcmURL: URL?, waveform: [Float]) {
-        var waveOut = Array(repeating: Float(0.3), count: bins)
-        let ok = waveOut.withUnsafeMutableBufferPointer { buf -> Bool in
-            guard let base = buf.baseAddress else { return false }
-            return SCExtractPCMToFile(url.path, pcmURL.path, duration, Int32(bins), base)
-        }
-        if ok && !Task.isCancelled {
-            if let waveFile, let encoded = try? JSONEncoder().encode(waveOut) {
-                try? encoded.write(to: waveFile, options: [.atomic])
-            }
-            return (pcmURL, waveOut)
-        }
-        let wave = await extractWaveform(for: url, duration: duration, bins: bins, decodedInfo: nil, cacheFile: waveFile)
-        return (nil, wave)
-    }
-
-    /// 后台生成 720p 全关键帧代理（H.264 All-Intra，保留真实帧 PTS 与旋转信息），用于零延迟正拖/倒拖。
+    /// 后台生成 720p 全关键帧代理（H.264 All-Intra，遵守交互/低电量/发热三门控，按源文件指纹命名）。
     nonisolated static func generateAllIntraProxy(
         for url: URL,
         decodedInfo: SCMediaInfo?,
@@ -857,17 +665,18 @@ actor MediaEngine {
     ) async -> URL? {
         let fm = FileManager.default
         try? fm.createDirectory(at: cacheDir, withIntermediateDirectories: true)
-        let proxyURL = cacheDir.appendingPathComponent("proxy_720p_allintra.mp4")
+        let fp = sourceFingerprint(for: url)
+        let proxyURL = proxyURL(in: cacheDir, fingerprint: fp)
         let existingSize = (try? fm.attributesOfItem(atPath: proxyURL.path)[.size] as? NSNumber)?.int64Value ?? 0
         if existingSize > 1024 {
             return proxyURL
         }
 
-        if Task.isCancelled || InteractionGate.shared.isExportActive {
+        if !canRunBackgroundMediaWork() {
             return nil
         }
 
-        let tmpURL = cacheDir.appendingPathComponent("tmp_proxy_\(UUID().uuidString).mp4")
+        let tmpURL = cacheDir.appendingPathComponent("tmp_proxy_\(fp)_\(UUID().uuidString).mp4")
         try? fm.removeItem(at: tmpURL)
 
         let success: Bool
@@ -890,6 +699,14 @@ actor MediaEngine {
             try? fm.removeItem(at: tmpURL)
             return nil
         }
+    }
+
+    nonisolated private static func canRunBackgroundMediaWork() -> Bool {
+        guard !Task.isCancelled else { return false }
+        guard !InteractionGate.shared.isExportActive else { return false }
+        guard !ProcessInfo.processInfo.isLowPowerModeEnabled else { return false }
+        let thermal = ProcessInfo.processInfo.thermalState
+        return thermal != .serious && thermal != .critical
     }
 
     private nonisolated static func evenSize(width: CGFloat, height: CGFloat, maxEdge: CGFloat = 720) -> (Int, Int) {
@@ -959,12 +776,19 @@ actor MediaEngine {
         var frameCount = 0
         var cancelled = false
         while reader.status == .reading {
-            if Task.isCancelled || InteractionGate.shared.isExportActive {
+            if !canRunBackgroundMediaWork() {
                 cancelled = true
                 break
             }
+            if InteractionGate.shared.isUserInteracting {
+                await InteractionGate.shared.waitIfUserInteracting()
+                if !canRunBackgroundMediaWork() {
+                    cancelled = true
+                    break
+                }
+            }
             while !writerInput.isReadyForMoreMediaData {
-                if Task.isCancelled || InteractionGate.shared.isExportActive {
+                if !canRunBackgroundMediaWork() {
                     cancelled = true
                     break
                 }
@@ -1012,6 +836,12 @@ actor MediaEngine {
         ]
         let writerInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
         writerInput.expectsMediaDataInRealTime = false
+        switch info.rotation {
+        case 90: writerInput.transform = CGAffineTransform(rotationAngle: .pi / 2)
+        case 180: writerInput.transform = CGAffineTransform(rotationAngle: .pi)
+        case 270: writerInput.transform = CGAffineTransform(rotationAngle: -.pi / 2)
+        default: break
+        }
         guard writer.canAdd(writerInput) else { return false }
         writer.add(writerInput)
 
@@ -1032,12 +862,19 @@ actor MediaEngine {
         var appended = 0
 
         for idx in 0..<totalFrames {
-            if Task.isCancelled || InteractionGate.shared.isExportActive {
+            if !canRunBackgroundMediaWork() {
                 cancelled = true
                 break
             }
+            if InteractionGate.shared.isUserInteracting {
+                await InteractionGate.shared.waitIfUserInteracting()
+                if !canRunBackgroundMediaWork() {
+                    cancelled = true
+                    break
+                }
+            }
             while !writerInput.isReadyForMoreMediaData {
-                if Task.isCancelled || InteractionGate.shared.isExportActive {
+                if !canRunBackgroundMediaWork() {
                     cancelled = true
                     break
                 }
@@ -1201,8 +1038,10 @@ actor MediaEngine {
         return Self.finalizeWaveform(sumAbs: sumAbs, counts: counts, safeBins: safeBins, cacheFile: cacheFile)
     }
 
-    private final class WaveformCancelFlag: @unchecked Sendable {
-        var isCancelled: Bool { Task.isCancelled }
+
+    nonisolated static func waveformPreview(for url: URL, duration: Double, bins: Int) -> [Float]? {
+        guard duration > 60, bins > 0, !Task.isCancelled else { return nil }
+        return extractWaveformViaC(url: url, duration: duration, bins: bins, cacheFile: nil)
     }
 
     private nonisolated static func extractWaveformViaC(
@@ -1215,7 +1054,7 @@ actor MediaEngine {
         var out = Array(repeating: Float(0.3), count: bins)
         let ok = out.withUnsafeMutableBufferPointer { buf -> Bool in
             guard let base = buf.baseAddress else { return false }
-            return SCExtractWaveform(url.path, duration, Int32(bins), base, nil, nil)
+            return SCExtractWaveform(url.path, duration, Int32(bins), base, { _ in Task.isCancelled }, nil)
         }
         guard ok, !Task.isCancelled else { return nil }
         if let cacheFile, let encoded = try? JSONEncoder().encode(out) {
@@ -1910,7 +1749,7 @@ actor MediaEngine {
         throw MediaEngineError.exportFailed(lastErrorMsg)
     }
 
-    /// Use AVFoundation edit lists to preserve AAC priming and video decode timestamps.
+    /// 分层无损归并拼接（每批最多 24 个分片，全程保留 MP4 Edit List / AAC priming / 帧时间戳精度，避免 >32 分片丢失 elst 与多文件句柄耗尽）
     nonisolated static func stitchChunks(
         chunkURLs: [URL],
         outputURL: URL,
@@ -1918,6 +1757,7 @@ actor MediaEngine {
         decodedSource: Bool = false,
         progressHandler: @escaping @Sendable (Double) -> Void
     ) async throws {
+        _ = decodedSource
         guard !chunkURLs.isEmpty else {
             throw MediaEngineError.noKeptClips
         }
@@ -1926,7 +1766,8 @@ actor MediaEngine {
         }
 
         let fm = FileManager.default
-        try? fm.createDirectory(at: outputURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let workDir = outputURL.deletingLastPathComponent()
+        try? fm.createDirectory(at: workDir, withIntermediateDirectories: true)
 
         if chunkURLs.count == 1 {
             try? fm.removeItem(at: outputURL)
@@ -1939,20 +1780,80 @@ actor MediaEngine {
             return
         }
 
-        // Limit the number of concurrently open native assets for large checkpoint jobs.
-        let sequential = !decodedSource && chunkURLs.count > 32
-        if sequential {
-            do {
-                try await stitchChunksSequentialRemux(
-                    chunkURLs: chunkURLs, outputURL: outputURL,
-                    sessionBox: sessionBox, progressHandler: progressHandler
-                )
-                return
-            } catch {
-                if sessionBox.isCancelled || Task.isCancelled { throw MediaEngineError.exportCancelled }
+        let maxBatchSize = 24
+        if chunkURLs.count <= maxBatchSize {
+            try await stitchBatchWithComposition(
+                chunkURLs: chunkURLs,
+                outputURL: outputURL,
+                sessionBox: sessionBox,
+                progressHandler: progressHandler
+            )
+            return
+        }
+
+        // 分层批处理归并：每轮每批最多打开 24 个分片，中间产物使用 tmp_stitch_batch_* 并在完成后立即清理
+        var currentLevel = chunkURLs
+        var tempBatches: [URL] = []
+        defer {
+            for temp in tempBatches {
+                try? fm.removeItem(at: temp)
             }
         }
 
+        let totalExpectedBatches = max(1, Int(ceil(Double(chunkURLs.count) / Double(maxBatchSize))) + 1)
+        var completedBatches = 0
+
+        while currentLevel.count > maxBatchSize {
+            var nextLevel: [URL] = []
+            var start = 0
+            while start < currentLevel.count {
+                if sessionBox.isCancelled || Task.isCancelled {
+                    throw MediaEngineError.exportCancelled
+                }
+                let end = min(currentLevel.count, start + maxBatchSize)
+                let slice = Array(currentLevel[start..<end])
+                if slice.count == 1 {
+                    nextLevel.append(slice[0])
+                    start = end
+                    continue
+                }
+                let batchOut = workDir.appendingPathComponent("tmp_stitch_batch_\(completedBatches)_\(UUID().uuidString).mp4")
+                tempBatches.append(batchOut)
+                let baseProg = Double(completedBatches) / Double(totalExpectedBatches)
+                let spanProg = 1.0 / Double(totalExpectedBatches)
+                try await stitchBatchWithComposition(
+                    chunkURLs: slice,
+                    outputURL: batchOut,
+                    sessionBox: sessionBox
+                ) { p in
+                    progressHandler(min(0.99, baseProg + p * spanProg))
+                }
+                nextLevel.append(batchOut)
+                completedBatches += 1
+                start = end
+            }
+            currentLevel = nextLevel
+        }
+
+        let baseProg = Double(completedBatches) / Double(max(1, completedBatches + 1))
+        let spanProg = 1.0 - baseProg
+        try await stitchBatchWithComposition(
+            chunkURLs: currentLevel,
+            outputURL: outputURL,
+            sessionBox: sessionBox
+        ) { p in
+            progressHandler(min(1.0, baseProg + p * spanProg))
+        }
+        progressHandler(1.0)
+    }
+
+    nonisolated private static func stitchBatchWithComposition(
+        chunkURLs: [URL],
+        outputURL: URL,
+        sessionBox: ActiveExportSessionBox,
+        progressHandler: @escaping @Sendable (Double) -> Void
+    ) async throws {
+        let fm = FileManager.default
         let composition = AVMutableComposition()
         let compVideo = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)
         let compAudio = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
@@ -2001,422 +1902,59 @@ actor MediaEngine {
         if !hasVideo, let compVideo { composition.removeTrack(compVideo) }
         if !hasAudio, let compAudio { composition.removeTrack(compAudio) }
 
-        let tmpURL = outputURL.deletingLastPathComponent()
-            .appendingPathComponent("tmp_stitch_\(UUID().uuidString).mp4")
-        try? fm.removeItem(at: tmpURL)
+        let presets = [AVAssetExportPresetPassthrough, AVAssetExportPresetHighestQuality]
+        var lastErrorMsg = L10n.t("error.unknown")
 
-        let preset = sequential ? AVAssetExportPresetHighestQuality : AVAssetExportPresetPassthrough
-        guard let session = AVAssetExportSession(asset: composition, presetName: preset) else {
-            throw MediaEngineError.exportSessionCreationFailed
-        }
-        session.outputURL = tmpURL
-        session.outputFileType = .mp4
-        // 严禁在多 GB 成品回退路径开启 moov 重排
-        session.shouldOptimizeForNetworkUse = false
-        sessionBox.set(session)
-
-        let progressTask = Task {
-            while !Task.isCancelled {
-                progressHandler(Double(session.progress))
-                try? await Task.sleep(nanoseconds: 80_000_000)
-            }
-        }
-
-        await session.export()
-        progressTask.cancel()
-        sessionBox.set(nil)
-
-        switch session.status {
-        case .completed:
-            try? fm.removeItem(at: outputURL)
-            try fm.moveItem(at: tmpURL, to: outputURL)
-            progressHandler(1.0)
-        case .cancelled:
-            try? fm.removeItem(at: tmpURL)
-            throw MediaEngineError.exportCancelled
-        default:
-            try? fm.removeItem(at: tmpURL)
+        for (idx, preset) in presets.enumerated() {
             if sessionBox.isCancelled || Task.isCancelled {
                 throw MediaEngineError.exportCancelled
             }
-            let msg = session.error?.localizedDescription ?? L10n.t("error.unknown")
-            throw MediaEngineError.exportFailed(msg)
-        }
-    }
-
-    private final class RemuxSession: @unchecked Sendable {
-        let writer: AVAssetWriter
-        let videoInput: AVAssetWriterInput?
-        let audioInput: AVAssetWriterInput?
-        var chunkBaseTime: CMTime = .zero
-        var lastVideoDTS: CMTime = .invalid
-        var lastAudioPTS: CMTime = .invalid
-
-        init(writer: AVAssetWriter, videoInput: AVAssetWriterInput?, audioInput: AVAssetWriterInput?) {
-            self.writer = writer
-            self.videoInput = videoInput
-            self.audioInput = audioInput
-        }
-
-        func cancel() {
-            writer.cancelWriting()
-        }
-
-        func waitUntilReady(_ input: AVAssetWriterInput, sessionBox: ActiveExportSessionBox) -> Bool {
-            let deadline = ContinuousClock.now.advanced(by: .seconds(10))
-            while !input.isReadyForMoreMediaData && writer.status == .writing && !sessionBox.isCancelled {
-                if ContinuousClock.now >= deadline { return false }
-                Thread.sleep(forTimeInterval: 0.002)
+            guard let session = AVAssetExportSession(asset: composition, presetName: preset),
+                  session.supportedFileTypes.contains(.mp4) else {
+                continue
             }
-            return writer.status == .writing && !sessionBox.isCancelled
-        }
 
-        func appendChunk(
-            asset: AVURLAsset,
-            vTrack: AVAssetTrack?,
-            aTrack: AVAssetTrack?,
-            sessionBox: ActiveExportSessionBox
-        ) -> Error? {
-            autoreleasepool {
-                guard let reader = try? AVAssetReader(asset: asset) else {
-                    return MediaEngineError.exportFailed(L10n.t("error.unknown"))
+            let tmpURL = outputURL.deletingLastPathComponent()
+                .appendingPathComponent("tmp_stitch_\(UUID().uuidString).mp4")
+            try? fm.removeItem(at: tmpURL)
+
+            session.outputURL = tmpURL
+            session.outputFileType = .mp4
+            session.shouldOptimizeForNetworkUse = false
+            sessionBox.set(session)
+
+            let progressTask = Task {
+                while !Task.isCancelled {
+                    progressHandler(Double(session.progress))
+                    try? await Task.sleep(nanoseconds: 80_000_000)
                 }
-
-                var vOutput: AVAssetReaderTrackOutput?
-                if videoInput != nil, let vTrack {
-                    let out = AVAssetReaderTrackOutput(track: vTrack, outputSettings: nil)
-                    out.alwaysCopiesSampleData = false
-                    if reader.canAdd(out) {
-                        reader.add(out)
-                        vOutput = out
-                    }
-                }
-
-                var aOutput: AVAssetReaderTrackOutput?
-                if audioInput != nil, let aTrack {
-                    let out = AVAssetReaderTrackOutput(track: aTrack, outputSettings: nil)
-                    out.alwaysCopiesSampleData = false
-                    if reader.canAdd(out) {
-                        reader.add(out)
-                        aOutput = out
-                    }
-                }
-
-                guard vOutput != nil || aOutput != nil else {
-                    return nil
-                }
-                guard reader.startReading() else {
-                    return reader.error ?? MediaEngineError.exportFailed(L10n.t("error.unknown"))
-                }
-                defer {
-                    reader.cancelReading()
-                }
-
-                var pendingVideo: CMSampleBuffer? = vOutput?.copyNextSampleBuffer()
-                var pendingAudio: CMSampleBuffer? = aOutput?.copyNextSampleBuffer()
-
-                var videoOffset = CMTime.zero
-                if let firstV = pendingVideo {
-                    let firstPTS = CMSampleBufferGetPresentationTimeStamp(firstV)
-                    let firstDTS = CMSampleBufferGetDecodeTimeStamp(firstV)
-                    let minStart = (firstDTS.isValid && firstDTS.isNumeric) ? firstDTS : firstPTS
-                    let base = lastVideoDTS.isValid
-                        ? CMTimeMaximum(chunkBaseTime, lastVideoDTS + CMTime(value: 1, timescale: 600))
-                        : chunkBaseTime
-                    videoOffset = base - minStart
-                }
-
-                var audioOffset = CMTime.zero
-                if let firstA = pendingAudio {
-                    let firstPTS = CMSampleBufferGetPresentationTimeStamp(firstA)
-                    let base = lastAudioPTS.isValid
-                        ? CMTimeMaximum(chunkBaseTime, lastAudioPTS + CMTime(value: 1, timescale: 48000))
-                        : chunkBaseTime
-                    audioOffset = base - firstPTS
-                }
-
-                var maxChunkEnd = chunkBaseTime
-
-                while pendingVideo != nil || pendingAudio != nil {
-                    if sessionBox.isCancelled || writer.status == .cancelled {
-                        return MediaEngineError.exportCancelled
-                    }
-                    if writer.status == .failed {
-                        return writer.error ?? MediaEngineError.exportFailed(L10n.t("error.unknown"))
-                    }
-
-                    let takeVideo: Bool
-                    if let pv = pendingVideo, let pa = pendingAudio {
-                        let vPTS = CMSampleBufferGetPresentationTimeStamp(pv) + videoOffset
-                        let aPTS = CMSampleBufferGetPresentationTimeStamp(pa) + audioOffset
-                        takeVideo = vPTS <= aPTS
-                    } else {
-                        takeVideo = (pendingVideo != nil)
-                    }
-
-                    if takeVideo, let sb = pendingVideo, let vIn = videoInput {
-                        if let shifted = MediaEngine.shiftSampleTiming(sb, offset: videoOffset) {
-                            let sPTS = CMSampleBufferGetPresentationTimeStamp(shifted)
-                            let sDTS = CMSampleBufferGetDecodeTimeStamp(shifted)
-                            let sDur = CMSampleBufferGetDuration(shifted)
-                            let orderTime = (sDTS.isValid && sDTS.isNumeric) ? sDTS : sPTS
-
-                            let isMonotonic = !lastVideoDTS.isValid || orderTime > lastVideoDTS
-                            if isMonotonic && sPTS.isValid && sPTS.isNumeric {
-                                guard waitUntilReady(vIn, sessionBox: sessionBox) else {
-                                    return sessionBox.isCancelled ? MediaEngineError.exportCancelled : (writer.error ?? MediaEngineError.exportFailed(L10n.t("error.unknown")))
-                                }
-                                if vIn.append(shifted) {
-                                    lastVideoDTS = orderTime
-                                    let end = sPTS + ((sDur.isValid && sDur.isNumeric && sDur.seconds > 0) ? sDur : .zero)
-                                    if end > maxChunkEnd { maxChunkEnd = end }
-                                } else if writer.status == .failed {
-                                    return writer.error ?? MediaEngineError.exportFailed(L10n.t("error.unknown"))
-                                }
-                            }
-                        }
-                        pendingVideo = vOutput?.copyNextSampleBuffer()
-                    } else if let sb = pendingAudio, let aIn = audioInput {
-                        if let shifted = MediaEngine.shiftSampleTiming(sb, offset: audioOffset) {
-                            let sPTS = CMSampleBufferGetPresentationTimeStamp(shifted)
-                            let sDur = CMSampleBufferGetDuration(shifted)
-
-                            let isMonotonic = !lastAudioPTS.isValid || sPTS > lastAudioPTS
-                            if isMonotonic && sPTS.isValid && sPTS.isNumeric {
-                                guard waitUntilReady(aIn, sessionBox: sessionBox) else {
-                                    return sessionBox.isCancelled ? MediaEngineError.exportCancelled : (writer.error ?? MediaEngineError.exportFailed(L10n.t("error.unknown")))
-                                }
-                                if aIn.append(shifted) {
-                                    lastAudioPTS = sPTS
-                                    let end = sPTS + ((sDur.isValid && sDur.isNumeric && sDur.seconds > 0) ? sDur : .zero)
-                                    if end > maxChunkEnd { maxChunkEnd = end }
-                                } else if writer.status == .failed {
-                                    return writer.error ?? MediaEngineError.exportFailed(L10n.t("error.unknown"))
-                                }
-                            }
-                        }
-                        pendingAudio = aOutput?.copyNextSampleBuffer()
-                    } else {
-                        break
-                    }
-                }
-
-                if reader.status == .failed {
-                    return reader.error ?? MediaEngineError.exportFailed(L10n.t("error.unknown"))
-                }
-
-                if maxChunkEnd > chunkBaseTime {
-                    chunkBaseTime = maxChunkEnd
-                }
-                return nil
             }
-        }
-    }
 
-    private final class SendableBox<T>: @unchecked Sendable {
-        let value: T
-        init(_ value: T) { self.value = value }
-    }
+            await session.export()
+            progressTask.cancel()
+            sessionBox.set(nil)
 
-    /// 顺序无损封装分片：每次仅打开 1 个分片文件，音视频按 PTS 交错写入，杜绝多文件同时打开与二次编码
-    nonisolated private static func stitchChunksSequentialRemux(
-        chunkURLs: [URL],
-        outputURL: URL,
-        sessionBox: ActiveExportSessionBox,
-        progressHandler: @escaping @Sendable (Double) -> Void
-    ) async throws {
-        var videoFormatHint: CMFormatDescription?
-        var videoTransform: CGAffineTransform = .identity
-        var audioFormatHint: CMFormatDescription?
-
-        for url in chunkURLs {
-            if sessionBox.isCancelled || Task.isCancelled {
+            switch session.status {
+            case .completed:
+                try? fm.removeItem(at: outputURL)
+                try fm.moveItem(at: tmpURL, to: outputURL)
+                progressHandler(1.0)
+                return
+            case .cancelled:
+                try? fm.removeItem(at: tmpURL)
                 throw MediaEngineError.exportCancelled
-            }
-            let asset = AVURLAsset(url: url)
-            if videoFormatHint == nil, let vTrack = try? await asset.loadTracks(withMediaType: .video).first {
-                if let descs = try? await vTrack.load(.formatDescriptions), let first = descs.first {
-                    videoFormatHint = first
+            default:
+                try? fm.removeItem(at: tmpURL)
+                if sessionBox.isCancelled || Task.isCancelled {
+                    throw MediaEngineError.exportCancelled
                 }
-                if let t = try? await vTrack.load(.preferredTransform) {
-                    videoTransform = t
-                }
-            }
-            if audioFormatHint == nil, let aTrack = try? await asset.loadTracks(withMediaType: .audio).first {
-                if let descs = try? await aTrack.load(.formatDescriptions), let first = descs.first {
-                    audioFormatHint = first
-                }
-            }
-            if videoFormatHint != nil && audioFormatHint != nil {
-                break
-            }
-        }
-
-        guard videoFormatHint != nil || audioFormatHint != nil else {
-            throw MediaEngineError.exportFailed(L10n.t("error.unknown"))
-        }
-
-        let fm = FileManager.default
-        let tmpURL = outputURL.deletingLastPathComponent()
-            .appendingPathComponent("tmp_remux_\(UUID().uuidString).mp4")
-        try? fm.removeItem(at: tmpURL)
-
-        let writer = try AVAssetWriter(outputURL: tmpURL, fileType: .mp4)
-        writer.shouldOptimizeForNetworkUse = false
-
-        var videoInput: AVAssetWriterInput?
-        if let vHint = videoFormatHint {
-            let input = AVAssetWriterInput(mediaType: .video, outputSettings: nil, sourceFormatHint: vHint)
-            input.transform = videoTransform
-            input.expectsMediaDataInRealTime = false
-            if writer.canAdd(input) {
-                writer.add(input)
-                videoInput = input
-            }
-        }
-
-        var audioInput: AVAssetWriterInput?
-        if let aHint = audioFormatHint {
-            let input = AVAssetWriterInput(mediaType: .audio, outputSettings: nil, sourceFormatHint: aHint)
-            input.expectsMediaDataInRealTime = false
-            if writer.canAdd(input) {
-                writer.add(input)
-                audioInput = input
-            }
-        }
-
-        guard videoInput != nil || audioInput != nil else {
-            throw MediaEngineError.exportSessionCreationFailed
-        }
-
-        guard writer.startWriting() else {
-            throw MediaEngineError.exportFailed(writer.error?.localizedDescription ?? L10n.t("error.unknown"))
-        }
-        writer.startSession(atSourceTime: .zero)
-
-        let remux = RemuxSession(writer: writer, videoInput: videoInput, audioInput: audioInput)
-        let queue = DispatchQueue(label: "com.speedcut.remux", qos: .userInitiated)
-        let totalChunks = Double(max(1, chunkURLs.count))
-
-        sessionBox.setCancelHandler {
-            remux.cancel()
-        }
-        defer {
-            sessionBox.setCancelHandler(nil)
-        }
-
-        for (i, url) in chunkURLs.enumerated() {
-            if sessionBox.isCancelled || Task.isCancelled || remux.writer.status == .cancelled {
-                remux.cancel()
-                try? FileManager.default.removeItem(at: tmpURL)
-                throw MediaEngineError.exportCancelled
-            }
-
-            let asset = AVURLAsset(url: url)
-            let vTrack = remux.videoInput != nil ? (try? await asset.loadTracks(withMediaType: .video).first) : nil
-            let aTrack = remux.audioInput != nil ? (try? await asset.loadTracks(withMediaType: .audio).first) : nil
-            let assetBox = SendableBox(asset)
-            let vTrackBox = SendableBox(vTrack)
-            let aTrackBox = SendableBox(aTrack)
-
-            let chunkError: Error? = await withCheckedContinuation { continuation in
-                queue.async {
-                    let err = remux.appendChunk(
-                        asset: assetBox.value,
-                        vTrack: vTrackBox.value,
-                        aTrack: aTrackBox.value,
-                        sessionBox: sessionBox
-                    )
-                    continuation.resume(returning: err)
-                }
-            }
-
-            if let chunkError {
-                remux.cancel()
-                try? FileManager.default.removeItem(at: tmpURL)
-                throw chunkError
-            }
-
-            progressHandler(Double(i + 1) / totalChunks)
-        }
-
-        if sessionBox.isCancelled || Task.isCancelled || remux.writer.status == .cancelled {
-            remux.cancel()
-            try? FileManager.default.removeItem(at: tmpURL)
-            throw MediaEngineError.exportCancelled
-        }
-
-        remux.videoInput?.markAsFinished()
-        remux.audioInput?.markAsFinished()
-
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            remux.writer.finishWriting {
-                let localFM = FileManager.default
-                if sessionBox.isCancelled || remux.writer.status == .cancelled {
-                    try? localFM.removeItem(at: tmpURL)
-                    continuation.resume(throwing: MediaEngineError.exportCancelled)
-                    return
-                }
-                if remux.writer.status == .completed {
-                    do {
-                        try? localFM.removeItem(at: outputURL)
-                        try localFM.moveItem(at: tmpURL, to: outputURL)
-                        progressHandler(1.0)
-                        continuation.resume(returning: ())
-                    } catch {
-                        try? localFM.removeItem(at: tmpURL)
-                        continuation.resume(throwing: error)
-                    }
-                } else {
-                    try? localFM.removeItem(at: tmpURL)
-                    let msg = remux.writer.error?.localizedDescription ?? L10n.t("error.unknown")
-                    continuation.resume(throwing: MediaEngineError.exportFailed(msg))
+                lastErrorMsg = session.error?.localizedDescription ?? L10n.t("error.unknown")
+                if idx == presets.count - 1 {
+                    throw MediaEngineError.exportFailed(lastErrorMsg)
                 }
             }
         }
-    }
-
-    nonisolated private static func shiftSampleTiming(_ sampleBuffer: CMSampleBuffer, offset: CMTime) -> CMSampleBuffer? {
-        var count: CMItemCount = 0
-        guard CMSampleBufferGetSampleTimingInfoArray(
-            sampleBuffer,
-            entryCount: 0,
-            arrayToFill: nil,
-            entriesNeededOut: &count
-        ) == noErr, count > 0 else {
-            return nil
-        }
-
-        var timingInfos = Array(repeating: CMSampleTimingInfo(), count: count)
-        guard CMSampleBufferGetSampleTimingInfoArray(
-            sampleBuffer,
-            entryCount: count,
-            arrayToFill: &timingInfos,
-            entriesNeededOut: &count
-        ) == noErr else {
-            return nil
-        }
-
-        for i in 0..<timingInfos.count {
-            if timingInfos[i].presentationTimeStamp.isValid && timingInfos[i].presentationTimeStamp.isNumeric {
-                timingInfos[i].presentationTimeStamp = timingInfos[i].presentationTimeStamp + offset
-            }
-            if timingInfos[i].decodeTimeStamp.isValid && timingInfos[i].decodeTimeStamp.isNumeric {
-                timingInfos[i].decodeTimeStamp = timingInfos[i].decodeTimeStamp + offset
-            }
-        }
-
-        var shifted: CMSampleBuffer?
-        guard CMSampleBufferCreateCopyWithNewTiming(
-            allocator: kCFAllocatorDefault,
-            sampleBuffer: sampleBuffer,
-            sampleTimingEntryCount: timingInfos.count,
-            sampleTimingArray: &timingInfos,
-            sampleBufferOut: &shifted
-        ) == noErr else {
-            return nil
-        }
-        return shifted
+        throw MediaEngineError.exportFailed(lastErrorMsg)
     }
 
     /// 将拼接完成的成品文件写入最终目标（系统相册或原文件夹）

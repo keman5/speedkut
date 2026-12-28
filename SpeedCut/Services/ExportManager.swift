@@ -146,10 +146,10 @@ final class ExportManager: ObservableObject {
 
     func attachStore(_ store: ProjectStore) {
         self.store = store
-        // 清理过期/超限的后台预导出缓存文件，避免占用过多磁盘空间
+        // 统一单遍清理过期/超限的预导出、PCM 与代理缓存文件，避免双遍扫描竞争与占满磁盘
         let cacheRoot = store.cacheDir
         Task.detached(priority: .background) {
-            PreExportCache.pruneExpired(in: cacheRoot)
+            MediaCacheManager.pruneExpired(in: cacheRoot)
         }
         // 应用启动恢复后，为已完成的历史导出任务与已完成项目补齐缺失的同名分割点 JSON
         backfillCompletedSplitPointsJSON()
@@ -946,13 +946,14 @@ enum PreExportCache {
         }
     }
 
-    /// 清理当前项目中已失效的分片缓存（被用户修改/删除的片段与残留临时文件）
+    /// 清理当前项目中已失效的分片缓存（跳过活跃 `tmp_` 临时文件，避免误删在途分片）
     static func pruneStale(in cacheDir: URL, validFileNames: Set<String>) {
         let fm = FileManager.default
         let dir = directory(in: cacheDir)
         guard let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return }
         for url in items {
             let name = url.lastPathComponent
+            if name.hasPrefix("tmp_") { continue }
             if !validFileNames.contains(name) {
                 try? fm.removeItem(at: url)
             }
@@ -1010,9 +1011,129 @@ enum PreExportCache {
     }
 }
 
+/// 统一媒体缓存配额管理器：单遍扫描 PreExport（3 天 TTL）、PCM/波形/720p 代理（7 天 TTL），
+/// 全局总容量上限 1.5 GB（LRU 淘汰，PCM/ready/wave 成组淘汰，跳过 10 分钟内的活跃 `tmp_` 文件）。
+enum MediaCacheManager {
+    private static let maxPreExportAgeSeconds: TimeInterval = 3 * 24 * 3600 // 3 天
+    private static let maxMediaAgeSeconds: TimeInterval = 7 * 24 * 3600 // 7 天
+    private static let activeTempGraceSeconds: TimeInterval = 600 // 10 分钟内创建的 tmp_ 视为潜在活跃
+    private static let maxGlobalBytes: Int64 = 1_500_000_000 // 1.5 GB
+
+    private struct CacheEntry {
+        let urls: [URL]
+        let modDate: Date
+        let size: Int64
+    }
+
+    static func pruneExpired(in cacheRootDir: URL) {
+        let fm = FileManager.default
+        guard let projectDirs = try? fm.contentsOfDirectory(
+            at: cacheRootDir,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+
+        let now = Date()
+        var entries: [CacheEntry] = []
+        var totalBytes: Int64 = 0
+
+        func removeFiles(_ urls: [URL]) {
+            for u in urls { try? fm.removeItem(at: u) }
+        }
+
+        for projDir in projectDirs {
+            var audioGroups: [String: (urls: [URL], latestMod: Date, totalSize: Int64)] = [:]
+            guard let topItems = try? fm.contentsOfDirectory(
+                at: projDir,
+                includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey, .isDirectoryKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+
+            for item in topItems {
+                let vals = try? item.resourceValues(forKeys: [.isDirectoryKey, .contentModificationDateKey, .fileSizeKey])
+                if vals?.isDirectory == true {
+                    if item.lastPathComponent == PreExportCache.folderName,
+                       let sub = try? fm.contentsOfDirectory(
+                           at: item,
+                           includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
+                           options: [.skipsHiddenFiles]
+                       ) {
+                        for file in sub {
+                            let fv = try? file.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+                            let mod = fv?.contentModificationDate ?? .distantPast
+                            let size = Int64(fv?.fileSize ?? 0)
+                            let name = file.lastPathComponent
+                            let age = now.timeIntervalSince(mod)
+                            if (name.hasPrefix("tmp_") && age > activeTempGraceSeconds) || (!name.hasPrefix("tmp_") && age > maxPreExportAgeSeconds) {
+                                try? fm.removeItem(at: file)
+                            } else {
+                                entries.append(CacheEntry(urls: [file], modDate: mod, size: size))
+                                totalBytes += size
+                            }
+                        }
+                    }
+                    continue
+                }
+
+                let name = item.lastPathComponent
+                let mod = vals?.contentModificationDate ?? .distantPast
+                let size = Int64(vals?.fileSize ?? 0)
+                let age = now.timeIntervalSince(mod)
+
+                if name.hasPrefix("tmp_") {
+                    if age > activeTempGraceSeconds {
+                        try? fm.removeItem(at: item)
+                    }
+                    continue
+                }
+
+                // 将同指纹的 audio_ / wave_ 视为原子缓存组，避免只删 .pcm 留下孤儿 .ready
+                if let groupKey = audioGroupKey(for: name) {
+                    var g = audioGroups[groupKey] ?? ([], mod, 0)
+                    g.urls.append(item)
+                    if mod > g.latestMod { g.latestMod = mod }
+                    g.totalSize += size
+                    audioGroups[groupKey] = g
+                } else if age > maxMediaAgeSeconds {
+                    try? fm.removeItem(at: item)
+                } else {
+                    entries.append(CacheEntry(urls: [item], modDate: mod, size: size))
+                    totalBytes += size
+                }
+            }
+
+            for (_, group) in audioGroups {
+                if now.timeIntervalSince(group.latestMod) > maxMediaAgeSeconds {
+                    removeFiles(group.urls)
+                } else {
+                    entries.append(CacheEntry(urls: group.urls, modDate: group.latestMod, size: group.totalSize))
+                    totalBytes += group.totalSize
+                }
+            }
+        }
+
+        if totalBytes > maxGlobalBytes {
+            let sorted = entries.sorted { $0.modDate < $1.modDate }
+            for entry in sorted {
+                if totalBytes <= maxGlobalBytes { break }
+                removeFiles(entry.urls)
+                totalBytes -= entry.size
+            }
+        }
+    }
+
+    private static func audioGroupKey(for fileName: String) -> String? {
+        guard fileName.hasPrefix("audio_") || fileName.hasPrefix("wave_") else { return nil }
+        let parts = fileName.split(separator: "_")
+        guard parts.count >= 3 else { return nil }
+        // fingerprint format: <mtime>_<size>
+        return "\(parts[1])_\(parts[2])"
+    }
+}
+
 /// 编辑期后台静默预导出调度器：
 /// - 仅在播放头后方安全区（>= 8s 之前）且用户静置 >= 2.2s 后启动单并发低优先级预导出
-/// - 用户一旦触摸滑轨、播放或发起导出，立即取消在途任务交还 100% 硬件编解码与 I/O 带宽
+/// - 用户一旦触摸滑轨、播放、编辑或发起正式导出，立即取消在途任务交还 100% 硬件编解码与 I/O 带宽
 /// - 低电量模式或设备发热（thermalState >= .serious）时自动休眠
 @MainActor
 final class PreExportCoordinator {
@@ -1022,7 +1143,22 @@ final class PreExportCoordinator {
     private var debounceWorkItem: DispatchWorkItem?
     private var workerTask: Task<Void, Never>?
     private var activeSessionBox: ActiveExportSessionBox?
+    private var exportObserverID: UUID?
     private var isTornDown = false
+
+    init() {
+        exportObserverID = InteractionGate.shared.addExportActivatedHandler { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.suspendForInteraction()
+            }
+        }
+    }
+
+    deinit {
+        if let id = exportObserverID {
+            InteractionGate.shared.removeExportActivatedHandler(id)
+        }
+    }
 
     func suspendForInteraction() {
         debounceWorkItem?.cancel()
@@ -1035,6 +1171,10 @@ final class PreExportCoordinator {
 
     func teardown() {
         isTornDown = true
+        if let id = exportObserverID {
+            InteractionGate.shared.removeExportActivatedHandler(id)
+            exportObserverID = nil
+        }
         suspendForInteraction()
     }
 
@@ -1047,8 +1187,8 @@ final class PreExportCoordinator {
         isPlaying: Bool
     ) {
         guard !isTornDown, let cacheDir else { return }
-        debounceWorkItem?.cancel()
-        debounceWorkItem = nil
+        // 新编辑到来时先立即取消在途预导出任务，防止并发竞争与误删 tmp_ 临时分片
+        suspendForInteraction()
 
         guard !isAnalyzingWave, !isPlaying else { return }
 
@@ -1057,7 +1197,7 @@ final class PreExportCoordinator {
         let stamp = PreExportCache.sourceStamp(for: sourceURL)
         let validNames = Set(allChunks.map { PreExportCache.fileName(stamp: stamp, chunk: $0) })
 
-        // 每次编辑后及时清理已经失效的旧分片缓存
+        // 清理已经失效的旧分片缓存（跳过 tmp_）
         Task.detached(priority: .utility) {
             PreExportCache.pruneStale(in: cacheDir, validFileNames: validNames)
         }

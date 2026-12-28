@@ -5,17 +5,6 @@ import SwiftUI
 struct SpeedCutApp: App {
     @StateObject private var languageManager = LanguageManager.shared
 
-    init() {
-        #if os(iOS)
-        DispatchQueue.global(qos: .userInitiated).async {
-            let session = AVAudioSession.sharedInstance()
-            try? session.setCategory(.playback, mode: .default)
-            try? session.setPreferredIOBufferDuration(0.005)
-            try? session.setActive(true)
-        }
-        #endif
-    }
-
     var body: some Scene {
         WindowGroup {
             RootTabView()

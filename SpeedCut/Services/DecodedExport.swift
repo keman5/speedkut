@@ -19,14 +19,36 @@ enum DecodedExport {
         let temporary = directory.appendingPathComponent(UUID().uuidString + ".mp4")
         defer { try? FileManager.default.removeItem(at: temporary) }
         let writer = try AVAssetWriter(url: temporary, fileType: .mp4)
+        let colorProps: [String: String] = info.isHD
+            ? [
+                AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
+                AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
+                AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2,
+            ]
+            : [
+                AVVideoColorPrimariesKey: AVVideoColorPrimaries_SMPTE_C,
+                AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
+                AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_601_4,
+            ]
         let video = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.h264,
             AVVideoWidthKey: width, AVVideoHeightKey: height,
+            AVVideoColorPropertiesKey: colorProps,
             AVVideoCompressionPropertiesKey: [
                 AVVideoAllowFrameReorderingKey: false,
                 AVVideoExpectedSourceFrameRateKey: Int(info.fps.rounded())
             ]
         ])
+        switch info.rotation {
+        case 90:
+            video.transform = CGAffineTransform(rotationAngle: .pi / 2)
+        case 180:
+            video.transform = CGAffineTransform(rotationAngle: .pi)
+        case 270:
+            video.transform = CGAffineTransform(rotationAngle: -.pi / 2)
+        default:
+            break
+        }
         // 直接使用 VideoToolbox 硬件编码器原生 NV12 + IOSurface，省去 CPU YUV→BGRA 与 GPU BGRA→NV12 双重转换
         let pixels = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: video, sourcePixelBufferAttributes: [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
@@ -49,7 +71,7 @@ enum DecodedExport {
         writer.startSession(atSourceTime: .zero)
         guard let pool = pixels.pixelBufferPool else { throw invalid }
 
-        let duration = clips.reduce(0) { $0 + $1.duration }
+        let duration = max(0.05, clips.reduce(0) { $0 + $1.duration })
         var cursor: Int64 = 0
         var lastWrite = ContinuousClock.now
         for (index, clip) in clips.enumerated() {

@@ -92,6 +92,21 @@ targets:
         LD_RUNPATH_SEARCH_PATHS:
           - "$(inherited)"
           - "@executable_path/../Frameworks"
+  SpeedCutMacTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: SpeedCutTests
+    dependencies:
+      - target: SpeedCutMac
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.speedcut.clipflow.mac.tests
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/SpeedCutMac.app/Contents/MacOS/SpeedCutMac"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGN_STYLE: Automatic
+        SUPPORTED_PLATFORMS: macosx
 schemes:
   SpeedCut:
     build:
@@ -101,3 +116,14 @@ schemes:
     build:
       targets:
         SpeedCutMac: all
+    test:
+      targets:
+        - SpeedCutMacTests
+  SpeedCutMacTests:
+    build:
+      targets:
+        SpeedCutMac: all
+        SpeedCutMacTests: all
+    test:
+      targets:
+        - SpeedCutMacTests

@@ -41,6 +41,7 @@ private struct EditorContentView: View {
     @State private var showExportTasks = false
     #if os(iOS)
     @State private var edgeBackOffset: CGFloat = 0
+    @State private var isClosingViaEdgeSwipe = false
     #endif
     #if os(macOS)
     @StateObject private var keyMonitor = MacKeyMonitor()
@@ -180,14 +181,21 @@ private struct EditorContentView: View {
                                 edgeBackOffset = max(0, dx)
                             },
                             onEnded: { dx, vx in
+                                guard !isClosingViaEdgeSwipe else { return }
                                 if dx > 85 || vx > 500 {
-                                    withAnimation(.easeOut(duration: 0.18)) {
+                                    isClosingViaEdgeSwipe = true
+                                    withAnimation(.easeOut(duration: 0.16)) {
                                         edgeBackOffset = geo.size.width
                                     }
                                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
                                         vm.restorePortraitOrientation()
                                         vm.teardown()
-                                        onClose()
+                                        // 禁用外层重复 slide-out 转场
+                                        var tx = Transaction()
+                                        tx.disablesAnimations = true
+                                        withTransaction(tx) {
+                                            onClose()
+                                        }
                                     }
                                 } else {
                                     withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
@@ -240,6 +248,9 @@ private struct EditorContentView: View {
         .sheet(isPresented: $showExportTasks) {
             ExportTasksSheet(manager: ExportManager.shared)
                 .environmentObject(languageManager)
+        }
+        .onDisappear {
+            vm.teardown()
         }
         #if os(macOS)
         .onAppear {

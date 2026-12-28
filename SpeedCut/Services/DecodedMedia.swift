@@ -69,6 +69,14 @@ final class VideoDecoder {
         )
     }
 
+    var displayWidth: Int {
+        (info.rotation == 90 || info.rotation == 270) ? Int(info.height) : Int(info.width)
+    }
+
+    var displayHeight: Int {
+        (info.rotation == 90 || info.rotation == 270) ? Int(info.width) : Int(info.height)
+    }
+
     func image(at seconds: Double, maxSize: CGFloat, fast: Bool = false) -> CGImage? {
         let scale = min(1, maxSize / CGFloat(max(info.width, info.height)))
         let width = max(1, Int(CGFloat(info.width) * scale))
@@ -77,9 +85,44 @@ final class VideoDecoder {
         guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
                                       bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: flags),
               let bytes = context.data,
-              read(at: seconds, into: bytes, width: width, height: height, stride: context.bytesPerRow, fast: fast)
+              read(at: seconds, into: bytes, width: width, height: height, stride: context.bytesPerRow, fast: fast),
+              let raw = context.makeImage()
         else { return nil }
-        return context.makeImage()
+        return Self.rotated(raw, degrees: Int(info.rotation))
+    }
+
+    private static func rotated(_ image: CGImage, degrees: Int) -> CGImage? {
+        let deg = ((degrees % 360) + 360) % 360
+        guard deg != 0 else { return image }
+        let srcW = image.width
+        let srcH = image.height
+        let dstW = (deg == 90 || deg == 270) ? srcH : srcW
+        let dstH = (deg == 90 || deg == 270) ? srcW : srcH
+        let flags = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        guard let ctx = CGContext(
+            data: nil,
+            width: dstW,
+            height: dstH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: flags
+        ) else { return image }
+        switch deg {
+        case 90:
+            ctx.translateBy(x: 0, y: CGFloat(dstH))
+            ctx.rotate(by: -.pi / 2)
+        case 180:
+            ctx.translateBy(x: CGFloat(dstW), y: CGFloat(dstH))
+            ctx.rotate(by: .pi)
+        case 270:
+            ctx.translateBy(x: CGFloat(dstW), y: 0)
+            ctx.rotate(by: .pi / 2)
+        default:
+            break
+        }
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: srcW, height: srcH))
+        return ctx.makeImage() ?? image
     }
 }
 
@@ -192,9 +235,13 @@ final class DecodedAudio: NSObject, AVAssetResourceLoaderDelegate {
             info.contentLength = length
             info.isByteRangeAccessSupported = true
             info.isEntireLengthAvailableOnDemand = true
-        } else if let data = request.dataRequest {
+        }
+        if let data = request.dataRequest {
             var offset = data.currentOffset
-            guard offset >= 0, offset <= length else { return false }
+            guard offset >= 0, offset <= length else {
+                if !request.isCancelled { request.finishLoading(with: CocoaError(.fileReadCorruptFile)) }
+                return true
+            }
             let end = data.requestsAllDataToEndOfResource ? length :
                 offset + min(length - offset, Int64(data.requestedLength))
             let headerSize = Int64(header.count)

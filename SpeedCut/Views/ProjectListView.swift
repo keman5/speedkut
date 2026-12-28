@@ -53,7 +53,6 @@ private enum AppTab: String, CaseIterable, Identifiable {
 struct RootTabView: View {
     @EnvironmentObject private var languageManager: LanguageManager
     @StateObject private var store = ProjectStore()
-    @ObservedObject private var exportManager = ExportManager.shared
     @State private var selectedTab: AppTab = .home
     @State private var editingProject: VideoProject?
     @State private var showTrashSheet = false
@@ -81,6 +80,8 @@ struct RootTabView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .opacity(isEditing ? 0 : 1)
+            .allowsHitTesting(!isEditing)
 
             if !isEditing {
                 LiquidGlassTabBar(selectedTab: $selectedTab)
@@ -90,9 +91,7 @@ struct RootTabView: View {
 
             if let project = editingProject {
                 EditorRootView(project: project, store: store) {
-                    withAnimation(.easeOut(duration: 0.18)) {
-                        editingProject = nil
-                    }
+                    editingProject = nil
                 }
                 .id(project.id)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -102,14 +101,14 @@ struct RootTabView: View {
         }
         .preferredColorScheme(.dark)
         .onAppear {
-            exportManager.attachStore(store)
+            ExportManager.shared.attachStore(store)
         }
         .sheet(isPresented: $showTrashSheet) {
             TrashSheetView(store: store)
                 .environmentObject(languageManager)
         }
         .sheet(isPresented: $showExportTasksSheet) {
-            ExportTasksSheet(manager: exportManager)
+            ExportTasksSheet(manager: ExportManager.shared)
                 .environmentObject(languageManager)
         }
     }
@@ -117,7 +116,6 @@ struct RootTabView: View {
 
 struct ProjectListView: View {
     @ObservedObject var store: ProjectStore
-    @ObservedObject private var exportManager = ExportManager.shared
     @Binding var editingProject: VideoProject?
     @Binding var showTrashSheet: Bool
     @Binding var showExportTasksSheet: Bool
@@ -263,7 +261,7 @@ struct ProjectListView: View {
             HStack(spacing: 10) {
                 sortMenu
 
-                ExportProgressEntryButton(manager: exportManager) {
+                ExportProgressEntryButton(manager: ExportManager.shared) {
                     showExportTasksSheet = true
                 }
 

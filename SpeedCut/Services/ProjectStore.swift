@@ -78,15 +78,26 @@ final class ProjectStore: ObservableObject {
             ascending: defaults.bool(forKey: Self.sortAscendingKey)
         )
         let docs = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let caches = fileManager.urls(for: .cachesDirectory, in: .userDomainMask).first!
         rootDir = docs.appendingPathComponent("ClipFlow", isDirectory: true)
         coversDir = rootDir.appendingPathComponent("Covers", isDirectory: true)
-        cacheDir = rootDir.appendingPathComponent("Cache", isDirectory: true)
+        // 大体积可重建缓存迁至 Library/Caches 并显式排除 iCloud 备份
+        cacheDir = caches
+            .appendingPathComponent("ClipFlow", isDirectory: true)
+            .appendingPathComponent("Cache", isDirectory: true)
         trashDir = rootDir.appendingPathComponent("Trash", isDirectory: true)
         indexURL = rootDir.appendingPathComponent("projects.json")
         trashIndexURL = rootDir.appendingPathComponent("trash.json")
         bookmarkURL = rootDir.appendingPathComponent("folder_bookmark.bin")
 
         ensureDirectories()
+        // 清理旧版本遗留在 Documents/ClipFlow/Cache 的备份污染目录
+        let legacyCacheDir = rootDir.appendingPathComponent("Cache", isDirectory: true)
+        if fileManager.fileExists(atPath: legacyCacheDir.path) {
+            Task.detached(priority: .background) {
+                try? FileManager.default.removeItem(at: legacyCacheDir)
+            }
+        }
         loadSavedIndex()
         loadTrashIndex()
         restoreFolderBookmark()
@@ -105,6 +116,10 @@ final class ProjectStore: ObservableObject {
         try? fileManager.createDirectory(at: coversDir, withIntermediateDirectories: true)
         try? fileManager.createDirectory(at: cacheDir, withIntermediateDirectories: true)
         try? fileManager.createDirectory(at: trashDir, withIntermediateDirectories: true)
+        var mutableCacheURL = cacheDir
+        var resourceValues = URLResourceValues()
+        resourceValues.isExcludedFromBackup = true
+        try? mutableCacheURL.setResourceValues(resourceValues)
     }
 
     private func loadSavedIndex() {
@@ -248,8 +263,34 @@ final class ProjectStore: ObservableObject {
             let modDate = metadata?.contentModificationDate ?? Date()
 
             if var existing = savedProjectsByFile[fileName] {
-                existing.fileSize = metadata?.fileSize
-                if let cover = existing.coverFileName {
+                let newSize = metadata?.fileSize
+                let sizeChanged = existing.fileSize != nil && newSize != nil && existing.fileSize != newSize
+                let mtimeChanged = existing.sourceModifiedAt.map { abs(modDate.timeIntervalSince($0)) > 1.5 } ?? false
+                let fileReplaced = sizeChanged || mtimeChanged
+                existing.fileSize = newSize
+                existing.sourceModifiedAt = modDate
+
+                if fileReplaced {
+                    // 同名视频已被替换：刷新时长、封面并清理旧缓存目录
+                    let newDur = await MediaEngine.shared.duration(for: fileURL)
+                    if newDur.isFinite, newDur > 0.3 {
+                        existing.duration = newDur
+                        existing.createdAt = modDate
+                        existing.updatedAt = modDate
+                        existing.clips = [
+                            ClipSegment(
+                                id: ClipSegment.newID(),
+                                srcStart: 0,
+                                srcEnd: newDur,
+                                markedDelete: false,
+                                tag: ""
+                            )
+                        ]
+                        try? fileManager.removeItem(at: projectCacheDir(for: existing))
+                        existing.coverFileName = await generateCoverFile(for: fileURL, projectID: existing.id, duration: newDur)
+                        savedProjectsByFile[fileName] = existing
+                    }
+                } else if let cover = existing.coverFileName {
                     let coverPath = coversDir.appendingPathComponent(cover).path
                     if !fileManager.fileExists(atPath: coverPath) {
                         existing.coverFileName = await generateCoverFile(for: fileURL, projectID: existing.id, duration: existing.duration)
@@ -293,6 +334,7 @@ final class ProjectStore: ObservableObject {
                 coverFileName: coverFileName,
                 duration: dur,
                 fileSize: metadata?.fileSize,
+                sourceModifiedAt: modDate,
                 createdAt: modDate,
                 updatedAt: modDate,
                 clips: [initialClip],

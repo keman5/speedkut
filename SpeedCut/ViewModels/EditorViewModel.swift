@@ -7,7 +7,6 @@ import UIKit
 import AppKit
 #endif
 
-#if os(iOS)
 /// 轻量弱引用桥接，避免 CADisplayLink 强持有 ViewModel 造成循环引用
 @MainActor
 private final class DisplayLinkProxy: NSObject {
@@ -17,7 +16,34 @@ private final class DisplayLinkProxy: NSObject {
         target?.onDisplayLinkTick(timestamp: link.timestamp)
     }
 }
-#endif
+
+/// 原速试听每隔几十毫秒跳到下一段。平滑画面与音频的时间差，避免反拖时画面随每段原声往前跑。
+struct ScrubFrameClock {
+    private var lastTarget: Double?
+    private var lastClip: Int?
+    private var offset = 0.0
+
+    mutating func frameTime(target: Double, clip: Int, audio: Double?) -> Double? {
+        defer {
+            lastTarget = target
+            lastClip = clip
+        }
+        guard let lastTarget, lastClip == clip else {
+            offset = 0
+            return target
+        }
+        let step = target - lastTarget
+        guard step != 0 else { return nil }
+        if step * offset < 0 || abs(step) > 0.25 { offset = 0 }
+        // 仅补偿同方向、最近三个刷新周期内的延迟，跨段、跳转时丢弃旧音频位置。
+        let lag = target - (audio ?? target)
+        let limit = min(0.25, 3 * abs(step))
+        let correction = lag * step > 0 && abs(lag) <= limit ? lag : 0
+        offset += (correction - offset) * 0.25
+        offset = max(-limit, min(limit, offset))
+        return target - offset
+    }
+}
 
 @MainActor
 final class EditorViewModel: ObservableObject {
@@ -49,8 +75,16 @@ final class EditorViewModel: ObservableObject {
     // 媒体状态
     let asset: AVURLAsset
     let decodedPreview: DecodedPreview?
-    private let scrubAudio = ScrubAudioEngine()
+    private let scrubAudio: ScrubAudioEngine
     private let seekChaser = SeekChaser()
+    var scrubPreviewLayer: CALayer {
+        #if os(macOS)
+        seekChaser.reversePreview.layer
+        #else
+        seekChaser.mobilePreview.layer
+        #endif
+    }
+    private var scrubFrameClock = ScrubFrameClock()
     @Published private(set) var isUsingProxy: Bool = false
     @Published var waveform: [Float] = []
     @Published var videoAspectRatio: CGFloat = 16.0 / 9.0
@@ -110,12 +144,8 @@ final class EditorViewModel: ObservableObject {
     @Published private(set) var redoStack: [HistorySnapshot] = []
 
     // VSync 帧循环与惯性（平时完全暂停，0 空闲开销）
-    #if os(iOS)
     private var displayLink: CADisplayLink?
     private let displayLinkProxy = DisplayLinkProxy()
-    #elseif os(macOS)
-    private var macFrameTimer: Timer?
-    #endif
     private var lastDisplayTimestamp: CFTimeInterval?
     private var inertiaVelocityPx: Double = 0 // 每 1/60s 参考帧的像素速度
     private var capturedCoastingVelocityPx: Double = 0
@@ -123,20 +153,21 @@ final class EditorViewModel: ObservableObject {
     private var flywheelDirection: Double = 0
     private var lastFastFlickTimestamp: CFAbsoluteTime = 0
     private var hasBumpedStageThisSwipe: Bool = false
-    private var isScrubbingActive: Bool = false {
-        didSet { updateDisplayLinkRunning() }
-    }
     private var isCoastingInertia: Bool = false {
         didSet { updateDisplayLinkRunning() }
     }
 
-    // 搓轨状态
+    // 搓轨与播放管线状态
     private var toastWorkItem: DispatchWorkItem?
     private var zoomHudWorkItem: DispatchWorkItem?
     private var settleWorkItem: DispatchWorkItem?
     private var exportTask: Task<Void, Never>?
-    private var scrubSeekDirection: Int = 0
-    private var inertiaSeekDirection: Int = 0
+    private var isTornDown: Bool = false
+    private var activePlaybackClipIndex: Int?
+    private var activePlaybackUsesScrubAudio: Bool = false
+    private var lastPlaybackDriftSeekTime: CFAbsoluteTime = 0
+    private var playbackClipEndWaitStart: CFAbsoluteTime?
+    private var scrubMediaReady: Bool = false
 
     // 震动反馈
     private let haptics = PlatformHaptics()
@@ -144,7 +175,7 @@ final class EditorViewModel: ObservableObject {
     private let preExport = PreExportCoordinator()
 
     var isLoadingVideo: Bool {
-        isAnalyzingWave
+        isAnalyzingWave && waveform.isEmpty
     }
 
     init(
@@ -160,6 +191,7 @@ final class EditorViewModel: ObservableObject {
     ) {
         self.project = project
         self.videoURL = videoURL
+        self.scrubAudio = ScrubAudioEngine(sourceURL: videoURL)
         self.sourceFolderURL = sourceFolderURL
         self.cacheDir = cacheDir
         self.persist = persist
@@ -201,11 +233,7 @@ final class EditorViewModel: ObservableObject {
     }
 
     deinit {
-        #if os(iOS)
         displayLink?.invalidate()
-        #elseif os(macOS)
-        macFrameTimer?.invalidate()
-        #endif
         exportTask?.cancel()
         loadWaveTask?.cancel()
         loadPCMTask?.cancel()
@@ -216,41 +244,24 @@ final class EditorViewModel: ObservableObject {
     // MARK: - VSync DisplayLink（在播放、搓轨或惯性滑行时激活）
 
     private func setupDisplayLink() {
-        #if os(iOS)
         displayLinkProxy.target = self
-        let link = CADisplayLink(target: displayLinkProxy, selector: #selector(DisplayLinkProxy.onFrame(_:)))
+        let selector = #selector(DisplayLinkProxy.onFrame(_:))
+        #if os(macOS)
+        guard let link = NSScreen.main?.displayLink(target: displayLinkProxy, selector: selector) else { return }
+        #else
+        let link = CADisplayLink(target: displayLinkProxy, selector: selector)
+        #endif
         link.isPaused = true
         link.add(to: .main, forMode: .common)
         displayLink = link
-        #endif
     }
 
     private func updateDisplayLinkRunning() {
-        let shouldRun = isPlaying || isCoastingInertia || isScrubbingActive
-        #if os(iOS)
+        let shouldRun = isPlaying || isCoastingInertia
         if displayLink?.isPaused == shouldRun {
-            if shouldRun {
-                lastDisplayTimestamp = nil
-            }
+            lastDisplayTimestamp = nil
             displayLink?.isPaused = !shouldRun
         }
-        #elseif os(macOS)
-        if shouldRun {
-            if macFrameTimer == nil {
-                lastDisplayTimestamp = nil
-                let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
-                    Task { @MainActor [weak self] in
-                        self?.onDisplayLinkTick(timestamp: CACurrentMediaTime())
-                    }
-                }
-                RunLoop.main.add(timer, forMode: .common)
-                macFrameTimer = timer
-            }
-        } else {
-            macFrameTimer?.invalidate()
-            macFrameTimer = nil
-        }
-        #endif
     }
 
     // MARK: - 媒体加载与生命周期
@@ -263,11 +274,13 @@ final class EditorViewModel: ObservableObject {
 
         loadAspectTask?.cancel()
         if let decodedInfo {
-            videoAspectRatio = CGFloat(decodedInfo.width) / CGFloat(decodedInfo.height)
+            let dispW = (decodedInfo.rotation == 90 || decodedInfo.rotation == 270) ? decodedInfo.height : decodedInfo.width
+            let dispH = (decodedInfo.rotation == 90 || decodedInfo.rotation == 270) ? decodedInfo.width : decodedInfo.height
+            videoAspectRatio = CGFloat(max(1, dispW)) / CGFloat(max(1, dispH))
         } else {
             loadAspectTask = Task { [weak self] in
                 let ratio = await MediaEngine.loadVideoAspectRatio(for: url)
-                guard !Task.isCancelled, let self else { return }
+                guard !Task.isCancelled, let self, !self.isTornDown else { return }
                 self.videoAspectRatio = ratio
             }
         }
@@ -277,36 +290,57 @@ final class EditorViewModel: ObservableObject {
         loadPCMTask?.cancel()
         loadProxyTask?.cancel()
 
-        // 0. 命中完整缓存：0ms 立即就绪
-        if let cached = MediaEngine.loadCachedPCMAndWaveform(cacheDir: cache, bins: waveBins) {
-            waveform = cached.waveform
-            scrubAudio.load(pcmURL: cached.pcmURL)
-            player.isMuted = scrubAudio.hasAudibleSamples
-            isAnalyzingWave = false
-            schedulePreExport()
-            if let cache {
-                startBackgroundProxyGeneration(url: url, decodedInfo: decodedInfo, cacheDir: cache)
-            }
-            return
-        }
-
-        // 先尝试显示已缓存的波形
-        if let cachedWave = MediaEngine.loadCachedWaveform(cacheDir: cache, bins: waveBins) {
-            waveform = cachedWave
-            isAnalyzingWave = false
-        }
-
-        // 准备可实时边解边写的 mmap PCM 共享内存文件（10 分钟仅 ~115MB 虚拟映射）
         let sampleCount = max(2, Int((duration * ScrubAudioEngine.sampleRate).rounded(.up)) + 48_000)
-        let pcmURL = cache?.appendingPathComponent(MediaEngine.pcmFileName)
-        let waveFile = cache?.appendingPathComponent("wave_\(waveBins).json")
-        let readyURL = cache.map { MediaEngine.pcmReadyMarkerURL(in: $0) }
 
-        if let decodedInfo {
-            // 非原生格式（MKV/TS/AV1 等）：
-            // Phase A：立即跑稀疏锚点 C 波形（~1-2s），避免用户长时间等待全片解码才看到波形
-            if waveform.isEmpty {
-                loadWaveTask = Task.detached(priority: .userInitiated) { [weak self] in
+        loadWaveTask = Task.detached(priority: .utility) { [weak self] in
+            let fp = MediaEngine.sourceFingerprint(for: url)
+            if let cache {
+                try? FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+                MediaEngine.pruneStaleProjectCache(in: cache, keepFingerprint: fp)
+            }
+
+            // 命中缓存时按需加载，避免打开长视频就预读整条音轨。
+            if let cached = MediaEngine.loadCachedPCMAndWaveform(cacheDir: cache, sourceURL: url, bins: waveBins),
+               let mapped = MappedPCMFile(url: cached.pcmURL),
+               let context = PCMStreamContext(mapped: mapped, initialValidSamples: mapped.samples.count) {
+                guard !Task.isCancelled else { return }
+                await MainActor.run { [weak self] in
+                    guard let self, !self.isTornDown, !Task.isCancelled else { return }
+                    self.waveform = cached.waveform
+                    self.scrubMediaReady = self.scrubAudio.load(context: context)
+                    self.isAnalyzingWave = false
+                    self.schedulePreExport()
+                    if self.scrubMediaReady, let cache {
+                        self.startBackgroundProxyGeneration(url: url, decodedInfo: decodedInfo, cacheDir: cache)
+                    }
+                }
+                return
+            }
+
+            let cachedWave = MediaEngine.loadCachedWaveform(cacheDir: cache, sourceURL: url, bins: waveBins)
+            if let cachedWave {
+                await MainActor.run { [weak self] in
+                    guard let self, !self.isTornDown, !Task.isCancelled else { return }
+                    self.waveform = cachedWave
+                    self.isAnalyzingWave = false
+                }
+            } else if decodedInfo == nil,
+                      let preview = MediaEngine.waveformPreview(for: url, duration: duration, bins: waveBins) {
+                // 先显示稀疏采样。完整波形就绪后才能用于智能标删和持久化。
+                await MainActor.run { [weak self] in
+                    guard let self, !self.isTornDown, !Task.isCancelled else { return }
+                    self.waveform = preview
+                }
+            }
+            guard !Task.isCancelled else { return }
+
+            let pcmURL = cache.map { MediaEngine.pcmURL(in: $0, fingerprint: fp) }
+            let waveFile = cache.map { MediaEngine.waveURL(in: $0, fingerprint: fp, bins: waveBins) }
+            let readyURL = cache.map { MediaEngine.pcmReadyMarkerURL(in: $0, fingerprint: fp) }
+
+            if let decodedInfo {
+                // 非原生格式（MKV/TS/AV1 等）：Phase A 立即出波形，Phase B 流式写入 mmap PCM
+                if cachedWave == nil {
                     let wave = await MediaEngine.extractWaveform(
                         for: url,
                         duration: duration,
@@ -314,73 +348,88 @@ final class EditorViewModel: ObservableObject {
                         decodedInfo: decodedInfo,
                         cacheFile: waveFile
                     )
+                    guard !Task.isCancelled else { return }
                     await MainActor.run { [weak self] in
-                        guard let self, !Task.isCancelled else { return }
+                        guard let self, !self.isTornDown, !Task.isCancelled else { return }
                         self.waveform = wave
                         self.isAnalyzingWave = false
                         self.schedulePreExport()
                     }
                 }
-            }
 
-            // Phase B：后台流式写入 mmap PCM（每 ~0.5s 实时发布 validSamples），完成前播放走 AVPlayer 原声
-            if decodedInfo.hasAudio, let pcmURL, let readyURL,
-               let mapped = MappedPCMFile(createAt: pcmURL, sampleCount: sampleCount),
-               let state = scrubAudio.loadStreaming(mapped: mapped) {
-                let validPtr = state.validSampleCountPtr
-                loadPCMTask = Task.detached(priority: .utility) { [weak self] in
-                    // 强持有 mapped 直到 C 写入线程彻底返回，确保 teardown 时不会提前 munmap
+                guard !Task.isCancelled else { return }
+                if decodedInfo.hasAudio, let pcmURL, let readyURL,
+                   let mapped = MappedPCMFile(createAt: pcmURL, sampleCount: sampleCount, readyMarkerURL: readyURL),
+                   let context = PCMStreamContext(mapped: mapped, initialValidSamples: 0) {
+                    let attached = await MainActor.run { [weak self] () -> Bool in
+                        guard let self, !self.isTornDown, !Task.isCancelled else { return false }
+                        return self.scrubAudio.loadStreaming(context: context) != nil
+                    }
+                    guard attached, !Task.isCancelled else { return }
+
+                    // 强持有 context 直到 C 写入线程彻底返回，杜绝 UAF
                     let ok = await MediaEngine.streamDecodedPCM(
                         url: url,
-                        mapped: mapped,
-                        validSamplesPtr: validPtr,
-                        readyMarkerURL: readyURL
+                        context: context,
+                        readyMarkerURL: readyURL,
+                        fingerprint: fp
                     )
                     await MainActor.run { [weak self] in
-                        guard let self, !Task.isCancelled else { return }
+                        guard let self, !self.isTornDown, !Task.isCancelled else { return }
+                        self.scrubMediaReady = ok
                         if ok, let cache {
                             self.startBackgroundProxyGeneration(url: url, decodedInfo: decodedInfo, cacheDir: cache)
                         }
                     }
+                } else {
+                    await MainActor.run { [weak self] in
+                        guard let self, !self.isTornDown, !Task.isCancelled else { return }
+                        self.isAnalyzingWave = false
+                        self.scrubMediaReady = !decodedInfo.hasAudio
+                        if !decodedInfo.hasAudio, let cache {
+                            self.startBackgroundProxyGeneration(url: url, decodedInfo: decodedInfo, cacheDir: cache)
+                        }
+                    }
                 }
-            } else {
-                isAnalyzingWave = false
-                if let cache {
-                    startBackgroundProxyGeneration(url: url, decodedInfo: decodedInfo, cacheDir: cache)
-                }
+                return
             }
-            return
-        }
 
-        // 原生格式（MP4/MOV/hev1）：边流式写入 mmap PCM（零 write 系统调用，<50ms 即可出声）边累计波形
-        if let pcmURL,
-           let mapped = MappedPCMFile(createAt: pcmURL, sampleCount: sampleCount),
-           let state = scrubAudio.loadStreaming(mapped: mapped) {
-            let validPtr = state.validSampleCountPtr
-            loadWaveTask = Task.detached(priority: .userInitiated) { [weak self] in
-                // 强持有 mapped 直到 Swift/C 写入线程彻底退出，防止 teardown 后野指针写入
-                let (_, wave) = await MediaEngine.streamNativePCMAndWaveform(
+            // 原生格式（MP4/MOV/hev1）：后台创建 mmap PCM（先删旧 .ready），单遍流式写入 + 累计波形
+            await InteractionGate.shared.waitIfActive()
+            guard !Task.isCancelled else { return }
+            if let pcmURL,
+               let mapped = MappedPCMFile(createAt: pcmURL, sampleCount: sampleCount, readyMarkerURL: readyURL),
+               let context = PCMStreamContext(mapped: mapped, initialValidSamples: 0) {
+                let attached = await MainActor.run { [weak self] () -> Bool in
+                    guard let self, !self.isTornDown, !Task.isCancelled else { return false }
+                    return self.scrubAudio.loadStreaming(context: context) != nil
+                }
+                guard !Task.isCancelled else { return }
+
+                // 强持有 context 直到 Swift/C 写入线程彻底退出，防止 teardown 后野指针写入
+                let (completed, wave) = await MediaEngine.streamNativePCMAndWaveform(
                     for: url,
                     duration: duration,
                     bins: waveBins,
-                    mapped: mapped,
-                    validSamplesPtr: validPtr,
+                    context: context,
                     waveFile: waveFile,
-                    readyMarkerURL: readyURL
+                    readyMarkerURL: readyURL,
+                    fingerprint: fp
                 )
+                guard !Task.isCancelled else { return }
                 await MainActor.run { [weak self] in
-                    guard let self, !Task.isCancelled else { return }
+                    guard let self, !self.isTornDown, !Task.isCancelled else { return }
                     self.waveform = wave
                     self.isAnalyzingWave = false
+                    self.scrubMediaReady = completed && attached
                     self.schedulePreExport()
-                    if let cache {
+                    // 仅在 PCM 完整就绪时才生成无音轨 720p 代理，避免失败时永久静音
+                    if self.scrubMediaReady, let cache {
                         self.startBackgroundProxyGeneration(url: url, decodedInfo: decodedInfo, cacheDir: cache)
                     }
                 }
-            }
-        } else {
-            // 无缓存目录或 mmap 创建失败时兜底纯波形提取
-            loadWaveTask = Task.detached(priority: .userInitiated) { [weak self] in
+            } else {
+                // 无缓存目录或 mmap 创建失败时兜底纯波形提取（不切无音轨代理，保留 AVPlayer 原声）
                 let wave = await MediaEngine.extractWaveform(
                     for: url,
                     duration: duration,
@@ -388,14 +437,13 @@ final class EditorViewModel: ObservableObject {
                     decodedInfo: nil,
                     cacheFile: waveFile
                 )
+                guard !Task.isCancelled else { return }
                 await MainActor.run { [weak self] in
-                    guard let self, !Task.isCancelled else { return }
+                    guard let self, !self.isTornDown, !Task.isCancelled else { return }
                     self.waveform = wave
                     self.isAnalyzingWave = false
+                    self.scrubMediaReady = false
                     self.schedulePreExport()
-                    if let cache {
-                        self.startBackgroundProxyGeneration(url: url, decodedInfo: decodedInfo, cacheDir: cache)
-                    }
                 }
             }
         }
@@ -417,19 +465,21 @@ final class EditorViewModel: ObservableObject {
     }
 
     private func switchPlayerToProxy(_ proxyURL: URL) {
+        guard !isTornDown, scrubMediaReady else { return }
         let wasPlaying = isPlaying
-        let curSrc = (scrubAudio.isReady && wasPlaying)
+        let curSrc = (activePlaybackUsesScrubAudio && wasPlaying)
             ? scrubAudio.videoTimeSeconds
             : (currentResolution?.srcTime ?? 0)
+        // 若正在播放且未走 scrubAudio，不在中途强行切到无音轨代理以免中断原声
+        if wasPlaying && !activePlaybackUsesScrubAudio { return }
         let proxyItem = AVPlayerItem(url: proxyURL)
         proxyItem.preferredForwardBufferDuration = 1.0
         seekChaser.reset()
         player.pause()
-        player.isMuted = scrubAudio.hasSamples(at: curSrc)
+        player.isMuted = activePlaybackUsesScrubAudio || scrubAudio.hasSamples(at: curSrc)
         player.replaceCurrentItem(with: proxyItem)
         isUsingProxy = true
-        seekChaser.useExactTolerance = true
-        seekChaser.show(curSrc, exact: true)
+        seekChaser.show(curSrc)
         if wasPlaying {
             player.play()
         }
@@ -464,15 +514,12 @@ final class EditorViewModel: ObservableObject {
     }
 
     func teardown() {
+        guard !isTornDown else { return }
+        isTornDown = true
         flushPersist()
         preExport.teardown()
-        #if os(iOS)
         displayLink?.invalidate()
         displayLink = nil
-        #elseif os(macOS)
-        macFrameTimer?.invalidate()
-        macFrameTimer = nil
-        #endif
         settleWorkItem?.cancel()
         settleWorkItem = nil
         loadWaveTask?.cancel()
@@ -486,10 +533,11 @@ final class EditorViewModel: ObservableObject {
         exportTask?.cancel()
         exportTask = nil
         isPlaying = false
-        isScrubbingActive = false
         isCoastingInertia = false
+        activePlaybackClipIndex = nil
+        activePlaybackUsesScrubAudio = false
+        playbackClipEndWaitStart = nil
         markRangeAnchor = nil
-        inertiaSeekDirection = 0
         seekChaser.reset()
         scrubAudio.teardown()
         player.pause()
@@ -553,7 +601,8 @@ final class EditorViewModel: ObservableObject {
         var acc = 0.0
         for (i, clip) in clips.enumerated() {
             let dur = clip.duration
-            if clamped <= acc + dur || i == clips.count - 1 {
+            // 严格半开区间 [tlStart, tlEnd)，仅最后一段为闭区间含 total，避免切点回落到上一段
+            if clamped < acc + dur || i == clips.count - 1 {
                 let localOffset = max(0, min(dur, clamped - acc))
                 return TimelineResolution(
                     clip: clip,
@@ -680,23 +729,27 @@ final class EditorViewModel: ObservableObject {
         }
 
         isCoastingInertia = false
-        isScrubbingActive = false
         isPlaying = true
         if let res = currentResolution {
             let clip = clips[res.index]
             let useScrubAudio = scrubAudio.hasSamples(at: res.srcTime)
+            activePlaybackClipIndex = res.index
+            activePlaybackUsesScrubAudio = useScrubAudio
+            playbackClipEndWaitStart = nil
+            lastPlaybackDriftSeekTime = CFAbsoluteTimeGetCurrent()
             player.isMuted = useScrubAudio
             if useScrubAudio {
                 scrubAudio.startPlayback(from: res.srcTime, clipEnd: clip.srcEnd)
             } else {
                 scrubAudio.pause()
             }
-            showVideoFrame(at: res.srcTime, exact: true)
-            // 当 PCM 尚未覆盖播放头时始终启动 AVPlayer 播放原生声音，杜绝静音
+            showVideoFrame(at: res.srcTime)
             if !useScrubAudio || decodedPreview == nil || isUsingProxy {
                 player.play()
             }
         } else {
+            activePlaybackClipIndex = nil
+            activePlaybackUsesScrubAudio = false
             player.isMuted = false
             seekExactNow()
             player.play()
@@ -705,9 +758,10 @@ final class EditorViewModel: ObservableObject {
     }
 
     func pause() {
-        inertiaSeekDirection = 0
+        activePlaybackClipIndex = nil
+        activePlaybackUsesScrubAudio = false
+        playbackClipEndWaitStart = nil
         scrubAudio.pause()
-        isScrubbingActive = false
         if isPlaying {
             isPlaying = false
             player.pause()
@@ -721,31 +775,34 @@ final class EditorViewModel: ObservableObject {
         scrubAudio.stop()
         inertiaVelocityPx = 0
         isCoastingInertia = false
-        isScrubbingActive = false
-        scrubSeekDirection = 0
-        inertiaSeekDirection = 0
         currentTime = max(0, min(totalDuration, currentTime + delta))
         seekExactNow()
         if let srcSec = currentResolution?.srcTime {
-            scrubAudio.playSingleGrain(at: srcSec)
+            scrubAudio.setScrubTarget(seconds: srcSec)
         }
         haptics.light()
     }
 
-    /// 手指刚触碰轨道：若轨道正在惯性滑行，立即刹停滑行惯性与搓轨音频
+    /// 手指刚触碰轨道：先捕获惯性速度以支持连续快滑飞轮叠档，再刹停滑行惯性与搓轨音频
     @discardableResult
     func onTrackTouchDown() -> Bool {
+        scrubFrameClock = ScrubFrameClock()
         InteractionGate.shared.markActive()
         preExport.suspendForInteraction()
         settleWorkItem?.cancel()
         let wasSliding = isCoastingInertia || abs(inertiaVelocityPx) > 0.22
-        capturedCoastingVelocityPx = 0
+        let now = CFAbsoluteTimeGetCurrent()
+        if wasSliding {
+            capturedCoastingVelocityPx = inertiaVelocityPx
+        } else {
+            capturedCoastingVelocityPx = 0
+            if (now - lastFastFlickTimestamp) > 0.48 {
+                flywheelStage = 0
+                flywheelDirection = 0
+            }
+        }
         inertiaVelocityPx = 0
         isCoastingInertia = false
-        scrubSeekDirection = 0
-        inertiaSeekDirection = 0
-        flywheelStage = 0
-        flywheelDirection = 0
         if wasSliding {
             scrubAudio.pause()
         }
@@ -759,9 +816,6 @@ final class EditorViewModel: ObservableObject {
         capturedCoastingVelocityPx = 0
         inertiaVelocityPx = 0
         isCoastingInertia = false
-        isScrubbingActive = false
-        scrubSeekDirection = 0
-        inertiaSeekDirection = 0
         flywheelStage = 0
         flywheelDirection = 0
         requestExactSettleCoalesced()
@@ -775,14 +829,12 @@ final class EditorViewModel: ObservableObject {
         hasBumpedStageThisSwipe = false
 
         let dir: Double = initialDx >= 0 ? 1.0 : -1.0
-        scrubSeekDirection = initialDx < 0 ? 1 : (initialDx > 0 ? -1 : 0)
         if (capturedCoastingVelocityPx * dir) < 0 || (flywheelDirection != 0 && flywheelDirection != dir) {
             // 反向滑动：立即清空原有飞轮动量
             capturedCoastingVelocityPx = 0
             flywheelStage = 0
         }
         flywheelDirection = dir
-        isScrubbingActive = true
         if let srcSec = currentResolution?.srcTime {
             scrubAudio.setScrubTarget(seconds: srcSec)
         }
@@ -799,8 +851,6 @@ final class EditorViewModel: ObservableObject {
         if isPlaying { pause() }
         inertiaVelocityPx = 0
         isCoastingInertia = false
-        isScrubbingActive = true
-        inertiaSeekDirection = 0
 
         let stepDir: Double = deltaDx >= 0 ? 1.0 : -1.0
         if abs(deltaDx) >= 1.2 && flywheelDirection != 0 && stepDir != flywheelDirection {
@@ -828,26 +878,18 @@ final class EditorViewModel: ObservableObject {
             effectiveStepPx = carryPx + deltaDx * dragBoost
         }
 
-        if abs(effectiveStepPx) >= 3.0 {
-            scrubSeekDirection = effectiveStepPx < 0 ? 1 : -1
-        }
         currentTime = max(0, min(total, currentTime - (effectiveStepPx / max(1, trackW)) * total))
-        if let srcSec = currentResolution?.srcTime {
-            if scrubAudio.hasSamples(at: srcSec) {
-                scrubAudio.setScrubTarget(seconds: srcSec)
-            } else {
-                showVideoFrame(at: srcSec, exact: false)
-            }
+        if let resolution = currentResolution {
+            scrubAudio.setScrubTarget(seconds: resolution.srcTime)
+            showScrubFrame(resolution)
         }
         scheduleFingerHoldSettle()
     }
 
     func endScrub() {
         settleWorkItem?.cancel()
-        scrubSeekDirection = 0
         // 松手且无惯性滑行时，若音频主时钟已基本追上目标则直接落精确帧
         if !isCoastingInertia {
-            isScrubbingActive = false
             scrubAudio.pause()
             requestExactSettleCoalesced()
             schedulePreExport()
@@ -910,7 +952,6 @@ final class EditorViewModel: ObservableObject {
         }
 
         capturedCoastingVelocityPx = 0
-        isScrubbingActive = false
         isCoastingInertia = true
     }
 
@@ -925,10 +966,8 @@ final class EditorViewModel: ObservableObject {
         capturedCoastingVelocityPx = 0
         inertiaVelocityPx = 0
         isCoastingInertia = false
-        isScrubbingActive = false
-        scrubSeekDirection = 0
-        inertiaSeekDirection = 0
         flywheelStage = 0
+        flywheelDirection = 0
     }
 
     func setSkipMode(_ skip: Bool) {
@@ -947,12 +986,27 @@ final class EditorViewModel: ObservableObject {
         return nil
     }
 
-    /// 统一画面驱动：若已就绪 720p 全关键帧代理或原生 AVPlayer 则通过单在途 SeekChaser 追帧；否则走 FFmpeg 快速预览。
-    private func showVideoFrame(at srcSec: Double, exact: Bool) {
+    private func showScrubFrame(_ resolution: TimelineResolution) {
+        #if os(iOS)
+        // 触摸位置已经是最新请求，避免再叠加蓝牙输出和试听分段的延迟。
+        showVideoFrame(at: resolution.srcTime, scrubbingIn: resolution.clip)
+        #else
+        guard let time = scrubFrameClock.frameTime(
+            target: resolution.srcTime, clip: resolution.index, audio: scrubAudio.scrubTimeSeconds
+        ) else { return }
+        showVideoFrame(at: max(resolution.clip.srcStart, min(time, resolution.clip.srcEnd)), scrubbingIn: resolution.clip)
+        #endif
+    }
+
+    private func showVideoFrame(at srcSec: Double, scrubbingIn clip: ClipSegment? = nil) {
         if let preview = decodedPreview, !isUsingProxy {
-            preview.show(srcSec, fast: !exact)
+            preview.show(srcSec, fast: clip != nil)
         } else {
-            seekChaser.show(srcSec, exact: exact)
+            #if os(iOS)
+            seekChaser.show(srcSec, scrubbingIn: clip)
+            #else
+            seekChaser.show(srcSec, scrubbingIn: isUsingProxy ? nil : clip)
+            #endif
         }
     }
 
@@ -969,7 +1023,7 @@ final class EditorViewModel: ObservableObject {
         let tw = trackWidthPt
         let frames60 = dt * 60.0
 
-        // 1. 惯性滑行：更新目标时间并喂给音频主时钟，画面严格跟随音频播放头（含 outputLatency 补偿）
+        // 惯性滑行和手动拖动共用试听时钟。
         if !isPlaying && abs(inertiaVelocityPx) > 0.22 {
             InteractionGate.shared.markActive()
             let stepPx = inertiaVelocityPx * frames60
@@ -977,21 +1031,15 @@ final class EditorViewModel: ObservableObject {
             currentTime = nextTime
             let frictionPer60Hz = inertiaFrictionPer60Hz(for: flywheelStage)
             inertiaVelocityPx *= pow(frictionPer60Hz, frames60)
-            inertiaSeekDirection = inertiaVelocityPx < 0 ? 1 : -1
 
-            if let srcSec = currentResolution?.srcTime {
-                if scrubAudio.hasSamples(at: srcSec) {
-                    scrubAudio.setScrubTarget(seconds: srcSec)
-                    showVideoFrame(at: scrubAudio.videoTimeSeconds, exact: false)
-                } else {
-                    showVideoFrame(at: srcSec, exact: false)
-                }
+            if let res = currentResolution {
+                scrubAudio.setScrubTarget(seconds: res.srcTime)
+                showScrubFrame(res)
             }
 
             if (nextTime <= 0.0001 && inertiaVelocityPx > 0) || (nextTime >= total - 0.0001 && inertiaVelocityPx < 0) {
                 inertiaVelocityPx = 0
                 isCoastingInertia = false
-                inertiaSeekDirection = 0
                 flywheelStage = 0
                 scrubAudio.pause()
                 requestExactSettleCoalesced()
@@ -1000,95 +1048,133 @@ final class EditorViewModel: ObservableObject {
         } else if !isPlaying && isCoastingInertia {
             inertiaVelocityPx = 0
             isCoastingInertia = false
-            inertiaSeekDirection = 0
             flywheelStage = 0
             scrubAudio.pause()
             requestExactSettleCoalesced()
             return
         }
 
-        // 2. 手指拖轨期间：每帧读取音频主时钟真实播放头（减去 outputLatency）驱动画面
-        if !isPlaying && isScrubbingActive {
-            if let srcSec = currentResolution?.srcTime {
-                let displaySec = scrubAudio.hasSamples(at: srcSec) ? scrubAudio.videoTimeSeconds : srcSec
-                showVideoFrame(at: displaySec, exact: false)
-            }
+        // 3. 正常播放：锁定 activePlaybackClipIndex，杜绝 outputLatency 回写导致切点死循环与蓝牙提前截断
+        guard isPlaying, !clips.isEmpty else { return }
+        let clipIdx: Int
+        if let locked = activePlaybackClipIndex, locked >= 0, locked < clips.count {
+            clipIdx = locked
+        } else if let res = currentResolution {
+            clipIdx = res.index
+            activePlaybackClipIndex = clipIdx
+        } else {
             return
         }
+        let clip = clips[clipIdx]
+        let tlStart = timelineStart(forClipAt: clipIdx)
+        let tlEnd = tlStart + clip.duration
+        let nowWall = CFAbsoluteTimeGetCurrent()
 
-        // 3. 正常播放：仅在 PCM 已覆盖当前位置时由音频主时钟驱动，否则由 AVPlayer 原声正常播放，杜绝任何静音期
-        guard isPlaying, let res = currentResolution else { return }
-        let clip = clips[res.index]
-
-        if scrubAudio.hasSamples(at: res.srcTime) {
-            if !player.isMuted {
-                // 流式 PCM 刚追上播放头：无缝接管并静音 AVPlayer
-                player.isMuted = true
-                let ps = player.currentTime().seconds
-                let handoffSec = (ps.isFinite && ps >= clip.srcStart && ps <= clip.srcEnd) ? ps : res.srcTime
-                scrubAudio.startPlayback(from: handoffSec, clipEnd: clip.srcEnd)
+        if activePlaybackUsesScrubAudio {
+            if !scrubAudio.isEngineRunning {
+                // 紧急降级：音频引擎异常停止时立即恢复 AVPlayer 原声，杜绝永久静音
+                activePlaybackUsesScrubAudio = false
+                playbackClipEndWaitStart = nil
+                let fallbackSrc = min(clip.srcEnd, max(clip.srcStart, scrubAudio.videoTimeSeconds))
+                player.isMuted = false
+                seekChaser.show(fallbackSrc)
+                player.play()
+                return
             }
+
             scrubAudio.updatePlaybackClipEnd(clip.srcEnd)
             let audioSec = scrubAudio.videoTimeSeconds
             let clampedSrc = min(clip.srcEnd, max(clip.srcStart, audioSec))
-            currentTime = res.tlStart + (clampedSrc - clip.srcStart)
+            let newTl = tlStart + (clampedSrc - clip.srcStart)
+            clock.set(newTl)
 
             if let preview = decodedPreview, !isUsingProxy {
                 preview.show(clampedSrc, fast: false)
             } else {
-                let ps = player.currentTime().seconds
-                if !ps.isFinite || abs(ps - clampedSrc) > 0.12 {
-                    seekChaser.show(clampedSrc, exact: false)
-                }
+                synchronizeMutedVideo(to: clampedSrc, now: nowWall)
             }
 
-            if scrubAudio.playheadSeconds >= clip.srcEnd - 0.015 || currentTime >= res.tlEnd - 0.008 {
-                if let nextIdx = nextPlayableIndex(after: res.index) {
-                    let nextClip = clips[nextIdx]
-                    currentTime = timelineStart(forClipAt: nextIdx) + 0.001
-                    let nextCovered = scrubAudio.hasSamples(at: nextClip.srcStart)
-                    player.isMuted = nextCovered
-                    if nextCovered {
-                        scrubAudio.jumpPlayback(to: nextClip.srcStart, clipEnd: nextClip.srcEnd)
-                    } else {
-                        scrubAudio.pause()
-                    }
-                    showVideoFrame(at: nextClip.srcStart, exact: true)
-                    if !nextCovered || decodedPreview == nil || isUsingProxy {
-                        player.play()
-                    }
+            let heardEnd = audioSec >= clip.srcEnd - 0.012
+            let rawHeadAtEnd = scrubAudio.playheadSeconds >= clip.srcEnd - 0.004
+            var timedOutWaitingForTail = false
+            if rawHeadAtEnd {
+                if let waitStart = playbackClipEndWaitStart {
+                    timedOutWaitingForTail = (nowWall - waitStart) >= (scrubAudio.outputLatencySeconds + 0.05)
                 } else {
-                    pause()
-                    currentTime = total
+                    playbackClipEndWaitStart = nowWall
                 }
+            } else {
+                playbackClipEndWaitStart = nil
+            }
+
+            if heardEnd || timedOutWaitingForTail {
+                playbackClipEndWaitStart = nil
+                advancePlayback(after: clipIdx, total: total)
             }
         } else {
-            // PCM 尚未覆盖播放头或无音轨素材：保持 AVPlayer 原声播放
-            if player.isMuted {
-                player.isMuted = false
-                scrubAudio.pause()
-                player.play()
-            }
+            // 当前片段保持 AVPlayer 原声播放，绝不在片段中途硬切静音导致爆音
             let ps = player.currentTime().seconds
             if ps.isFinite && ps >= clip.srcStart - 0.05 && ps <= clip.srcEnd + 0.25 {
                 decodedPreview?.show(ps, fast: false)
-                currentTime = res.tlStart + min(clip.duration, max(0, ps - clip.srcStart))
+                clock.set(tlStart + min(clip.duration, max(0, ps - clip.srcStart)))
             } else {
-                currentTime = min(res.tlEnd, currentTime + dt)
+                clock.set(min(tlEnd, clock.currentTime + dt))
             }
 
-            if (ps.isFinite && ps >= clip.srcEnd - 0.03) || currentTime >= res.tlEnd - 0.005 {
-                if let nextIdx = nextPlayableIndex(after: res.index) {
-                    let nextClip = clips[nextIdx]
-                    currentTime = timelineStart(forClipAt: nextIdx) + 0.001
-                    if abs(nextClip.srcStart - clip.srcEnd) > 0.05 {
-                        seekExactNow()
-                    }
-                } else {
-                    pause()
-                    currentTime = total
-                }
+            if (ps.isFinite && ps >= clip.srcEnd - 0.03) || clock.currentTime >= tlEnd - 0.005 {
+                advancePlayback(after: clipIdx, total: total)
             }
+        }
+    }
+
+    /// PCM 主时钟持续播放。小偏差只微调静音视频的速度，避免反复跳帧。
+    private func synchronizeMutedVideo(to seconds: Double, now: CFAbsoluteTime) {
+        let drift = seconds - player.currentTime().seconds
+        if !drift.isFinite || abs(drift) > 0.22 {
+            if now - lastPlaybackDriftSeekTime > 0.40 {
+                lastPlaybackDriftSeekTime = now
+                seekChaser.show(seconds)
+            }
+            return
+        }
+        guard player.timeControlStatus == .playing else { return }
+        // 改变 AVPlayer 速率也会重新缓冲。进入与退出纠偏使用不同阈值，避免临界点反复变速。
+        if player.rate == 1 {
+            if abs(drift) > 0.070 { player.rate = drift > 0 ? 1.08 : 0.92 }
+        } else if (player.rate > 1 && drift <= 0.010) || (player.rate < 1 && drift >= -0.010) {
+            player.rate = 1
+        }
+    }
+
+    private func advancePlayback(after clipIdx: Int, total: Double) {
+        if let nextIdx = nextPlayableIndex(after: clipIdx) {
+            let nextClip = clips[nextIdx]
+            let prevClip = clips[clipIdx]
+            let nextStart = timelineStart(forClipAt: nextIdx)
+            activePlaybackClipIndex = nextIdx
+            playbackClipEndWaitStart = nil
+            lastPlaybackDriftSeekTime = CFAbsoluteTimeGetCurrent()
+            clock.set(nextStart)
+            syncActiveClipState()
+
+            let nextCovered = scrubAudio.hasSamples(at: nextClip.srcStart)
+            activePlaybackUsesScrubAudio = nextCovered
+            player.isMuted = nextCovered
+            if nextCovered {
+                scrubAudio.jumpPlayback(to: nextClip.srcStart, clipEnd: nextClip.srcEnd)
+            } else {
+                scrubAudio.pause()
+            }
+            // 仅在跳过已删片段（非连续切点）时才显式 seek 视频，避免连续切点产生画面卡顿
+            if abs(nextClip.srcStart - prevClip.srcEnd) > 0.05 {
+                showVideoFrame(at: nextClip.srcStart)
+            }
+            if !nextCovered || decodedPreview == nil || isUsingProxy {
+                player.play()
+            }
+        } else {
+            pause()
+            currentTime = total
         }
     }
 
@@ -1109,15 +1195,16 @@ final class EditorViewModel: ObservableObject {
     }
 
     private func requestExactSettleCoalesced() {
+        scrubFrameClock = ScrubFrameClock()
         guard let res = currentResolution else { return }
-        showVideoFrame(at: res.srcTime, exact: true)
+        showVideoFrame(at: res.srcTime)
     }
 
     /// 显式离散动作（±0.1s 微调、撤销/重做、片段跳转）：精确落帧并同步音频播放头
     private func seekExactNow() {
         guard let res = currentResolution else { return }
         scrubAudio.jumpTo(seconds: res.srcTime)
-        showVideoFrame(at: res.srcTime, exact: true)
+        showVideoFrame(at: res.srcTime)
     }
 
     // MARK: - 核心剪辑操作
@@ -1308,6 +1395,7 @@ final class EditorViewModel: ObservableObject {
     func endTrimBoundary() {
         isTrimmingBoundary = false
         schedulePersist()
+        schedulePreExport()
     }
 
     func toggleMarkDelete(at index: Int) {
@@ -1400,7 +1488,7 @@ final class EditorViewModel: ObservableObject {
     }
 
     func smartMarkWaste() {
-        guard !waveform.isEmpty else {
+        guard !isAnalyzingWave, !waveform.isEmpty else {
             toast(L10n.t("toast.wave.analyzing"))
             return
         }

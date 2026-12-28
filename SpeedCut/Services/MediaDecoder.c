@@ -1,20 +1,52 @@
 #include "MediaDecoder.h"
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
+#include <libavutil/display.h>
 #include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
 #include <math.h>
 #include <stdatomic.h>
-#include <stdatomic.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 uint64_t SCAtomicLoadU64(const SCAtomicU64 *a) {
-    return atomic_load_explicit((const _Atomic(uint64_t) *)&a->bits, memory_order_relaxed);
+    return atomic_load_explicit((const _Atomic(uint64_t) *)&a->bits, memory_order_acquire);
 }
 
 void SCAtomicStoreU64(SCAtomicU64 *a, uint64_t v) {
-    atomic_store_explicit((_Atomic(uint64_t) *)&a->bits, v, memory_order_relaxed);
+    atomic_store_explicit((_Atomic(uint64_t) *)&a->bits, v, memory_order_release);
+}
+
+SCScrubSharedState *SCScrubSharedStateCreate(void) {
+    return (SCScrubSharedState *)calloc(1, sizeof(SCScrubSharedState));
+}
+
+void SCScrubSharedStateDestroy(SCScrubSharedState *state) {
+    free(state);
+}
+
+SCAtomicU64 *SCScrubValidSampleCountPtr(SCScrubSharedState *state) {
+    return state ? &state->validSampleCount : NULL;
+}
+
+static int parseStreamRotation(const AVStream *stream) {
+    const AVPacketSideData *sd = av_packet_side_data_get(
+        stream->codecpar->coded_side_data,
+        stream->codecpar->nb_coded_side_data,
+        AV_PKT_DATA_DISPLAYMATRIX
+    );
+    if (!sd || sd->size < 9 * sizeof(int32_t)) return 0;
+    double angle = av_display_rotation_get((const int32_t *)sd->data);
+    if (!isfinite(angle)) return 0;
+    // FFmpeg returns counter-clockwise degrees; normalize to clockwise 0/90/180/270 for Apple CGAffineTransform.
+    int deg = (int)llround(-angle);
+    deg %= 360;
+    if (deg < 0) deg += 360;
+    if (deg >= 45 && deg < 135) return 90;
+    if (deg >= 135 && deg < 225) return 180;
+    if (deg >= 225 && deg < 315) return 270;
+    return 0;
 }
 
 struct SCDecoder {
@@ -28,12 +60,16 @@ struct SCDecoder {
     SwrContext *resample;
     double origin, position, fps;
     bool draining;
-    bool fastKeyValid;
-    double fastKeyPos;
     uint8_t *audio;
     int64_t audioStart;
     int audioFrames;
 };
+
+static bool isTransportFormat(const SCDecoder *d) {
+    return d->codec && d->codec->codec_type == AVMEDIA_TYPE_VIDEO &&
+           d->file && d->file->iformat && d->file->iformat->name &&
+           !strcmp(d->file->iformat->name, "mpegts");
+}
 
 void SCClose(SCDecoder *d) {
     if (!d) return;
@@ -62,11 +98,35 @@ SCDecoder *SCOpen(const char *path, bool audio, SCMediaInfo *info) {
     d->fps = av_q2d(av_guess_frame_rate(d->file, v, NULL));
     if (!isfinite(d->fps) || d->fps < 1 || d->fps > 240) d->fps = 30;
     double duration = d->file->duration / (double)AV_TIME_BASE;
-    if (duration <= 0) duration = v->duration * av_q2d(v->time_base);
+    if (!isfinite(duration) || duration <= 0) {
+        if (v->duration != AV_NOPTS_VALUE && v->duration > 0) {
+            duration = v->duration * av_q2d(v->time_base);
+        }
+    }
+    if ((!isfinite(duration) || duration <= 0) && sound >= 0) {
+        AVStream *a = d->file->streams[sound];
+        if (a->duration != AV_NOPTS_VALUE && a->duration > 0) {
+            duration = a->duration * av_q2d(a->time_base);
+        }
+    }
     int width = v->codecpar->width, height = v->codecpar->height;
     if (width < 1 || height < 1 || width > 16384 || height > 16384 ||
         !isfinite(duration) || duration <= 0 || duration > (double)(INT64_MAX / 192000)) goto fail;
-    if (info) *info = (SCMediaInfo){duration, d->fps, width, height, sound >= 0};
+    int rotation = parseStreamRotation(v);
+    bool isHD = width >= 1280 || height >= 720;
+    bool isFullRange = (v->codecpar->color_range == AVCOL_RANGE_JPEG);
+    if (info) {
+        *info = (SCMediaInfo){
+            .duration = duration,
+            .fps = d->fps,
+            .width = width,
+            .height = height,
+            .hasAudio = (sound >= 0),
+            .rotation = rotation,
+            .isHD = isHD,
+            .isFullRange = isFullRange
+        };
+    }
 
     d->origin = d->file->start_time == AV_NOPTS_VALUE ? 0 : d->file->start_time / (double)AV_TIME_BASE;
     d->stream = d->file->streams[audio ? sound : video];
@@ -93,10 +153,9 @@ fail:
 
 static bool seekTo(SCDecoder *d, double seconds) {
     // MPEG-TS seeks by packet timestamps, which can land after the required SPS/PPS.
-    bool transport = d->codec->codec_type == AVMEDIA_TYPE_VIDEO && !strcmp(d->file->iformat->name, "mpegts");
+    bool transport = isTransportFormat(d);
     if (transport) {
         seconds = fmax(0, seconds - 5);
-        if (seconds == 0 && d->position < 0 && !d->draining) return true;
     }
     int64_t pts = (int64_t)floor((seconds + d->origin) / av_q2d(d->stream->time_base));
     int result = transport && seconds == 0
@@ -162,65 +221,67 @@ static bool advanceVideoTo(SCDecoder *d, double seconds) {
     return true;
 }
 
-bool SCReadVideo(SCDecoder *d, double seconds, uint8_t *bgra, int width, int height, int stride) {
-    d->codec->skip_frame = AVDISCARD_DEFAULT;
-    d->fastKeyValid = false;
+static void configureSwsColorspace(struct SwsContext *scale, const AVFrame *f, bool dstFullRange) {
+    if (!scale || !f) return;
+    int cs = SWS_CS_ITU709;
+    switch (f->colorspace) {
+        case AVCOL_SPC_BT470BG:
+        case AVCOL_SPC_SMPTE170M:
+        case AVCOL_SPC_SMPTE240M:
+            cs = SWS_CS_ITU601;
+            break;
+        case AVCOL_SPC_BT2020_NCL:
+        case AVCOL_SPC_BT2020_CL:
+            cs = SWS_CS_BT2020;
+            break;
+        case AVCOL_SPC_BT709:
+            cs = SWS_CS_ITU709;
+            break;
+        default:
+            cs = (f->width >= 1280 || f->height >= 720) ? SWS_CS_ITU709 : SWS_CS_ITU601;
+            break;
+    }
+    const int *srcCoeffs = sws_getCoefficients(cs);
+    int dstCs = (f->width >= 1280 || f->height >= 720) ? SWS_CS_ITU709 : SWS_CS_ITU601;
+    const int *dstCoeffs = sws_getCoefficients(dstCs);
+    int srcRange = (f->color_range == AVCOL_RANGE_JPEG) ? 1 : 0;
+    int dstRange = dstFullRange ? 1 : 0;
+    sws_setColorspaceDetails(scale, srcCoeffs, srcRange, dstCoeffs, dstRange, 0, 1 << 16, 1 << 16);
+}
+
+// A scrub can stay inside one GOP for seconds. Decode the requested frame even
+// for a low-resolution preview and reuse the decoder's forward position.
+static bool readVideoBGRA(SCDecoder *d, double seconds, uint8_t *bgra, int width, int height,
+                          int stride, int scaleFlags) {
+    if (!d || !bgra || width < 1 || height < 1) return false;
     if (!advanceVideoTo(d, seconds)) return false;
     AVFrame *f = d->frame;
     d->scale = sws_getCachedContext(d->scale, f->width, f->height, f->format,
-                                    width, height, AV_PIX_FMT_BGRA, SWS_BILINEAR, NULL, NULL, NULL);
+                                    width, height, AV_PIX_FMT_BGRA, scaleFlags, NULL, NULL, NULL);
     if (!d->scale) return false;
+    configureSwsColorspace(d->scale, f, true);
     uint8_t *planes[] = {bgra, NULL, NULL, NULL};
     int strides[] = {stride, 0, 0, 0};
     return sws_scale(d->scale, (const uint8_t *const *)f->data, f->linesize,
                      0, f->height, planes, strides) == height;
+}
+
+bool SCReadVideo(SCDecoder *d, double seconds, uint8_t *bgra, int width, int height, int stride) {
+    return readVideoBGRA(d, seconds, bgra, width, height, stride, SWS_BILINEAR);
 }
 
 bool SCReadVideoFast(SCDecoder *d, double seconds, uint8_t *bgra, int width, int height, int stride) {
-    // 搓轨专用快速关键帧直出：开启 AVDISCARD_NONKEY 跳过全部 P/B 帧，仅解码单个关键帧，
-    // 若落在与当前已显示关键帧极其接近的同一 GOP 区间则直接复用当前帧，彻底消除软解卡顿。
-    double clamped = fmax(0, seconds);
-    int64_t pts = (int64_t)floor((clamped + d->origin) / av_q2d(d->stream->time_base));
-    if (av_seek_frame(d->file, d->stream->index, pts, AVSEEK_FLAG_BACKWARD) < 0) return false;
-
-    d->codec->skip_frame = AVDISCARD_NONKEY;
-    avcodec_flush_buffers(d->codec);
-    av_frame_unref(d->frame);
-    d->position = -1;
-    d->draining = false;
-
-    int status = nextFrame(d);
-    if (status < 0) {
-        // 部分流未正确标记 keyframe，安全回退到正常解码第一帧
-        d->codec->skip_frame = AVDISCARD_DEFAULT;
-        av_seek_frame(d->file, d->stream->index, pts, AVSEEK_FLAG_BACKWARD);
-        avcodec_flush_buffers(d->codec);
-        av_frame_unref(d->frame);
-        d->position = -1;
-        d->draining = false;
-        if (nextFrame(d) < 0) return false;
-    }
-
-    d->fastKeyValid = true;
-    d->fastKeyPos = d->position;
-    AVFrame *f = d->frame;
-    d->scale = sws_getCachedContext(d->scale, f->width, f->height, f->format,
-                                    width, height, AV_PIX_FMT_BGRA, SWS_FAST_BILINEAR, NULL, NULL, NULL);
-    if (!d->scale) return false;
-    uint8_t *planes[] = {bgra, NULL, NULL, NULL};
-    int strides[] = {stride, 0, 0, 0};
-    return sws_scale(d->scale, (const uint8_t *const *)f->data, f->linesize,
-                     0, f->height, planes, strides) == height;
+    return readVideoBGRA(d, seconds, bgra, width, height, stride, SWS_FAST_BILINEAR);
 }
 
 bool SCReadVideoNV12(SCDecoder *d, double seconds, uint8_t *yPlane, int yStride, uint8_t *uvPlane, int uvStride, int width, int height) {
-    d->codec->skip_frame = AVDISCARD_DEFAULT;
-    d->fastKeyValid = false;
+    if (!d || !yPlane || !uvPlane || width < 1 || height < 1) return false;
     if (!advanceVideoTo(d, seconds)) return false;
     AVFrame *f = d->frame;
     d->scale = sws_getCachedContext(d->scale, f->width, f->height, f->format,
-                                    width, height, AV_PIX_FMT_NV12, SWS_FAST_BILINEAR, NULL, NULL, NULL);
+                                    width, height, AV_PIX_FMT_NV12, SWS_BILINEAR, NULL, NULL, NULL);
     if (!d->scale) return false;
+    configureSwsColorspace(d->scale, f, false);
     uint8_t *planes[] = {yPlane, uvPlane, NULL, NULL};
     int strides[] = {yStride, uvStride, 0, 0};
     return sws_scale(d->scale, (const uint8_t *const *)f->data, f->linesize,
@@ -453,189 +514,6 @@ cancelled:
     return false;
 }
 
-bool SCExtractPCMToFile(const char *mediaPath, const char *pcmPath, double duration, int waveBins, float *outWaveBins) {
-    if (!mediaPath || !pcmPath || duration <= 0.05) return false;
-    SCDecoder *d = SCOpen(mediaPath, true, NULL);
-    if (!d) return false;
-
-    size_t tmpLen = strlen(pcmPath) + 16;
-    char *tmpPath = av_malloc(tmpLen);
-    if (!tmpPath) {
-        SCClose(d);
-        return false;
-    }
-    snprintf(tmpPath, tmpLen, "%s.tmp", pcmPath);
-
-    FILE *fp = fopen(tmpPath, "wb");
-    if (!fp) {
-        av_free(tmpPath);
-        SCClose(d);
-        return false;
-    }
-
-    int useBins = (waveBins > 0 && outWaveBins != NULL) ? waveBins : 0;
-    float *sumAbs = NULL;
-    int *counts = NULL;
-    if (useBins > 0) {
-        sumAbs = av_calloc((size_t)useBins, sizeof(float));
-        counts = av_calloc((size_t)useBins, sizeof(int));
-        if (!sumAbs || !counts) {
-            fclose(fp);
-            remove(tmpPath);
-            av_free(tmpPath);
-            av_free(sumAbs);
-            av_free(counts);
-            SCClose(d);
-            return false;
-        }
-    }
-
-    const int64_t targetSR = 48000;
-    const int64_t maxGapSamples = targetSR * 10; // 单次空隙补零上限 10 秒，防异常文件撑爆磁盘
-    const float zeroBuf[4096] = {0};
-    int64_t writtenSamples = 0;
-    float *outBuf = NULL;
-    int outCap = 0;
-    SwrContext *swr = NULL;
-    bool ok = true;
-
-    seekTo(d, 0.0);
-    while (nextFrame(d) == 0) {
-        AVFrame *f = d->frame;
-        if (!swr) {
-            AVChannelLayout mono = AV_CHANNEL_LAYOUT_MONO;
-            if (swr_alloc_set_opts2(&swr, &mono, AV_SAMPLE_FMT_FLT, (int)targetSR,
-                                    &f->ch_layout, f->format, f->sample_rate, 0, NULL) < 0 ||
-                swr_init(swr) < 0) {
-                ok = false;
-                break;
-            }
-        }
-
-        // PTS 对齐补静音（仅当音轨晚开始或中间出现明显空隙时）
-        if (isfinite(d->position) && d->position > 0) {
-            int64_t ptsSample = llround(d->position * (double)targetSR);
-            if (ptsSample > writtenSamples + 240) {
-                int64_t gap = ptsSample - writtenSamples;
-                if (gap > maxGapSamples) gap = maxGapSamples;
-                while (gap > 0) {
-                    int chunk = (int)(gap > 4096 ? 4096 : gap);
-                    if (fwrite(zeroBuf, sizeof(float), (size_t)chunk, fp) != (size_t)chunk) {
-                        ok = false;
-                        break;
-                    }
-                    writtenSamples += chunk;
-                    gap -= chunk;
-                }
-                if (!ok) break;
-            }
-        }
-
-        int needed = swr_get_out_samples(swr, f->nb_samples);
-        if (needed <= 0) continue;
-        if (needed > outCap) {
-            float *grown = av_realloc(outBuf, (size_t)needed * sizeof(float));
-            if (!grown) { ok = false; break; }
-            outBuf = grown;
-            outCap = needed;
-        }
-
-        uint8_t *outPlanes[1] = { (uint8_t *)outBuf };
-        int converted = swr_convert(swr, outPlanes, needed, (const uint8_t **)f->extended_data, f->nb_samples);
-        if (converted < 0) { ok = false; break; }
-        if (converted == 0) continue;
-
-        if (fwrite(outBuf, sizeof(float), (size_t)converted, fp) != (size_t)converted) {
-            ok = false;
-            break;
-        }
-
-        if (useBins > 0) {
-            int stride = converted > 256 ? converted / 64 : 1;
-            double baseSec = (double)writtenSamples / (double)targetSR;
-            double invDur = 1.0 / duration;
-            for (int i = 0; i < converted; i += stride) {
-                double t = baseSec + (double)i / (double)targetSR;
-                double ratio = t * invDur;
-                if (ratio < 0.0) ratio = 0.0;
-                if (ratio > 0.9999) ratio = 0.9999;
-                int b = (int)(ratio * (double)useBins);
-                if (b >= 0 && b < useBins) {
-                    sumAbs[b] += fabsf(outBuf[i]);
-                    counts[b] += 1;
-                }
-            }
-        }
-        writtenSamples += converted;
-    }
-
-    // 冲刷 swr 尾部残留样本
-    if (ok && swr) {
-        int tailCap = swr_get_out_samples(swr, 0);
-        if (tailCap > 0) {
-            if (tailCap > outCap) {
-                float *grown = av_realloc(outBuf, (size_t)tailCap * sizeof(float));
-                if (grown) { outBuf = grown; outCap = tailCap; }
-            }
-            if (outBuf && outCap >= tailCap) {
-                uint8_t *outPlanes[1] = { (uint8_t *)outBuf };
-                int converted = swr_convert(swr, outPlanes, tailCap, NULL, 0);
-                if (converted > 0) {
-                    if (fwrite(outBuf, sizeof(float), (size_t)converted, fp) == (size_t)converted) {
-                        writtenSamples += converted;
-                    } else {
-                        ok = false;
-                    }
-                }
-            }
-        }
-    }
-
-    int closeRes = fclose(fp);
-    if (closeRes != 0) ok = false;
-
-    if (ok && writtenSamples >= 2) {
-        if (rename(tmpPath, pcmPath) != 0) {
-            remove(tmpPath);
-            ok = false;
-        }
-    } else {
-        remove(tmpPath);
-        ok = false;
-    }
-
-    if (ok && useBins > 0) {
-        float lastVal = 0.05f;
-        for (int i = 0; i < useBins; i++) {
-            if (counts[i] > 0) {
-                float v = sumAbs[i] / (float)counts[i];
-                outWaveBins[i] = v;
-                lastVal = v;
-            } else {
-                outWaveBins[i] = lastVal;
-            }
-        }
-        float maxVal = 0.001f;
-        for (int i = 0; i < useBins; i++) {
-            if (outWaveBins[i] > maxVal) maxVal = outWaveBins[i];
-        }
-        for (int i = 0; i < useBins; i++) {
-            float norm = (outWaveBins[i] / maxVal) * 0.95f;
-            if (norm < 0.04f) norm = 0.04f;
-            if (norm > 0.95f) norm = 0.95f;
-            outWaveBins[i] = norm;
-        }
-    }
-
-    av_free(outBuf);
-    swr_free(&swr);
-    av_free(sumAbs);
-    av_free(counts);
-    av_free(tmpPath);
-    SCClose(d);
-    return ok;
-}
-
 bool SCExtractPCMIntoMappedBuffer(
     const char *path,
     float *outMono48k,
@@ -662,10 +540,11 @@ bool SCExtractPCMIntoMappedBuffer(
 
     seekTo(d, 0.0);
     while (nextFrame(d) == 0) {
-        if ((++iter & 31) == 0 && shouldCancel && shouldCancel(ctx)) {
+        if ((iter == 0 || (iter & 7) == 0) && shouldCancel && shouldCancel(ctx)) {
             ok = false;
             break;
         }
+        iter++;
         AVFrame *f = d->frame;
         if (!swr) {
             AVChannelLayout mono = AV_CHANNEL_LAYOUT_MONO;
@@ -676,17 +555,6 @@ bool SCExtractPCMIntoMappedBuffer(
                 break;
             }
         }
-
-        // PTS 对齐：文件由 ftruncate 创建，未写区域系统已保证为零静音，直接跳过游标即可
-        if (isfinite(d->position) && d->position > 0) {
-            int64_t ptsSample = llround(d->position * (double)targetSR);
-            if (ptsSample > cursor + 240) {
-                int64_t gap = ptsSample - cursor;
-                if (gap > maxGapSamples) gap = maxGapSamples;
-                cursor += gap;
-            }
-        }
-        if (cursor >= maxSamples) break;
 
         int needed = swr_get_out_samples(swr, f->nb_samples);
         if (needed <= 0) continue;
@@ -702,12 +570,39 @@ bool SCExtractPCMIntoMappedBuffer(
         if (converted < 0) { ok = false; break; }
         if (converted == 0) continue;
 
-        int64_t toCopy = (int64_t)converted;
+        int srcOffset = 0;
+        int validOut = converted;
+
+        // 处理 AAC/Opus 负 PTS priming 样本：裁剪 t < 0 的前导样本，避免整条音轨整体延后与首帧爆音
+        if (isfinite(d->position) && d->position < 0.0) {
+            int64_t frameStartSample = llround(d->position * (double)targetSR);
+            int64_t frameEndSample = frameStartSample + (int64_t)converted;
+            if (frameEndSample <= 0) {
+                continue;
+            }
+            srcOffset = (int)(-frameStartSample);
+            validOut = converted - srcOffset;
+        } else if (isfinite(d->position) && d->position > 0) {
+            // PTS 对齐：文件由 ftruncate 创建，未写区域系统已保证为零静音，直接跳过游标即可
+            int64_t ptsSample = llround(d->position * (double)targetSR);
+            if (ptsSample > cursor + 240) {
+                int64_t gap = ptsSample - cursor;
+                if (gap > maxGapSamples) gap = maxGapSamples;
+                cursor += gap;
+            }
+        }
+        if (cursor >= maxSamples) break;
+
+        int64_t toCopy = (int64_t)validOut;
         if (cursor + toCopy > maxSamples) toCopy = maxSamples - cursor;
         if (toCopy > 0) {
-            memcpy(outMono48k + cursor, tmp, (size_t)toCopy * sizeof(float));
+            memcpy(outMono48k + cursor, tmp + srcOffset, (size_t)toCopy * sizeof(float));
             cursor += toCopy;
             if (validSamplesAtomic && (cursor - lastPublished) >= publishStep) {
+                if (shouldCancel && shouldCancel(ctx)) {
+                    ok = false;
+                    break;
+                }
                 atomic_store_explicit((_Atomic uint64_t *)&validSamplesAtomic->bits, (uint64_t)cursor, memory_order_release);
                 lastPublished = cursor;
             }
@@ -736,11 +631,15 @@ bool SCExtractPCMIntoMappedBuffer(
         }
     }
 
-    if (validSamplesAtomic && cursor > lastPublished) {
+    // 取消或失败时绝不再写入 validSamplesAtomic（包括尾部 flush 期间触发的取消）
+    if (ok && shouldCancel && shouldCancel(ctx)) {
+        ok = false;
+    }
+    if (ok && validSamplesAtomic && cursor > lastPublished) {
         atomic_store_explicit((_Atomic uint64_t *)&validSamplesAtomic->bits, (uint64_t)cursor, memory_order_release);
     }
     if (outWrittenSamples) {
-        *outWrittenSamples = cursor;
+        *outWrittenSamples = ok ? cursor : 0;
     }
 
     av_free(tmp);

@@ -8,6 +8,7 @@ struct VideoProject: Identifiable, Codable, Hashable {
     var coverFileName: String?     // 相对 Covers 目录的文件名
     var duration: Double
     var fileSize: Int? = nil       // 原视频字节数，旧索引在扫描时补齐
+    var sourceModifiedAt: Date? = nil // 原视频磁盘修改时间，用于精确检测同大小文件替换
     var createdAt: Date
     var updatedAt: Date
     var clips: [ClipSegment]

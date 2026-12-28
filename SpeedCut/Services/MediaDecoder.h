@@ -11,6 +11,23 @@ typedef struct {
 uint64_t SCAtomicLoadU64(const SCAtomicU64 *a);
 void SCAtomicStoreU64(SCAtomicU64 *a, uint64_t v);
 
+// Heap-allocated shared atomic state box to avoid Swift exclusivity violations
+// when main/decode threads and the real-time audio render thread access fields concurrently.
+typedef struct {
+    SCAtomicU64 targetSample;
+    SCAtomicU64 playheadSample;
+    SCAtomicU64 mode;
+    SCAtomicU64 playClipEndSample;
+    SCAtomicU64 jumpRequestSample;
+    SCAtomicU64 jumpSeq;
+    SCAtomicU64 currentVelocity;
+    SCAtomicU64 validSampleCount;
+} SCScrubSharedState;
+
+SCScrubSharedState *SCScrubSharedStateCreate(void);
+void SCScrubSharedStateDestroy(SCScrubSharedState *state);
+SCAtomicU64 *SCScrubValidSampleCountPtr(SCScrubSharedState *state);
+
 typedef struct SCDecoder SCDecoder;
 typedef struct {
     double duration;
@@ -18,6 +35,9 @@ typedef struct {
     int width;
     int height;
     bool hasAudio;
+    int rotation;     // Display rotation in degrees: 0, 90, 180, or 270
+    bool isHD;        // True if display dimensions are HD (>= 1280 or >= 720)
+    bool isFullRange; // True if source pixel range is JPEG/full
 } SCMediaInfo;
 
 // Each handle owns a demuxer and one decoder. Use it on a single serial queue.
@@ -28,7 +48,6 @@ bool SCReadVideoFast(SCDecoder *decoder, double seconds, uint8_t *bgra, int widt
 bool SCReadVideoNV12(SCDecoder *decoder, double seconds, uint8_t *yPlane, int yStride, uint8_t *uvPlane, int uvStride, int width, int height);
 bool SCReadAudio(SCDecoder *decoder, int64_t firstSample, int frames, uint8_t *stereoPCM);
 bool SCExtractWaveform(const char *path, double duration, int bins, float *outBins, bool (*shouldCancel)(void *ctx), void *ctx);
-bool SCExtractPCMToFile(const char *mediaPath, const char *pcmPath, double duration, int waveBins, float *outWaveBins);
 bool SCExtractPCMIntoMappedBuffer(
     const char *path,
     float *outMono48k,

@@ -104,7 +104,8 @@ private final class HEVCResourceLoader: NSObject, AVAssetResourceLoaderDelegate 
                 info.contentLength = length
                 info.isByteRangeAccessSupported = true
                 info.isEntireLengthAvailableOnDemand = true
-            } else if let data = request.dataRequest {
+            }
+            if let data = request.dataRequest {
                 try respond(to: data, request: request)
             }
             if !request.isCancelled { request.finishLoading() }

@@ -1,0 +1,218 @@
+import AVFoundation
+import XCTest
+@testable import SpeedCutMac
+
+@MainActor
+final class TimelineAndPlaybackTests: XCTestCase {
+    func testScrubFrameClockFollowsAudioWithoutReversingBetweenGrains() throws {
+        var clock = ScrubFrameClock()
+        var frame = try XCTUnwrap(clock.frameTime(target: 2, clip: 0, audio: nil))
+        for tick in 1...30 {
+            let target = 2 - Double(tick) / 60
+            let heard = target + Double(tick % 3) / 60
+            let next = try XCTUnwrap(clock.frameTime(target: target, clip: 0, audio: heard))
+            XCTAssertLessThan(next, frame)
+            XCTAssertGreaterThanOrEqual(next, target)
+            XCTAssertLessThanOrEqual(next - target, 0.05)
+            frame = next
+        }
+        XCTAssertGreaterThan(frame, 1.5)
+        XCTAssertNil(clock.frameTime(target: 1.5, clip: 0, audio: 1.52))
+        XCTAssertEqual(clock.frameTime(target: 1.6, clip: 0, audio: 1.7), 1.6)
+        XCTAssertEqual(clock.frameTime(target: 7.0, clip: 1, audio: 1.5), 7.0)
+    }
+
+    private func makeTempVideoURL(duration: Double = 30.0) throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SpeedCutTests_VM_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let url = dir.appendingPathComponent("dummy.mp4")
+        try Data("placeholder".utf8).write(to: url)
+        return url
+    }
+
+    private func makeViewModel(clips: [ClipSegment], duration: Double = 30.0) throws -> EditorViewModel {
+        let url = try makeTempVideoURL(duration: duration)
+        let project = VideoProject(
+            id: UUID(),
+            title: "Test",
+            originalBaseName: "Test",
+            videoFileName: url.lastPathComponent,
+            coverFileName: nil,
+            duration: duration,
+            fileSize: 11,
+            createdAt: Date(),
+            updatedAt: Date(),
+            clips: clips
+        )
+        let source = EditorSource(asset: AVURLAsset(url: url), decoder: nil)
+        return EditorViewModel(
+            project: project,
+            videoURL: url,
+            source: source,
+            cacheDir: nil,
+            persist: { _ in }
+        )
+    }
+
+    func testResolveUsesHalfOpenIntervalsAndNeverFallsBackAtBoundary() throws {
+        let clips = [
+            ClipSegment(id: "c0", srcStart: 0, srcEnd: 10, markedDelete: false, tag: ""),
+            ClipSegment(id: "c1", srcStart: 10, srcEnd: 20, markedDelete: false, tag: ""),
+            ClipSegment(id: "c2", srcStart: 20, srcEnd: 30, markedDelete: false, tag: ""),
+        ]
+        let vm = try makeViewModel(clips: clips)
+        defer {
+            vm.teardown()
+            try? FileManager.default.removeItem(at: vm.videoURL.deletingLastPathComponent())
+        }
+
+        let r0 = try XCTUnwrap(vm.resolve(timelineTime: 0.0))
+        XCTAssertEqual(r0.index, 0)
+        XCTAssertEqual(r0.srcTime, 0.0, accuracy: 0.0001)
+
+        // Exact boundary 10.0 MUST belong to clip #1, NOT clip #0
+        let r1 = try XCTUnwrap(vm.resolve(timelineTime: 10.0))
+        XCTAssertEqual(r1.index, 1)
+        XCTAssertEqual(r1.srcTime, 10.0, accuracy: 0.0001)
+
+        // Exact boundary 20.0 MUST belong to clip #2, NOT clip #1
+        let r2 = try XCTUnwrap(vm.resolve(timelineTime: 20.0))
+        XCTAssertEqual(r2.index, 2)
+        XCTAssertEqual(r2.srcTime, 20.0, accuracy: 0.0001)
+
+        // Total end 30.0 stays inside final clip #2
+        let rEnd = try XCTUnwrap(vm.resolve(timelineTime: 30.0))
+        XCTAssertEqual(rEnd.index, 2)
+        XCTAssertEqual(rEnd.srcTime, 30.0, accuracy: 0.0001)
+    }
+
+    func testSplitUndoRedoAndRangeMarkIdempotence() throws {
+        let clips = [
+            ClipSegment(id: "c0", srcStart: 0, srcEnd: 20, markedDelete: false, tag: ""),
+        ]
+        let vm = try makeViewModel(clips: clips, duration: 20)
+        defer {
+            vm.teardown()
+            try? FileManager.default.removeItem(at: vm.videoURL.deletingLastPathComponent())
+        }
+
+        vm.currentTime = 8.0
+        vm.splitAtPlayhead()
+        XCTAssertEqual(vm.clips.count, 2)
+        XCTAssertEqual(vm.clips[0].srcEnd, 8.0, accuracy: 0.01)
+        XCTAssertEqual(vm.clips[1].srcStart, 8.0, accuracy: 0.01)
+
+        // Range mark [5.0, 12.0] across existing split should merge into one marked delete segment
+        vm.currentTime = 5.0
+        vm.toggleRangeMark()
+        XCTAssertTrue(vm.isMarkingRange)
+        vm.currentTime = 12.0
+        vm.toggleRangeMark()
+        XCTAssertFalse(vm.isMarkingRange)
+        let marked = vm.clips.filter(\.markedDelete)
+        XCTAssertEqual(marked.count, 1)
+        XCTAssertEqual(marked[0].srcStart, 5.0, accuracy: 0.05)
+        XCTAssertEqual(marked[0].srcEnd, 12.0, accuracy: 0.05)
+
+        // Undo restores the 2-clip state
+        vm.undo()
+        XCTAssertEqual(vm.clips.count, 2)
+        XCTAssertTrue(vm.clips.allSatisfy { !$0.markedDelete })
+
+        // Redo reapplies range mark
+        vm.redo()
+        XCTAssertEqual(vm.clips.filter(\.markedDelete).count, 1)
+    }
+
+    func testFlywheelComboAccelerationAndReverseReset() throws {
+        let clips = [
+            ClipSegment(id: "c0", srcStart: 0, srcEnd: 600, markedDelete: false, tag: ""),
+        ]
+        let vm = try makeViewModel(clips: clips, duration: 600)
+        defer {
+            vm.teardown()
+            try? FileManager.default.removeItem(at: vm.videoURL.deletingLastPathComponent())
+        }
+
+        vm.currentTime = 300
+        // First fast flick to the right (dx > 0 -> velocity > 0)
+        _ = vm.onTrackTouchDown()
+        vm.beginScrub(initialDx: 10)
+        vm.applyInertia(releasePtsPerSec: 600)
+        let tAfterFirst = vm.currentTime
+
+        // Touch down while coasting and flick same direction quickly -> should keep flywheel combo
+        let wasSliding = vm.onTrackTouchDown()
+        XCTAssertTrue(wasSliding)
+        vm.beginScrub(initialDx: 10)
+        vm.scrubStep(deltaDx: 25, dt: 1.0 / 60.0, fingerPtsPerSec: 600, trackW: 12000, total: 600)
+        let deltaCombo = abs(vm.currentTime - tAfterFirst)
+
+        // Now reverse direction -> resets flywheel back to 1:1 tracking
+        let beforeReverse = vm.currentTime
+        vm.scrubStep(deltaDx: -10, dt: 1.0 / 60.0, fingerPtsPerSec: -100, trackW: 12000, total: 600)
+        let expectedReverse = (10.0 / 12000.0) * 600.0
+        let actualReverse = vm.currentTime - beforeReverse
+        XCTAssertEqual(actualReverse, expectedReverse, accuracy: 0.001)
+        XCTAssertGreaterThan(deltaCombo, (25.0 / 12000.0) * 600.0, "Flywheel combo must boost step beyond 1:1")
+    }
+
+    func testPlayheadBoundaryAdvanceSimulatedWithBluetoothLatency() {
+        // Pure simulation of the locked-clip playback advancement invariant with 0/25ms/220ms latency.
+        let clips = [
+            ClipSegment(id: "c0", srcStart: 0, srcEnd: 1.0, markedDelete: false, tag: ""),
+            ClipSegment(id: "c1", srcStart: 1.0, srcEnd: 2.0, markedDelete: true, tag: ""),
+            ClipSegment(id: "c2", srcStart: 2.0, srcEnd: 3.0, markedDelete: false, tag: ""),
+            ClipSegment(id: "c3", srcStart: 3.0, srcEnd: 4.0, markedDelete: false, tag: ""),
+        ]
+        let latencies: [Double] = [0.0, 0.025, 0.220]
+        for latency in latencies {
+            var activeIdx = 0
+            var playhead = 0.0
+            var tlTime = 0.0
+            var visited: [Int] = [0]
+            var waitStart: Double?
+            var now = 0.0
+            let dt = 1.0 / 60.0
+
+            for _ in 0..<600 {
+                now += dt
+                let clip = clips[activeIdx]
+                let tlStart = clips.prefix(activeIdx).reduce(0.0) { $0 + $1.duration }
+                playhead = min(clip.srcEnd, playhead + dt)
+                let audioSec = max(0.0, playhead - latency)
+                let clampedSrc = min(clip.srcEnd, max(clip.srcStart, audioSec))
+                let nextTl = tlStart + (clampedSrc - clip.srcStart)
+                XCTAssertGreaterThanOrEqual(nextTl + 0.0001, tlTime, "Timeline time must remain monotonic at latency \(latency)")
+                tlTime = nextTl
+
+                let heardEnd = audioSec >= clip.srcEnd - 0.012
+                let rawHeadAtEnd = playhead >= clip.srcEnd - 0.004
+                var timedOut = false
+                if rawHeadAtEnd {
+                    if let ws = waitStart {
+                        timedOut = (now - ws) >= (latency + 0.05)
+                    } else {
+                        waitStart = now
+                    }
+                } else {
+                    waitStart = nil
+                }
+
+                if heardEnd || timedOut {
+                    waitStart = nil
+                    if let nextIdx = ((activeIdx + 1)..<clips.count).first(where: { !clips[$0].markedDelete }) {
+                        activeIdx = nextIdx
+                        playhead = clips[nextIdx].srcStart
+                        tlTime = clips.prefix(nextIdx).reduce(0.0) { $0 + $1.duration }
+                        visited.append(nextIdx)
+                    } else {
+                        break
+                    }
+                }
+            }
+            XCTAssertEqual(visited, [0, 2, 3], "Unexpected clip traversal order for latency \(latency)")
+        }
+    }
+}

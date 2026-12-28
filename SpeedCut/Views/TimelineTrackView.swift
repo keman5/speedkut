@@ -304,6 +304,9 @@ struct TimelineTrackView: View {
 
             // 音频波形（按屏幕 4pt 步长采样可见区间，对称铺满整个轨道高度）
             let barSpacing: CGFloat = 4
+            let waveform = vm.waveform
+            var quietBars = Path()
+            var normalBars = Path()
             let startBarX = floor(visibleTrackLeft / barSpacing) * barSpacing
             var bx = startBarX
             var waveCursor = 0
@@ -313,11 +316,10 @@ struct TimelineTrackView: View {
                     let srcT = fastSrcTime(at: tlT, cursor: &waveCursor)
                     let amp: Double
                     let isNG: Bool
-                    if !vm.waveform.isEmpty {
-                        let idx = min(vm.waveform.count - 1, max(0, Int((srcT / srcDur) * Double(vm.waveform.count))))
-                        let v = Double(vm.waveform[idx])
-                        amp = v
-                        isNG = v < 0.14
+                    if !waveform.isEmpty {
+                        let idx = min(waveform.count - 1, max(0, Int((srcT / srcDur) * Double(waveform.count))))
+                        amp = Double(waveform[idx])
+                        isNG = amp < 0.14
                     } else {
                         amp = 0.25
                         isNG = false
@@ -325,10 +327,16 @@ struct TimelineTrackView: View {
                     let bh = max(3, CGFloat(amp) * (waveH - 12))
                     let by = waveY + (waveH - bh) / 2
                     let barRect = CGRect(x: bx + 1, y: by, width: 2, height: bh)
-                    layerCtx.fill(Path(barRect), with: .color(isNG ? ClipFlowTheme.waveNG : ClipFlowTheme.waveKeep))
+                    if isNG {
+                        quietBars.addRect(barRect)
+                    } else {
+                        normalBars.addRect(barRect)
+                    }
                 }
                 bx += barSpacing
             }
+            layerCtx.fill(quietBars, with: .color(ClipFlowTheme.waveNG))
+            layerCtx.fill(normalBars, with: .color(ClipFlowTheme.waveKeep))
 
             // 5. 片段状态覆盖层（保留绿线 / 待删斜纹+虚线 / 标签徽章）
             for (index, clip) in clips.enumerated() {
