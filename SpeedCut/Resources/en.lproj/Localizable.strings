@@ -172,6 +172,7 @@
 "export.toast.done_folder" = "Kept clips saved to original path";
 "export.toast.done_deleted" = "Exported and deleted original";
 "media.default_video_name" = "Video";
+"error.unsupported_video" = "Unable to decode this video or its audio track.";
 "store.default_video_prefix" = "Video ";
 "error.invalid_duration" = "Unable to read video duration";
 "error.folder_denied" = "Unable to access the selected folder. Please select it again.";

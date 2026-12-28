@@ -152,16 +152,30 @@ enum MediaEngineError: LocalizedError {
 actor MediaEngine {
     static let shared = MediaEngine()
 
+    func duration(for url: URL) async -> Double {
+        let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
+        if let value = try? await asset.load(.duration).seconds, value.isFinite, value > 0 {
+            return value
+        }
+        return VideoDecoder(url)?.info.duration ?? 0
+    }
+
     /// 生成项目列表封面图（480×270，取 min(1.0, duration * 0.3)）
     func generateCover(for url: URL, duration: Double) async -> PlatformImage? {
-        let asset = AVURLAsset(url: url)
+        let asset = await AVURLAsset.editingAsset(for: url)
+        let targetSec = min(1.0, max(0, duration * 0.3))
+        if !(await asset.supportsEditing) {
+            guard let decoder = VideoDecoder(url),
+                  let frame = decoder.image(at: targetSec, maxSize: 480) ?? decoder.image(at: 0, maxSize: 480)
+            else { return nil }
+            return PlatformImage(cgImage: frame)
+        }
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: 480, height: 270)
         generator.requestedTimeToleranceBefore = CMTime(seconds: 0.5, preferredTimescale: 600)
         generator.requestedTimeToleranceAfter = CMTime(seconds: 0.5, preferredTimescale: 600)
 
-        let targetSec = min(1.0, max(0, duration * 0.3))
         let time = CMTime(seconds: targetSec, preferredTimescale: 600)
         guard let (cgImage, _) = try? await generator.image(at: time) else {
             return nil
@@ -226,10 +240,8 @@ actor MediaEngine {
             missingIndices = Array(0..<safeCount)
         }
 
-        let asset = AVURLAsset(
-            url: url,
-            options: [AVURLAssetPreferPreciseDurationAndTimingKey: false]
-        )
+        let asset = await AVURLAsset.editingAsset(for: url)
+        let decoder = await asset.supportsEditing ? nil : VideoDecoder(url)
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: 120, height: 72)
@@ -249,7 +261,13 @@ actor MediaEngine {
 
             let sec = min(duration, (Double(idx) + 0.5) * step)
             let cm = CMTime(seconds: sec, preferredTimescale: 600)
-            if let (cgImage, _) = try? await generator.image(at: cm) {
+            let frame: CGImage?
+            if let decoder {
+                frame = decoder.image(at: sec, maxSize: 120)
+            } else {
+                frame = try? await generator.image(at: cm).image
+            }
+            if let cgImage = frame {
                 let rawImg = PlatformImage(cgImage: cgImage)
                 if let cacheDir, let data = rawImg.jpegData(compressionQuality: 0.65) {
                     let dst = cacheDir.appendingPathComponent("\(idx).jpg")
@@ -277,6 +295,7 @@ actor MediaEngine {
         for url: URL,
         duration: Double,
         bins: Int,
+        decodedInfo: SCMediaInfo? = nil,
         cacheFile: URL? = nil
     ) async -> [Float] {
         let safeBins = max(1, bins)
@@ -290,10 +309,15 @@ actor MediaEngine {
             return cached
         }
 
-        let asset = AVURLAsset(
-            url: url,
-            options: [AVURLAssetPreferPreciseDurationAndTimingKey: false]
-        )
+        let asset: AVURLAsset
+        if let decodedInfo {
+            guard decodedInfo.hasAudio, let audio = DecodedAudio.asset(for: url, info: decodedInfo) else {
+                return Array(repeating: 0.3, count: safeBins)
+            }
+            asset = audio
+        } else {
+            asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
+        }
         guard let track = try? await asset.loadTracks(withMediaType: .audio).first else {
             // 无音轨时返回平直线，避免误判静音
             return Array(repeating: 0.3, count: safeBins)
@@ -453,7 +477,17 @@ actor MediaEngine {
             throw MediaEngineError.noKeptClips
         }
 
-        let asset = AVURLAsset(url: sourceURL)
+        let asset = await AVURLAsset.editingAsset(for: sourceURL)
+        if !(await asset.supportsEditing) {
+            let output = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
+            defer { try? FileManager.default.removeItem(at: output) }
+            try await DecodedExport.write(source: sourceURL, clips: keptClips, output: output,
+                                          session: ActiveExportSessionBox(), progress: progressHandler)
+            return try await Self.deliverExportedFile(stitchedURL: output, baseFileName: baseFileName,
+                                                       destination: destination, beforeWriteToFolder: beforeWriteToFolder)
+        }
+        // Composition tracks do not retain their source asset's resource loader.
+        defer { withExtendedLifetime(asset) {} }
         let composition = AVMutableComposition()
 
         let srcVideoTrack = try? await asset.loadTracks(withMediaType: .video).first
@@ -630,7 +664,9 @@ actor MediaEngine {
             throw MediaEngineError.exportCancelled
         }
 
-        let asset = AVURLAsset(url: sourceURL)
+        let asset = await AVURLAsset.editingAsset(for: sourceURL)
+        guard await asset.supportsEditing else { return nil }
+        defer { withExtendedLifetime(asset) {} }
         let composition = AVMutableComposition()
 
         let srcVideoTrack = try? await asset.loadTracks(withMediaType: .video).first
@@ -754,6 +790,7 @@ actor MediaEngine {
         chunk: ExportChunk,
         outputURL: URL,
         sessionBox: ActiveExportSessionBox,
+        needsDecoder: Bool? = nil,
         preloadedVideoTrack: AVAssetTrack? = nil,
         preloadedAudioTrack: AVAssetTrack? = nil,
         preferredTransform: CGAffineTransform? = nil,
@@ -763,16 +800,35 @@ actor MediaEngine {
             throw MediaEngineError.exportCancelled
         }
 
+        let decode: Bool
+        if let needsDecoder {
+            decode = needsDecoder
+        } else {
+            let asset = await AVURLAsset.editingAsset(for: sourceURL)
+            decode = !(await asset.supportsEditing)
+        }
+        if decode {
+            let clip = ClipSegment(id: ClipSegment.newID(), srcStart: chunk.srcStart, srcEnd: chunk.srcEnd,
+                                   markedDelete: false, tag: "")
+            try await DecodedExport.write(source: sourceURL, clips: [clip], output: outputURL,
+                                          session: sessionBox, progress: progressHandler)
+            return
+        }
+
         let srcVideoTrack: AVAssetTrack?
         let srcAudioTrack: AVAssetTrack?
+        let sourceAsset: AVURLAsset?
         if preloadedVideoTrack != nil || preloadedAudioTrack != nil {
+            sourceAsset = nil
             srcVideoTrack = preloadedVideoTrack
             srcAudioTrack = preloadedAudioTrack
         } else {
-            let asset = AVURLAsset(url: sourceURL)
+            let asset = await AVURLAsset.editingAsset(for: sourceURL)
+            sourceAsset = asset
             srcVideoTrack = try? await asset.loadTracks(withMediaType: .video).first
             srcAudioTrack = try? await asset.loadTracks(withMediaType: .audio).first
         }
+        defer { withExtendedLifetime(sourceAsset) {} }
 
         let composition = AVMutableComposition()
         let compVideo = srcVideoTrack != nil
@@ -844,13 +900,12 @@ actor MediaEngine {
         }
     }
 
-    /// 将所有已完成分片无损极速拼接为最终成品：
-    /// 优先使用顺序 AVAssetReader/AVAssetWriter 零重编码 remux（每次仅打开 1 个分片文件，磁盘拷贝速度），
-    /// 若遇编码格式不兼容等非取消错误再回退至 HighestQuality（关闭 shouldOptimizeForNetworkUse）。
+    /// Use AVFoundation edit lists to preserve AAC priming and video decode timestamps.
     nonisolated static func stitchChunks(
         chunkURLs: [URL],
         outputURL: URL,
         sessionBox: ActiveExportSessionBox,
+        decodedSource: Bool = false,
         progressHandler: @escaping @Sendable (Double) -> Void
     ) async throws {
         guard !chunkURLs.isEmpty else {
@@ -874,22 +929,18 @@ actor MediaEngine {
             return
         }
 
-        // 主路径：顺序 AVAssetReader + AVAssetWriter 无损直通封装（不重编码、不卡死在 96%）
-        do {
-            try await stitchChunksSequentialRemux(
-                chunkURLs: chunkURLs,
-                outputURL: outputURL,
-                sessionBox: sessionBox,
-                progressHandler: progressHandler
-            )
-            return
-        } catch MediaEngineError.exportCancelled {
-            throw MediaEngineError.exportCancelled
-        } catch {
-            if sessionBox.isCancelled || Task.isCancelled {
-                throw MediaEngineError.exportCancelled
+        // Limit the number of concurrently open native assets for large checkpoint jobs.
+        let sequential = !decodedSource && chunkURLs.count > 32
+        if sequential {
+            do {
+                try await stitchChunksSequentialRemux(
+                    chunkURLs: chunkURLs, outputURL: outputURL,
+                    sessionBox: sessionBox, progressHandler: progressHandler
+                )
+                return
+            } catch {
+                if sessionBox.isCancelled || Task.isCancelled { throw MediaEngineError.exportCancelled }
             }
-            // 非取消错误（如分片格式描述不一致）回退到 AVAssetExportSession HighestQuality
         }
 
         let composition = AVMutableComposition()
@@ -944,7 +995,8 @@ actor MediaEngine {
             .appendingPathComponent("tmp_stitch_\(UUID().uuidString).mp4")
         try? fm.removeItem(at: tmpURL)
 
-        guard let session = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetHighestQuality) else {
+        let preset = sequential ? AVAssetExportPresetHighestQuality : AVAssetExportPresetPassthrough
+        guard let session = AVAssetExportSession(asset: composition, presetName: preset) else {
             throw MediaEngineError.exportSessionCreationFailed
         }
         session.outputURL = tmpURL
@@ -1001,7 +1053,9 @@ actor MediaEngine {
         }
 
         func waitUntilReady(_ input: AVAssetWriterInput, sessionBox: ActiveExportSessionBox) -> Bool {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(10))
             while !input.isReadyForMoreMediaData && writer.status == .writing && !sessionBox.isCancelled {
+                if ContinuousClock.now >= deadline { return false }
                 Thread.sleep(forTimeInterval: 0.002)
             }
             return writer.status == .writing && !sessionBox.isCancelled

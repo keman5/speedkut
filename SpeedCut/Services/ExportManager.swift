@@ -569,7 +569,9 @@ final class ExportManager: ObservableObject {
 
         if !didDirectPassthrough {
             // 阶段 1：预加载源轨道一次，逐分片导出（已完成的检查点直接跳过，绝不重复导出）
-            let sourceAsset = AVURLAsset(url: sourceURL)
+            let sourceAsset = await AVURLAsset.editingAsset(for: sourceURL)
+            defer { withExtendedLifetime(sourceAsset) {} }
+            let needsDecoder = !(await sourceAsset.supportsEditing)
             let preloadedVideoTrack = try? await sourceAsset.loadTracks(withMediaType: .video).first
             let preloadedAudioTrack = try? await sourceAsset.loadTracks(withMediaType: .audio).first
             let preferredTransform = preloadedVideoTrack != nil
@@ -600,6 +602,7 @@ final class ExportManager: ObservableObject {
                         chunk: chunk,
                         outputURL: outChunkURL,
                         sessionBox: sessionBox,
+                        needsDecoder: needsDecoder,
                         preloadedVideoTrack: preloadedVideoTrack,
                         preloadedAudioTrack: preloadedAudioTrack,
                         preferredTransform: preferredTransform
@@ -654,7 +657,8 @@ final class ExportManager: ObservableObject {
                 try await MediaEngine.stitchChunks(
                     chunkURLs: chunkURLs,
                     outputURL: stitchedURL,
-                    sessionBox: sessionBox
+                    sessionBox: sessionBox,
+                    decodedSource: needsDecoder
                 ) { [weak self] stitchProg in
                     Task { @MainActor [weak self] in
                         guard let self else { return }

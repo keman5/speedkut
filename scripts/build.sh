@@ -17,7 +17,7 @@ BUNDLE_ID="com.speedcut.clipflow"
 CONFIGURATION="Debug"
 TARGET_DEVICE=""
 AUTO_LAUNCH=1
-CLEAN_BUILD=0
+BUILD_ONLY=0
 DERIVED_DATA="$ROOT_DIR/Build/iOSDevice"
 
 usage() {
@@ -28,7 +28,8 @@ usage() {
   -d, --device <名称|UDID>   指定目标真机（默认自动选择已连接的真机）
   -r, --release              使用 Release 配置编译（默认 Debug）
       --no-launch            安装完成后不自动启动 App
-      --clean                先执行 clean 再编译
+      --build-only           仅构建 iOS 真机包
+      --clean                兼容旧参数，构建前自动清理
   -h, --help                 显示帮助信息
 EOF
 }
@@ -48,7 +49,10 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --clean)
-      CLEAN_BUILD=1
+      shift
+      ;;
+    --build-only)
+      BUILD_ONLY=1
       shift
       ;;
     -h|--help)
@@ -63,13 +67,14 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-TMP_JSON="$(mktemp -t speedcut_devices.XXXXXX.json)"
-trap 'rm -f "$TMP_JSON"' EXIT
+if [[ "$BUILD_ONLY" -eq 0 ]]; then
+  TMP_JSON="$(mktemp -t speedcut_devices.XXXXXX.json)"
+  trap 'rm -f "$TMP_JSON"' EXIT
 
-echo "🔍 正在检测已连接的 iOS 真机..."
-xcrun devicectl list devices --json-output "$TMP_JSON" >/dev/null
+  echo "🔍 正在检测已连接的 iOS 真机..."
+  xcrun devicectl list devices --json-output "$TMP_JSON" >/dev/null
 
-DEVICE_INFO="$(python3 - "$TMP_JSON" "$TARGET_DEVICE" <<'PY'
+  DEVICE_INFO="$(python3 - "$TMP_JSON" "$TARGET_DEVICE" <<'PY'
 import json, sys
 
 json_path, wanted = sys.argv[1], sys.argv[2].strip().lower()
@@ -119,30 +124,53 @@ _, name, udid, ident, conn = candidates[0]
 print(f"{name}\t{udid}\t{ident}\t{conn}")
 PY
 )" || {
-  echo "❌ 未找到可用的已连接 iOS 真机。" >&2
-  echo "   请确认手机已通过数据线连接或处于同一局域网，并在手机上信任此电脑。" >&2
-  echo "   当前设备列表：" >&2
-  xcrun devicectl list devices >&2
-  exit 1
-}
+    echo "❌ 未找到可用的已连接 iOS 真机。" >&2
+    echo "   请确认手机已通过数据线连接或处于同一局域网，并在手机上信任此电脑。" >&2
+    echo "   当前设备列表：" >&2
+    xcrun devicectl list devices >&2
+    exit 1
+  }
 
-IFS=$'\t' read -r DEVICE_NAME DEVICE_UDID DEVICE_ID DEVICE_CONN <<< "$DEVICE_INFO"
-echo "📱 目标设备: $DEVICE_NAME (UDID: $DEVICE_UDID, 连接: $DEVICE_CONN)"
-
-if [[ "$CLEAN_BUILD" -eq 1 ]]; then
-  echo "🧹 清理旧构建产物..."
-  rm -rf "$DERIVED_DATA"
+  IFS=$'\t' read -r DEVICE_NAME DEVICE_UDID DEVICE_ID DEVICE_CONN <<< "$DEVICE_INFO"
+  echo "📱 目标设备: $DEVICE_NAME (UDID: $DEVICE_UDID, 连接: $DEVICE_CONN)"
+  destination="id=$DEVICE_UDID"
+else
+  destination="generic/platform=iOS"
 fi
+
+bash "$ROOT_DIR/scripts/codecs/build.sh" iphoneos arm64
+plist="$ROOT_DIR/SpeedCut/Info.plist"
+version_file="$ROOT_DIR/Build/SpeedCut-last.plist"
+last="$version_file"
+if [[ ! -f "$last" ]]; then
+  last="$DERIVED_DATA/SpeedCut-Info.plist"
+fi
+if [[ ! -f "$last" ]]; then last="$plist"; fi
+number="$(plutil -extract CFBundleVersion raw "$last")"
+version="$(plutil -extract CFBundleShortVersionString raw "$last")"
+IFS=. read -r major minor patch <<< "$version"
+rm -rf "$DERIVED_DATA"
+mkdir -p "$DERIVED_DATA"
+build_plist="$DERIVED_DATA/SpeedCut-Info.plist"
+cp "$plist" "$build_plist"
+plutil -replace CFBundleShortVersionString -string "$major.$minor.$((patch + 1))" "$build_plist"
+plutil -replace CFBundleVersion -string "$((number + 1))" "$build_plist"
 
 echo "🔨 正在编译 $SCHEME ($CONFIGURATION)..."
 xcodebuild \
   -project "$PROJECT" \
   -scheme "$SCHEME" \
   -configuration "$CONFIGURATION" \
-  -destination "id=$DEVICE_UDID" \
+  -destination "$destination" \
   -derivedDataPath "$DERIVED_DATA" \
+  INFOPLIST_FILE="$build_plist" \
   -allowProvisioningUpdates \
   build
+
+cp "$build_plist" "$version_file"
+if [[ "$BUILD_ONLY" -eq 1 ]]; then
+  exit 0
+fi
 
 BUILD_SETTINGS="$(xcodebuild \
   -project "$PROJECT" \

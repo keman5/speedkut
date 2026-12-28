@@ -56,7 +56,8 @@ final class ProjectStore: ObservableObject {
     }()
 
     private static let supportedVideoExtensions: Set<String> = [
-        "mp4", "mov", "m4v", "mkv", "avi", "3gp", "ts", "mts"
+        "mp4", "mov", "m4v", "mkv", "avi", "3gp", "ts", "mts", "m2ts",
+        "webm", "ivf", "flv", "wmv", "asf", "ogv", "mpg", "mpeg", "vob"
     ]
 
     init() {
@@ -250,12 +251,7 @@ final class ProjectStore: ObservableObject {
                 scanMessage = L10n.f("list.scanning.progress", idx + 1, total)
             }
 
-            let asset = AVURLAsset(
-                url: fileURL,
-                options: [AVURLAssetPreferPreciseDurationAndTimingKey: false]
-            )
-            let durCM = (try? await asset.load(.duration)) ?? .invalid
-            let dur = durCM.seconds
+            let dur = await MediaEngine.shared.duration(for: fileURL)
             guard dur.isFinite, dur > 0.3 else { continue }
 
             let id = UUID()

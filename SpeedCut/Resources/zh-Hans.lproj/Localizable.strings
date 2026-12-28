@@ -172,6 +172,7 @@
 "export.toast.done_folder" = "保留片段已导出至原路径";
 "export.toast.done_deleted" = "已导出并删除原文件";
 "media.default_video_name" = "视频";
+"error.unsupported_video" = "无法解码此视频或其音轨。";
 "store.default_video_prefix" = "视频 ";
 "error.invalid_duration" = "无法读取视频时长";
 "error.folder_denied" = "无法获取所选文件夹的访问权限，请重新选择";

@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		05FDB29ACD0240BDA047B368 /* DecoderLicenses.txt in Resources */ = {isa = PBXBuildFile; fileRef = 143DA89FB5D0EB4D4294A6D9 /* DecoderLicenses.txt */; };
 		0A1E829BCE7ABEF913E60B49 /* ExportTasksSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = BAD61A4FE7B2876B63689798 /* ExportTasksSheet.swift */; };
 		131673AFC5B773E30D28FFC9 /* TimelineTrackView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B7FF3F274C4C46A6E13E5365 /* TimelineTrackView.swift */; };
 		14F14CC2285D087D704D1D42 /* ScrubAudioEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 10E7A7AE7C7934F8AC2B77DE /* ScrubAudioEngine.swift */; };
@@ -28,6 +29,8 @@
 		3C654B67F0BD3EBB37F30963 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 5479B29716233D6A98B4EC97 /* Assets.xcassets */; };
 		44CF900D011ADF9C0C4E7983 /* VideoProject.swift in Sources */ = {isa = PBXBuildFile; fileRef = C86390572FB3D160F0C0B652 /* VideoProject.swift */; };
 		450DBB3BEF5082C9C3AC9FA4 /* BatchOperationsSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4872AFC982D4DFEDC49C7AC6 /* BatchOperationsSheet.swift */; };
+		4713A3951E4E10739A8C2D94 /* MediaDecoder.c in Sources */ = {isa = PBXBuildFile; fileRef = 5FCC8C731E1F94DD81927074 /* MediaDecoder.c */; };
+		48B9C680E629465B245519A1 /* DecoderLicenses.txt in Resources */ = {isa = PBXBuildFile; fileRef = 143DA89FB5D0EB4D4294A6D9 /* DecoderLicenses.txt */; };
 		4CC4857B358B2AE374B4700D /* HeaderBarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 296A24D5CD267ECFA92C7064 /* HeaderBarView.swift */; };
 		4E5496C8215635EF4389159D /* ProjectStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7FDB9921BE5494010CAE9DA7 /* ProjectStore.swift */; };
 		4FE84F4C07CE8C04855AD627 /* ProjectListView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB0C137C7D9AE56B8FA15610 /* ProjectListView.swift */; };
@@ -36,18 +39,23 @@
 		73FECB09136A362FBAA1D407 /* ScrubAudioEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 10E7A7AE7C7934F8AC2B77DE /* ScrubAudioEngine.swift */; };
 		750B41B9B5FCF0E5B3537185 /* PreviewStageView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A3CEBBCF2D3569DD46137775 /* PreviewStageView.swift */; };
 		75234148D4AD6A261CE092FC /* ShortcutStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A9E65208AF4EAA71042A05B3 /* ShortcutStore.swift */; };
+		75E874049A87E178D57BF1C4 /* DecodedExport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 44C34475F59D779A3D99B9C4 /* DecodedExport.swift */; };
 		762FAEFD45FCA21E2D2D99D3 /* EditorRootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A912EE0020ED8E8821A1CAB3 /* EditorRootView.swift */; };
 		7BF924ACE3329EE8EB85A63F /* MediaEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6BF9238AF186CD2DDE4D8295 /* MediaEngine.swift */; };
 		837A6883279DD46BD68EFC66 /* ExportManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1C76FC780C1B7B9ECC422E0 /* ExportManager.swift */; };
+		876812A5634FF9E4626267EC /* DecodedMedia.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9AEB8E625CC7C171B31A701C /* DecodedMedia.swift */; };
 		891828CCF8FCAD04F7252D7B /* EditorViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9C32D9033E9044B3B8212D36 /* EditorViewModel.swift */; };
 		89A4B319E4D3D65517AD1B5B /* ShortcutStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A9E65208AF4EAA71042A05B3 /* ShortcutStore.swift */; };
 		8F0F4123F5B6B929D6781DFD /* SpeedCutApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 088E5308CC226D22732F6401 /* SpeedCutApp.swift */; };
 		8F9C6F3E84EB1134B81FD7A6 /* ClipSegment.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8481E6AEDE1C4832D31F024F /* ClipSegment.swift */; };
 		936362686F71B6F50B69C36F /* ExportTasksSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = BAD61A4FE7B2876B63689798 /* ExportTasksSheet.swift */; };
+		A17CA965FB453673304F5A9B /* DecodedExport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 44C34475F59D779A3D99B9C4 /* DecodedExport.swift */; };
 		AF8624D35F8846BA4338BC3B /* ProjectStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7FDB9921BE5494010CAE9DA7 /* ProjectStore.swift */; };
 		B563D138C8F7D23F92570DAA /* BatchOperationsSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4872AFC982D4DFEDC49C7AC6 /* BatchOperationsSheet.swift */; };
 		C1E7933E9DFFF33488A3B634 /* ClipFlowTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2A0FDE01C71C34AD0CFF02E8 /* ClipFlowTheme.swift */; };
+		C1EB3C82DEC3F8C7B78D5730 /* EditingAsset.swift in Sources */ = {isa = PBXBuildFile; fileRef = E14003BB5767C6E0E58041F2 /* EditingAsset.swift */; };
 		C266F4D1185CF41197C84795 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 5479B29716233D6A98B4EC97 /* Assets.xcassets */; };
+		C7005E094E1BBB3C1C79F8DF /* MediaDecoder.c in Sources */ = {isa = PBXBuildFile; fileRef = 5FCC8C731E1F94DD81927074 /* MediaDecoder.c */; };
 		C805C3AF7CB4AE723C4787A5 /* TrackToolbarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C48908BAECA4B25CB23DDB38 /* TrackToolbarView.swift */; };
 		CA178C5B880C8AB3519D2C60 /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = 014026429DA9177C91D0A717 /* InfoPlist.strings */; };
 		CDF3FB2B71C307C9C6964DC2 /* L10n.swift in Sources */ = {isa = PBXBuildFile; fileRef = 48F112E186B996F88D32F8E4 /* L10n.swift */; };
@@ -59,26 +67,33 @@
 		E57820B14E2E80133646D611 /* MediaEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6BF9238AF186CD2DDE4D8295 /* MediaEngine.swift */; };
 		E6FE10B9B7C87007199A57C7 /* TimelineTrackView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B7FF3F274C4C46A6E13E5365 /* TimelineTrackView.swift */; };
 		EB4BD4F376601FBA46F2A670 /* HeaderBarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 296A24D5CD267ECFA92C7064 /* HeaderBarView.swift */; };
+		ED613C4EC0F46D1C85E0B077 /* DecodedMedia.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9AEB8E625CC7C171B31A701C /* DecodedMedia.swift */; };
+		EE47BDF6D818D6717523445C /* EditingAsset.swift in Sources */ = {isa = PBXBuildFile; fileRef = E14003BB5767C6E0E58041F2 /* EditingAsset.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
 		088E5308CC226D22732F6401 /* SpeedCutApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeedCutApp.swift; sourceTree = "<group>"; };
 		10E7A7AE7C7934F8AC2B77DE /* ScrubAudioEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScrubAudioEngine.swift; sourceTree = "<group>"; };
+		143DA89FB5D0EB4D4294A6D9 /* DecoderLicenses.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = DecoderLicenses.txt; sourceTree = "<group>"; };
 		296A24D5CD267ECFA92C7064 /* HeaderBarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HeaderBarView.swift; sourceTree = "<group>"; };
 		2A0FDE01C71C34AD0CFF02E8 /* ClipFlowTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClipFlowTheme.swift; sourceTree = "<group>"; };
 		2B4DE499E041B0114B8A81B5 /* SpeedCutMac.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = SpeedCutMac.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		413E6BF0EAF0745FD68D9FEB /* ToastOverlayView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ToastOverlayView.swift; sourceTree = "<group>"; };
+		44C34475F59D779A3D99B9C4 /* DecodedExport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DecodedExport.swift; sourceTree = "<group>"; };
 		4872AFC982D4DFEDC49C7AC6 /* BatchOperationsSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BatchOperationsSheet.swift; sourceTree = "<group>"; };
 		48F112E186B996F88D32F8E4 /* L10n.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = L10n.swift; sourceTree = "<group>"; };
 		4ABCC8F808CDC6F91472E005 /* PlatformSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlatformSupport.swift; sourceTree = "<group>"; };
 		4B46F907B2B215E4BBFB4EEB /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		4F4E5C498431CEE8A2C3D6C7 /* MediaDecoder.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = MediaDecoder.h; sourceTree = "<group>"; };
 		5479B29716233D6A98B4EC97 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		5FCC8C731E1F94DD81927074 /* MediaDecoder.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = MediaDecoder.c; sourceTree = "<group>"; };
 		6BF9238AF186CD2DDE4D8295 /* MediaEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaEngine.swift; sourceTree = "<group>"; };
 		7FDB9921BE5494010CAE9DA7 /* ProjectStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectStore.swift; sourceTree = "<group>"; };
 		8481E6AEDE1C4832D31F024F /* ClipSegment.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClipSegment.swift; sourceTree = "<group>"; };
 		8BAFA67D3AC52B4A9DCF7875 /* PlayheadClock.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayheadClock.swift; sourceTree = "<group>"; };
 		8FC1C6288DE533C5171FAB35 /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/Localizable.strings; sourceTree = "<group>"; };
 		93EE92D28D9D2F157E865866 /* ShortcutSettingsSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShortcutSettingsSheet.swift; sourceTree = "<group>"; };
+		9AEB8E625CC7C171B31A701C /* DecodedMedia.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DecodedMedia.swift; sourceTree = "<group>"; };
 		9C32D9033E9044B3B8212D36 /* EditorViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EditorViewModel.swift; sourceTree = "<group>"; };
 		9F90006228EF2CBBB1735B3D /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/Localizable.strings"; sourceTree = "<group>"; };
 		9FF969B6D3ADDCC3F54A4D73 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/InfoPlist.strings"; sourceTree = "<group>"; };
@@ -93,6 +108,7 @@
 		BAD61A4FE7B2876B63689798 /* ExportTasksSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExportTasksSheet.swift; sourceTree = "<group>"; };
 		C48908BAECA4B25CB23DDB38 /* TrackToolbarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TrackToolbarView.swift; sourceTree = "<group>"; };
 		C86390572FB3D160F0C0B652 /* VideoProject.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoProject.swift; sourceTree = "<group>"; };
+		E14003BB5767C6E0E58041F2 /* EditingAsset.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EditingAsset.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -149,6 +165,7 @@
 		9E132EBC4583F35CF745C8F6 /* Resources */ = {
 			isa = PBXGroup;
 			children = (
+				143DA89FB5D0EB4D4294A6D9 /* DecoderLicenses.txt */,
 				014026429DA9177C91D0A717 /* InfoPlist.strings */,
 				BDE2A3E93DC6DCD87CB1F668 /* Localizable.strings */,
 			);
@@ -158,8 +175,13 @@
 		BD30C04DBE3C77C876CD3D38 /* Services */ = {
 			isa = PBXGroup;
 			children = (
+				44C34475F59D779A3D99B9C4 /* DecodedExport.swift */,
+				9AEB8E625CC7C171B31A701C /* DecodedMedia.swift */,
+				E14003BB5767C6E0E58041F2 /* EditingAsset.swift */,
 				A1C76FC780C1B7B9ECC422E0 /* ExportManager.swift */,
 				48F112E186B996F88D32F8E4 /* L10n.swift */,
+				5FCC8C731E1F94DD81927074 /* MediaDecoder.c */,
+				4F4E5C498431CEE8A2C3D6C7 /* MediaDecoder.h */,
 				6BF9238AF186CD2DDE4D8295 /* MediaEngine.swift */,
 				4ABCC8F808CDC6F91472E005 /* PlatformSupport.swift */,
 				7FDB9921BE5494010CAE9DA7 /* ProjectStore.swift */,
@@ -280,6 +302,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				3C654B67F0BD3EBB37F30963 /* Assets.xcassets in Resources */,
+				05FDB29ACD0240BDA047B368 /* DecoderLicenses.txt in Resources */,
 				D965FA1DA6878A04319DB620 /* InfoPlist.strings in Resources */,
 				DB457ADF0FF45147A7D545FE /* Localizable.strings in Resources */,
 			);
@@ -290,6 +313,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				C266F4D1185CF41197C84795 /* Assets.xcassets in Resources */,
+				48B9C680E629465B245519A1 /* DecoderLicenses.txt in Resources */,
 				CA178C5B880C8AB3519D2C60 /* InfoPlist.strings in Resources */,
 				1C9208417A5B0E1E90DA3E83 /* Localizable.strings in Resources */,
 			);
@@ -305,12 +329,16 @@
 				B563D138C8F7D23F92570DAA /* BatchOperationsSheet.swift in Sources */,
 				338612EC7C0F177351CF9476 /* ClipFlowTheme.swift in Sources */,
 				8F9C6F3E84EB1134B81FD7A6 /* ClipSegment.swift in Sources */,
+				75E874049A87E178D57BF1C4 /* DecodedExport.swift in Sources */,
+				876812A5634FF9E4626267EC /* DecodedMedia.swift in Sources */,
+				C1EB3C82DEC3F8C7B78D5730 /* EditingAsset.swift in Sources */,
 				762FAEFD45FCA21E2D2D99D3 /* EditorRootView.swift in Sources */,
 				27A8C58006313CF1287C19A2 /* EditorViewModel.swift in Sources */,
 				1E4723B7E6A7B1840825ABE4 /* ExportManager.swift in Sources */,
 				0A1E829BCE7ABEF913E60B49 /* ExportTasksSheet.swift in Sources */,
 				EB4BD4F376601FBA46F2A670 /* HeaderBarView.swift in Sources */,
 				CDF3FB2B71C307C9C6964DC2 /* L10n.swift in Sources */,
+				C7005E094E1BBB3C1C79F8DF /* MediaDecoder.c in Sources */,
 				7BF924ACE3329EE8EB85A63F /* MediaEngine.swift in Sources */,
 				1E6CB9EBF549CA0184A1E8FE /* PlatformSupport.swift in Sources */,
 				1DA14847DF36FE41620C268B /* PlayheadClock.swift in Sources */,
@@ -335,12 +363,16 @@
 				450DBB3BEF5082C9C3AC9FA4 /* BatchOperationsSheet.swift in Sources */,
 				C1E7933E9DFFF33488A3B634 /* ClipFlowTheme.swift in Sources */,
 				1E0D7460BB65776328169F10 /* ClipSegment.swift in Sources */,
+				A17CA965FB453673304F5A9B /* DecodedExport.swift in Sources */,
+				ED613C4EC0F46D1C85E0B077 /* DecodedMedia.swift in Sources */,
+				EE47BDF6D818D6717523445C /* EditingAsset.swift in Sources */,
 				DD8D4C42B525AEEDCD6F78A3 /* EditorRootView.swift in Sources */,
 				891828CCF8FCAD04F7252D7B /* EditorViewModel.swift in Sources */,
 				837A6883279DD46BD68EFC66 /* ExportManager.swift in Sources */,
 				936362686F71B6F50B69C36F /* ExportTasksSheet.swift in Sources */,
 				4CC4857B358B2AE374B4700D /* HeaderBarView.swift in Sources */,
 				18AAD0F41D7CFD3CB946730D /* L10n.swift in Sources */,
+				4713A3951E4E10739A8C2D94 /* MediaDecoder.c in Sources */,
 				E57820B14E2E80133646D611 /* MediaEngine.swift in Sources */,
 				2A4BAA7545D67D44B5AEF23E /* PlatformSupport.swift in Sources */,
 				15A466746B772A9F1BC924B2 /* PlayheadClock.swift in Sources */,
@@ -480,15 +512,19 @@
 				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
+				HEADER_SEARCH_PATHS = "$(inherited) $(SRCROOT)/Build/Codecs/$(PLATFORM_NAME)-$(CURRENT_ARCH)/include";
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LIBRARY_SEARCH_PATHS = "$(inherited) $(SRCROOT)/Build/Codecs/$(PLATFORM_NAME)-$(CURRENT_ARCH)/lib";
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
 				MARKETING_VERSION = 1.0.0;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
+				OTHER_LDFLAGS = "$(inherited) -lavformat -lavcodec -lswscale -lswresample -lavutil -ldav1d -lz";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OBJC_BRIDGING_HEADER = SpeedCut/Services/MediaDecoder.h;
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
 				SWIFT_VERSION = 5.0;
 			};
@@ -544,14 +580,18 @@
 				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
+				HEADER_SEARCH_PATHS = "$(inherited) $(SRCROOT)/Build/Codecs/$(PLATFORM_NAME)-$(CURRENT_ARCH)/include";
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LIBRARY_SEARCH_PATHS = "$(inherited) $(SRCROOT)/Build/Codecs/$(PLATFORM_NAME)-$(CURRENT_ARCH)/lib";
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
 				MARKETING_VERSION = 1.0.0;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
+				OTHER_LDFLAGS = "$(inherited) -lavformat -lavcodec -lswscale -lswresample -lavutil -ldav1d -lz";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OBJC_BRIDGING_HEADER = SpeedCut/Services/MediaDecoder.h;
 				SWIFT_OPTIMIZATION_LEVEL = "-O";
 				SWIFT_VERSION = 5.0;
 			};

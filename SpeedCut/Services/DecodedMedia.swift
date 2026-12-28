@@ -1,0 +1,199 @@
+import AVFoundation
+import SwiftUI
+
+extension AVURLAsset {
+    var supportsEditing: Bool {
+        get async {
+            // Transport stream timestamps can reset across edits. Decode them on a continuous clock.
+            if ["ts", "mts", "m2ts"].contains(url.pathExtension.lowercased()) { return false }
+            guard (try? await load(.isPlayable)) == true,
+                  let video = try? await loadTracks(withMediaType: .video).first,
+                  (try? await video.load(.isDecodable)) == true else { return false }
+            // AV1 playback capability does not imply frame extraction or editing support.
+            if let formats = try? await video.load(.formatDescriptions),
+               formats.contains(where: { $0.mediaSubType.rawValue == kCMVideoCodecType_AV1 }) {
+                return false
+            }
+            if let audio = try? await loadTracks(withMediaType: .audio).first {
+                return (try? await audio.load(.isDecodable)) == true
+            }
+            return true
+        }
+    }
+}
+
+/// Each consumer has its own demuxer so waveform scanning cannot move the preview or export cursor.
+final class VideoDecoder {
+    let info: SCMediaInfo
+    private let handle: OpaquePointer
+
+    init?(_ url: URL) {
+        var metadata = SCMediaInfo()
+        guard url.isFileURL, let handle = SCOpen(url.path, false, &metadata) else { return nil }
+        self.handle = handle
+        info = metadata
+    }
+
+    deinit { SCClose(handle) }
+
+    func read(at seconds: Double, into bytes: UnsafeMutableRawPointer,
+              width: Int, height: Int, stride: Int) -> Bool {
+        let time = max(0, min(seconds, info.duration - 1 / info.fps))
+        return SCReadVideo(handle, time, bytes.assumingMemoryBound(to: UInt8.self),
+                           Int32(width), Int32(height), Int32(stride))
+    }
+
+    func image(at seconds: Double, maxSize: CGFloat) -> CGImage? {
+        let scale = min(1, maxSize / CGFloat(max(info.width, info.height)))
+        let width = max(1, Int(CGFloat(info.width) * scale))
+        let height = max(1, Int(CGFloat(info.height) * scale))
+        let flags = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: flags),
+              let bytes = context.data,
+              read(at: seconds, into: bytes, width: width, height: height, stride: context.bytesPerRow)
+        else { return nil }
+        return context.makeImage()
+    }
+}
+
+private actor PreviewFrames {
+    let decoder: VideoDecoder
+    init(_ decoder: VideoDecoder) { self.decoder = decoder }
+
+    func image(at time: Double) -> CGImage? {
+        decoder.image(at: time, maxSize: 1280)
+    }
+}
+
+/// Keep a single decode in flight and coalesce fast scrubs to the most recent position.
+@MainActor
+final class DecodedPreview: ObservableObject {
+    @Published private(set) var image: CGImage?
+    private let frames: PreviewFrames
+    private let fps: Double
+    private var requestedTime: Double?
+    private var task: Task<Void, Never>?
+
+    init(decoder: VideoDecoder) {
+        frames = PreviewFrames(decoder)
+        fps = decoder.info.fps
+        show(0)
+    }
+
+    func show(_ time: Double) {
+        guard time.isFinite else { return }
+        if let previous = requestedTime, abs(previous - time) < 0.5 / fps { return }
+        requestedTime = time
+        guard task == nil else { return }
+        task = Task { [weak self, frames] in
+            while let target = self?.requestedTime {
+                let frame = await frames.image(at: target)
+                guard let self else { return }
+                if let frame { self.image = frame }
+                if target == self.requestedTime { break }
+            }
+            self?.task = nil
+        }
+    }
+}
+
+struct EditorSource {
+    let asset: AVURLAsset
+    let decoder: VideoDecoder?
+
+    static func open(_ url: URL) async throws -> EditorSource {
+        let asset = await AVURLAsset.editingAsset(for: url)
+        if await asset.supportsEditing { return EditorSource(asset: asset, decoder: nil) }
+        guard let decoder = VideoDecoder(url),
+              let audio = DecodedAudio.asset(for: url, info: decoder.info),
+              (try? await audio.load(.isPlayable)) == true else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return EditorSource(asset: audio, decoder: decoder)
+    }
+}
+
+/// A seekable Core Audio file backed by decoded samples. AVPlayer supplies the playback
+/// clock, including a silent clock for video-only files. No full-length proxy is written.
+final class DecodedAudio: NSObject, AVAssetResourceLoaderDelegate {
+    private let handle: OpaquePointer?
+    private let header: Data
+    private let length: Int64
+
+    private init?(url: URL, info: SCMediaInfo) {
+        handle = info.hasAudio ? SCOpen(url.path, true, nil) : nil
+        if info.hasAudio && handle == nil { return nil }
+        let pcmLength = Int64((info.duration * 48000).rounded()) * 4
+        var bytes = Data()
+        func append<T: FixedWidthInteger>(_ number: T) {
+            withUnsafeBytes(of: number.bigEndian) { bytes.append(contentsOf: $0) }
+        }
+        bytes.append(contentsOf: "caff".utf8)
+        append(UInt16(1))
+        append(UInt16(0))
+        bytes.append(contentsOf: "desc".utf8)
+        append(UInt64(32))
+        append(Double(48000).bitPattern)
+        bytes.append(contentsOf: "lpcm".utf8)
+        for value: UInt32 in [2, 4, 1, 2, 16] { append(value) } // LE, bytes/packet, frames/packet, channels, bits
+        bytes.append(contentsOf: "data".utf8)
+        append(pcmLength + 4)
+        append(UInt32(0))
+        header = bytes
+        length = Int64(bytes.count) + pcmLength
+    }
+
+    deinit { SCClose(handle) }
+
+    static func asset(for url: URL, info: SCMediaInfo) -> AVURLAsset? {
+        guard let reader = DecodedAudio(url: url, info: info),
+              let virtual = URL(string: "speedcut://audio/\(UUID().uuidString).caf") else { return nil }
+        let asset = AVURLAsset(url: virtual)
+        let loader = asset.resourceLoader
+        objc_setAssociatedObject(loader, Unmanaged.passUnretained(reader).toOpaque(), reader, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        loader.setDelegate(reader, queue: DispatchQueue(label: "com.speedcut.pcm", qos: .userInitiated))
+        return asset
+    }
+
+    func resourceLoader(_ resourceLoader: AVAssetResourceLoader,
+                        shouldWaitForLoadingOfRequestedResource request: AVAssetResourceLoadingRequest) -> Bool {
+        if let info = request.contentInformationRequest {
+            info.contentType = AVFileType.caf.rawValue
+            info.contentLength = length
+            info.isByteRangeAccessSupported = true
+            info.isEntireLengthAvailableOnDemand = true
+        } else if let data = request.dataRequest {
+            var offset = data.currentOffset
+            guard offset >= 0, offset <= length else { return false }
+            let end = data.requestsAllDataToEndOfResource ? length :
+                offset + min(length - offset, Int64(data.requestedLength))
+            let headerSize = Int64(header.count)
+            if offset < headerSize {
+                let upper = min(headerSize, end)
+                data.respond(with: header[Int(offset)..<Int(upper)])
+                offset = upper
+            }
+            while offset < end && !request.isCancelled {
+                let count = Int(min(end - offset, 65536))
+                let first = (offset - headerSize) / 4
+                let skip = Int((offset - headerSize) % 4)
+                let frames = (count + skip + 3) / 4
+                var bytes = Data(count: frames * 4)
+                if let handle {
+                    let ok = bytes.withUnsafeMutableBytes {
+                        SCReadAudio(handle, first, Int32(frames), $0.bindMemory(to: UInt8.self).baseAddress)
+                    }
+                    if !ok {
+                        request.finishLoading(with: CocoaError(.fileReadCorruptFile))
+                        return true
+                    }
+                }
+                data.respond(with: bytes[skip..<(skip + count)])
+                offset += Int64(count)
+            }
+        }
+        if !request.isCancelled { request.finishLoading() }
+        return true
+    }
+}

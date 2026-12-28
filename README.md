@@ -75,21 +75,17 @@ SpeedCut/
 
 ## 构建与运行
 
-环境要求：Xcode 16+（支持 iOS 17.0+ / macOS 14.0+ SDK）、[XcodeGen](https://github.com/yonaskolb/XcodeGen)。
+构建需要 Xcode 16+、Python 3、Ninja 和 pkg-config。首次构建会下载并校验 FFmpeg 和 dav1d 源码，在本地编译解码库。App 自带解码器，支持直接编辑 AV1、MKV 和 WebM 等素材。兼容解码时按需读取原片，导出为 H.264 MP4，有音轨时使用 AAC。
 
 ```bash
-# 重新生成 Xcode 工程（如修改了 project.yml 或增删文件）
-xcodegen generate
+# 本机 Mac 安装和 iOS 真机包构建
+./scripts/macos/build.sh
+./scripts/build.sh --build-only
 
-# 验证 macOS 构建（免签名）
-xcodebuild -project SpeedCut.xcodeproj -scheme SpeedCutMac \
-  -destination "platform=macOS" \
-  -configuration Debug CODE_SIGNING_ALLOWED=NO build
-
-# 验证 iOS 模拟器构建（免签名）
-xcodebuild -project SpeedCut.xcodeproj -scheme SpeedCut \
-  -destination "generic/platform=iOS Simulator" \
-  -configuration Debug CODE_SIGNING_ALLOWED=NO build
+# 从 Xcode 直接运行前，按目标平台准备依赖
+bash scripts/codecs/build.sh macosx arm64
+bash scripts/codecs/build.sh iphoneos arm64
+bash scripts/codecs/build.sh iphonesimulator arm64
 ```
 
 **运行步骤**：

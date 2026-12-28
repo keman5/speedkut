@@ -46,6 +46,7 @@ final class EditorViewModel: ObservableObject {
 
     // 媒体状态
     let asset: AVURLAsset
+    let decodedPreview: DecodedPreview?
     private let scrubAudio: ScrubAudioEngine
     @Published var waveform: [Float] = []
     @Published var videoAspectRatio: CGFloat = 16.0 / 9.0
@@ -161,6 +162,7 @@ final class EditorViewModel: ObservableObject {
     init(
         project: VideoProject,
         videoURL: URL,
+        source: EditorSource,
         sourceFolderURL: URL? = nil,
         cacheDir: URL? = nil,
         persist: @escaping ([ClipSegment]) -> Void,
@@ -191,23 +193,21 @@ final class EditorViewModel: ObservableObject {
             self.clips = project.clips
         }
 
-        let sharedAsset = AVURLAsset(
-            url: videoURL,
-            options: [AVURLAssetPreferPreciseDurationAndTimingKey: false]
-        )
-        self.asset = sharedAsset
-        self.scrubAudio = ScrubAudioEngine(asset: sharedAsset)
+        let asset = source.asset
+        self.asset = asset
+        self.decodedPreview = source.decoder.map { DecodedPreview(decoder: $0) }
+        self.scrubAudio = ScrubAudioEngine(asset: asset)
 
         self.player.automaticallyWaitsToMinimizeStalling = false
         self.player.actionAtItemEnd = .pause
-        let item = AVPlayerItem(asset: sharedAsset)
+        let item = AVPlayerItem(asset: asset)
         item.preferredForwardBufferDuration = 1.0
         self.player.replaceCurrentItem(with: item)
 
         self.clock.set(0)
         syncActiveClipState()
         setupDisplayLink()
-        loadMedia()
+        loadMedia(decodedInfo: source.decoder?.info)
     }
 
     deinit {
@@ -263,17 +263,21 @@ final class EditorViewModel: ObservableObject {
 
     // MARK: - 媒体加载与生命周期
 
-    private func loadMedia() {
+    private func loadMedia(decodedInfo: SCMediaInfo?) {
         let url = videoURL
         let duration = sourceDuration
         let waveBins = min(2000, max(240, Int(duration * 6)))
         let waveCacheFile = cacheDir?.appendingPathComponent("wave_\(waveBins).json")
 
         loadAspectTask?.cancel()
-        loadAspectTask = Task { [weak self] in
-            let ratio = await MediaEngine.loadVideoAspectRatio(for: url)
-            guard !Task.isCancelled, let self else { return }
-            self.videoAspectRatio = ratio
+        if let decodedInfo {
+            videoAspectRatio = CGFloat(decodedInfo.width) / CGFloat(decodedInfo.height)
+        } else {
+            loadAspectTask = Task { [weak self] in
+                let ratio = await MediaEngine.loadVideoAspectRatio(for: url)
+                guard !Task.isCancelled, let self else { return }
+                self.videoAspectRatio = ratio
+            }
         }
 
         // 异步预加载实时搓轨音轨（不阻塞界面）
@@ -288,6 +292,7 @@ final class EditorViewModel: ObservableObject {
                 for: url,
                 duration: duration,
                 bins: waveBins,
+                decodedInfo: decodedInfo,
                 cacheFile: waveCacheFile
             )
             await MainActor.run { [weak self] in
@@ -891,6 +896,7 @@ final class EditorViewModel: ObservableObject {
         let ps = player.currentTime().seconds
 
         if ps.isFinite && ps >= clip.srcStart - 0.05 && ps <= clip.srcEnd + 0.25 {
+            decodedPreview?.show(ps)
             lastActualPlayerSec = ps
             currentTime = res.tlStart + min(clip.duration, max(0, ps - clip.srcStart))
         } else {
@@ -1074,6 +1080,7 @@ final class EditorViewModel: ObservableObject {
         let requestedSec = time.seconds
         let requestedExact = exact
         lastRequestedSeekSec = requestedSec
+        decodedPreview?.show(requestedSec)
 
         player.seek(to: time, toleranceBefore: tolBefore, toleranceAfter: tolAfter) { [weak self] finished in
             DispatchQueue.main.async { [weak self] in

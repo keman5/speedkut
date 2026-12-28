@@ -1,6 +1,20 @@
 import AVFoundation
 import SwiftUI
 
+private struct DecodedFrameView: View {
+    @ObservedObject var preview: DecodedPreview
+
+    var body: some View {
+        if let image = preview.image {
+            Image(decorative: image, scale: 1)
+                .resizable()
+                .scaledToFit()
+        } else {
+            ProgressView()
+        }
+    }
+}
+
 struct PreviewStageView: View {
     @ObservedObject var vm: EditorViewModel
     let isLandscape: Bool
@@ -62,7 +76,11 @@ struct PreviewStageView: View {
 
         ZStack {
             // 真实视频画面渲染层（零拷贝 IOSurface 直出，原生 CALayer 圆角避免离屏遮罩）
-            AVPlayerLayerView(player: vm.player)
+            if let preview = vm.decodedPreview {
+                DecodedFrameView(preview: preview)
+            } else {
+                AVPlayerLayerView(player: vm.player)
+            }
 
             // 已标删斜向红色条纹遮罩
             if isMarkedDelete {

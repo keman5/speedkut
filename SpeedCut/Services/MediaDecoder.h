@@ -1,0 +1,22 @@
+#ifndef SPEEDCUT_MEDIA_DECODER_H
+#define SPEEDCUT_MEDIA_DECODER_H
+
+#include <stdint.h>
+#include <stdbool.h>
+
+typedef struct SCDecoder SCDecoder;
+typedef struct {
+    double duration;
+    double fps;
+    int width;
+    int height;
+    bool hasAudio;
+} SCMediaInfo;
+
+// Each handle owns a demuxer and one decoder. Use it on a single serial queue.
+SCDecoder *SCOpen(const char *path, bool audio, SCMediaInfo *info);
+void SCClose(SCDecoder *decoder);
+bool SCReadVideo(SCDecoder *decoder, double seconds, uint8_t *bgra, int width, int height, int stride);
+bool SCReadAudio(SCDecoder *decoder, int64_t firstSample, int frames, uint8_t *stereoPCM);
+#endif
+

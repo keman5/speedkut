@@ -1,6 +1,38 @@
+import AVFoundation
 import SwiftUI
 
 struct EditorRootView: View {
+    let project: VideoProject
+    let store: ProjectStore
+    let onClose: () -> Void
+    @State private var source: EditorSource?
+    @State private var failed = false
+
+    var body: some View {
+        if let source {
+            EditorContentView(project: project, store: store, source: source, onClose: onClose)
+        } else {
+            VStack {
+                if failed {
+                    Text(L10n.t("error.unsupported_video"))
+                } else {
+                    ProgressView()
+                }
+                Button(L10n.t("common.cancel"), action: onClose)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(ClipFlowTheme.bgPhone.ignoresSafeArea())
+            .task {
+                let result = try? await EditorSource.open(store.videoURL(for: project))
+                guard !Task.isCancelled else { return }
+                source = result
+                failed = result == nil
+            }
+        }
+    }
+}
+
+private struct EditorContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var languageManager: LanguageManager
     @StateObject private var vm: EditorViewModel
@@ -15,6 +47,7 @@ struct EditorRootView: View {
     init(
         project: VideoProject,
         store: ProjectStore,
+        source: EditorSource,
         onClose: @escaping () -> Void
     ) {
         let videoURL = store.videoURL(for: project)
@@ -24,6 +57,7 @@ struct EditorRootView: View {
             wrappedValue: EditorViewModel(
                 project: project,
                 videoURL: videoURL,
+                source: source,
                 sourceFolderURL: folderURL,
                 cacheDir: cacheDir,
                 persist: { [weak store] clips in

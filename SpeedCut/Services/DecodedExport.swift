@@ -1,0 +1,126 @@
+import AVFoundation
+
+/// Encode only the selected ranges. Output chunks follow the same resume and stitching
+/// rules as native AVAssetExportSession chunks.
+enum DecodedExport {
+    static func write(source: URL, clips: [ClipSegment], output: URL,
+                      session: ActiveExportSessionBox, progress: @escaping @Sendable (Double) -> Void) async throws {
+        let invalid = MediaEngineError.exportFailed(L10n.t("error.unsupported_video"))
+        guard let decoder = VideoDecoder(source) else { throw invalid }
+        let info = decoder.info
+        let audio = info.hasAudio ? SCOpen(source.path, true, nil) : nil
+        defer { SCClose(audio) }
+        if info.hasAudio && audio == nil { throw invalid }
+
+        let width = (Int(info.width) + 1) & ~1
+        let height = (Int(info.height) + 1) & ~1
+        let directory = output.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let temporary = directory.appendingPathComponent(UUID().uuidString + ".mp4")
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let writer = try AVAssetWriter(url: temporary, fileType: .mp4)
+        let video = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: width, AVVideoHeightKey: height,
+            AVVideoCompressionPropertiesKey: [AVVideoAllowFrameReorderingKey: false]
+        ])
+        let pixels = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: video, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: width, kCVPixelBufferHeightKey as String: height
+        ])
+        guard writer.canAdd(video) else { throw invalid }
+        writer.add(video)
+        let sound = AVAssetWriterInput(mediaType: .audio, outputSettings: [
+            AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 48000,
+            AVNumberOfChannelsKey: 2, AVEncoderBitRateKey: 160000
+        ])
+        if audio != nil {
+            guard writer.canAdd(sound) else { throw invalid }
+            writer.add(sound)
+        }
+        guard writer.startWriting() else { throw writer.error ?? invalid }
+        defer { if writer.status == .writing { writer.cancelWriting() } }
+        writer.startSession(atSourceTime: .zero)
+        guard let pool = pixels.pixelBufferPool else { throw invalid }
+
+        let duration = clips.reduce(0) { $0 + $1.duration }
+        var cursor: Int64 = 0
+        var lastWrite = ContinuousClock.now
+        for (index, clip) in clips.enumerated() {
+            let count = Int64((clip.duration * 48000).rounded())
+            let first = Int64((clip.srcStart * 48000).rounded())
+            var sample: Int64 = 0
+            var frame = 0
+            var audioSample: Int64 = audio == nil ? count : 0
+            // The writer can throttle either input until the other one advances.
+            while sample < count || audioSample < count {
+                if session.isCancelled || Task.isCancelled { throw MediaEngineError.exportCancelled }
+                let videoReady = sample < count && video.isReadyForMoreMediaData
+                if let audio, audioSample < count, sound.isReadyForMoreMediaData,
+                   audioSample <= sample || !videoReady {
+                    let frames = Int(min(4096, count - audioSample))
+                    let time = CMTime(value: cursor + audioSample, timescale: 48000)
+                    let buffer = try audioBuffer(audio, start: first + audioSample, count: frames, time: time)
+                    guard sound.append(buffer) else { throw writer.error ?? invalid }
+                    audioSample += Int64(frames)
+                    if audioSample == count && index == clips.count - 1 { sound.markAsFinished() }
+                    lastWrite = .now
+                    continue
+                }
+                guard videoReady else {
+                    guard writer.status == .writing, lastWrite.duration(to: .now) < .seconds(10)
+                    else { throw writer.error ?? invalid }
+                    try await Task.sleep(nanoseconds: 2_000_000)
+                    continue
+                }
+                let time = CMTime(value: cursor + sample, timescale: 48000)
+                try autoreleasepool {
+                    var buffer: CVPixelBuffer?
+                    guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer) == kCVReturnSuccess,
+                          let buffer, CVPixelBufferLockBaseAddress(buffer, []) == kCVReturnSuccess else { throw invalid }
+                    let ok = CVPixelBufferGetBaseAddress(buffer).map {
+                        decoder.read(at: clip.srcStart + Double(sample) / 48000, into: $0,
+                                     width: width, height: height, stride: CVPixelBufferGetBytesPerRow(buffer))
+                    } ?? false
+                    CVPixelBufferUnlockBaseAddress(buffer, [])
+                    guard ok, pixels.append(buffer, withPresentationTime: time) else { throw writer.error ?? invalid }
+                }
+                frame += 1
+                lastWrite = .now
+                sample = min(count, Int64((Double(frame) * 48000 / info.fps).rounded()))
+                if sample == count && index == clips.count - 1 { video.markAsFinished() }
+                if frame % 5 == 0 { progress(Double(cursor + sample) / 48000 / duration) }
+            }
+            cursor += count
+        }
+        writer.endSession(atSourceTime: CMTime(value: cursor, timescale: 48000))
+        await writer.finishWriting()
+        guard writer.status == .completed else { throw writer.error ?? invalid }
+        if session.isCancelled || Task.isCancelled { throw MediaEngineError.exportCancelled }
+        if FileManager.default.fileExists(atPath: output.path) {
+            _ = try FileManager.default.replaceItemAt(output, withItemAt: temporary)
+        } else {
+            try FileManager.default.moveItem(at: temporary, to: output)
+        }
+        progress(1)
+    }
+
+    private static func audioBuffer(_ decoder: OpaquePointer, start: Int64, count: Int, time: CMTime) throws -> CMSampleBuffer {
+        let invalid = MediaEngineError.exportFailed(L10n.t("error.unsupported_video"))
+        guard let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48000, channels: 2, interleaved: true),
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)),
+              let bytes = buffer.mutableAudioBufferList.pointee.mBuffers.mData,
+              SCReadAudio(decoder, start, Int32(count), bytes.assumingMemoryBound(to: UInt8.self)) else { throw invalid }
+        buffer.frameLength = AVAudioFrameCount(count)
+        var sample: CMSampleBuffer?
+        guard CMAudioSampleBufferCreateWithPacketDescriptions(
+            allocator: kCFAllocatorDefault, dataBuffer: nil, dataReady: false,
+            makeDataReadyCallback: nil, refcon: nil, formatDescription: format.formatDescription,
+            sampleCount: count, presentationTimeStamp: time, packetDescriptions: nil, sampleBufferOut: &sample
+        ) == noErr, let sample,
+        CMSampleBufferSetDataBufferFromAudioBufferList(sample, blockBufferAllocator: nil,
+            blockBufferMemoryAllocator: nil, flags: 0, bufferList: buffer.audioBufferList) == noErr,
+        CMSampleBufferSetDataReady(sample) == noErr else { throw invalid }
+        return sample
+    }
+}
