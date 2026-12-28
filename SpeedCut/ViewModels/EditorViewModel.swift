@@ -196,7 +196,11 @@ final class EditorViewModel: ObservableObject {
         let asset = source.asset
         self.asset = asset
         self.decodedPreview = source.decoder.map { DecodedPreview(decoder: $0) }
-        self.scrubAudio = ScrubAudioEngine(asset: asset)
+        self.scrubAudio = ScrubAudioEngine(
+            asset: asset,
+            sourceURL: videoURL,
+            decodedInfo: source.decoder?.info
+        )
 
         self.player.automaticallyWaitsToMinimizeStalling = false
         self.player.actionAtItemEnd = .pause
@@ -287,7 +291,8 @@ final class EditorViewModel: ObservableObject {
 
         isAnalyzingWave = true
         loadWaveTask?.cancel()
-        loadWaveTask = Task.detached(priority: .utility) { [weak self] in
+        // 使用 .userInitiated 避免 iOS 低电量模式下 .utility 被锁死在极低频能效核导致 10 分钟视频耗时数分钟
+        loadWaveTask = Task.detached(priority: .userInitiated) { [weak self] in
             let wave = await MediaEngine.extractWaveform(
                 for: url,
                 duration: duration,
@@ -967,13 +972,18 @@ final class EditorViewModel: ObservableObject {
         let dist = abs(targetSec - lastActualPlayerSec)
         switch tier {
         case .slow:
-            guard dist >= 0.015 else { return nil }
-            return (0.0, 0.0)
+            // 拖动中保留约 1~2 帧容差，避免每移动 15ms 就触发 .zero 整段 GOP 硬解卡顿；停手/松手再补精确帧
+            guard dist >= 0.018 else { return nil }
+            let forwardTol = 0.08
+            let trailingGuard = min(0.04, dist * 0.75)
+            return targetSec >= lastActualPlayerSec
+                ? (trailingGuard, forwardTol)
+                : (forwardTol, trailingGuard)
 
         case .medium:
-            guard dist >= 0.02 else { return nil }
-            let forwardTol = min(0.50, max(0.08, emaScrubSpeed * 0.06))
-            let trailingGuard = max(0.0, min(forwardTol, dist * 0.85))
+            guard dist >= 0.025 else { return nil }
+            let forwardTol = min(0.60, max(0.12, emaScrubSpeed * 0.08))
+            let trailingGuard = max(0.0, min(forwardTol, dist * 0.80))
             return targetSec >= lastActualPlayerSec
                 ? (trailingGuard, forwardTol)
                 : (forwardTol, trailingGuard)
@@ -1080,7 +1090,7 @@ final class EditorViewModel: ObservableObject {
         let requestedSec = time.seconds
         let requestedExact = exact
         lastRequestedSeekSec = requestedSec
-        decodedPreview?.show(requestedSec)
+        decodedPreview?.show(requestedSec, fast: !requestedExact)
 
         player.seek(to: time, toleranceBefore: tolBefore, toleranceAfter: tolAfter) { [weak self] finished in
             DispatchQueue.main.async { [weak self] in

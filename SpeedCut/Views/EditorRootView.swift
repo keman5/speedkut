@@ -39,6 +39,9 @@ private struct EditorContentView: View {
     @ObservedObject private var shortcutStore = ShortcutStore.shared
     @State private var showShortcutSettings = false
     @State private var showExportTasks = false
+    #if os(iOS)
+    @State private var edgeBackOffset: CGFloat = 0
+    #endif
     #if os(macOS)
     @StateObject private var keyMonitor = MacKeyMonitor()
     #endif
@@ -154,6 +157,44 @@ private struct EditorContentView: View {
                     Spacer()
                 }
 
+                #if os(iOS)
+                // 左边缘右滑返回首页（避开顶部返回按钮与底部时间轴，避免与搓轨冲突）
+                if !vm.showBatchModal && !showShortcutSettings && !showExportTasks {
+                    HStack {
+                        LeftEdgeBackSwipeView(
+                            onChanged: { dx in
+                                edgeBackOffset = max(0, dx)
+                            },
+                            onEnded: { dx, vx in
+                                if dx > 85 || vx > 500 {
+                                    withAnimation(.easeOut(duration: 0.18)) {
+                                        edgeBackOffset = geo.size.width
+                                    }
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
+                                        vm.restorePortraitOrientation()
+                                        vm.teardown()
+                                        onClose()
+                                    }
+                                } else {
+                                    withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+                                        edgeBackOffset = 0
+                                    }
+                                }
+                            },
+                            onCancelled: {
+                                withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+                                    edgeBackOffset = 0
+                                }
+                            }
+                        )
+                        .frame(width: 24)
+                        .padding(.top, 46)
+                        .padding(.bottom, isLandscape ? 162 : 192)
+                        Spacer()
+                    }
+                }
+                #endif
+
                 // 「批量操作」毛玻璃弹窗
                 if vm.showBatchModal {
                     BatchOperationsSheet(vm: vm, isLandscape: isLandscape, onCloseEditor: onClose)
@@ -168,6 +209,9 @@ private struct EditorContentView: View {
                     .transition(.opacity.combined(with: .scale(scale: 0.96)))
                 }
             }
+            #if os(iOS)
+            .offset(x: edgeBackOffset)
+            #endif
             .animation(.easeOut(duration: 0.18), value: vm.showBatchModal)
             .animation(.easeOut(duration: 0.18), value: showShortcutSettings)
         }
@@ -372,3 +416,72 @@ private struct EditorContentView: View {
         }
     }
 }
+
+#if os(iOS)
+/// 编辑器左边缘右滑返回手势（使用 UIKit `UIScreenEdgePanGestureRecognizer`，不干扰时间轴与按钮点击）
+private struct LeftEdgeBackSwipeView: UIViewRepresentable {
+    let onChanged: (CGFloat) -> Void
+    let onEnded: (CGFloat, CGFloat) -> Void
+    let onCancelled: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onChanged: onChanged, onEnded: onEnded, onCancelled: onCancelled)
+    }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.backgroundColor = .clear
+        let edgePan = UIScreenEdgePanGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleEdgePan(_:))
+        )
+        edgePan.edges = .left
+        edgePan.delegate = context.coordinator
+        view.addGestureRecognizer(edgePan)
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.onChanged = onChanged
+        context.coordinator.onEnded = onEnded
+        context.coordinator.onCancelled = onCancelled
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var onChanged: (CGFloat) -> Void
+        var onEnded: (CGFloat, CGFloat) -> Void
+        var onCancelled: () -> Void
+
+        init(
+            onChanged: @escaping (CGFloat) -> Void,
+            onEnded: @escaping (CGFloat, CGFloat) -> Void,
+            onCancelled: @escaping () -> Void
+        ) {
+            self.onChanged = onChanged
+            self.onEnded = onEnded
+            self.onCancelled = onCancelled
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let pan = gestureRecognizer as? UIPanGestureRecognizer else { return true }
+            let v = pan.velocity(in: nil)
+            return v.x > 0 && abs(v.x) >= abs(v.y) * 0.8
+        }
+
+        @objc func handleEdgePan(_ pan: UIScreenEdgePanGestureRecognizer) {
+            let tx = pan.translation(in: nil).x
+            let vx = pan.velocity(in: nil).x
+            switch pan.state {
+            case .began, .changed:
+                onChanged(tx)
+            case .ended:
+                onEnded(tx, vx)
+            case .cancelled, .failed:
+                onCancelled()
+            default:
+                break
+            }
+        }
+    }
+}
+#endif

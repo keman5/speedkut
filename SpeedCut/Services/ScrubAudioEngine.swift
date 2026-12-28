@@ -21,6 +21,8 @@ final class ScrubAudioEngine {
     private static let staleGrainThresholdSec: Double = 0.35
 
     private let asset: AVAsset
+    private let sourceURL: URL?
+    private let decodedInfo: SCMediaInfo?
     private let format = AVAudioFormat(standardFormatWithSampleRate: targetSampleRate, channels: 2)!
     private let outputController = AudioOutputController()
     private var reader: PCMGrainReader?
@@ -36,8 +38,10 @@ final class ScrubAudioEngine {
     private var lastEmitWallTime: CFAbsoluteTime = 0
     private var lastScheduledSec: Double = -1
 
-    init(asset: AVAsset) {
+    init(asset: AVAsset, sourceURL: URL? = nil, decodedInfo: SCMediaInfo? = nil) {
         self.asset = asset
+        self.sourceURL = sourceURL
+        self.decodedInfo = decodedInfo
         outputController.setConfigChangeHandler { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -49,6 +53,17 @@ final class ScrubAudioEngine {
 
     /// 异步预加载音轨与时长，初始化后台 PCM 滑动窗口解码器
     func prepare() async {
+        if let decodedInfo, let sourceURL {
+            guard !isStopped, decodedInfo.hasAudio, decodedInfo.duration > 0.05 else { return }
+            reader = PCMGrainReader(
+                decodedURL: sourceURL,
+                duration: decodedInfo.duration,
+                targetSampleRate: Self.targetSampleRate
+            )
+            hasAudioTrack = true
+            return
+        }
+
         let audioTracks = (try? await asset.loadTracks(withMediaType: .audio)) ?? []
         guard !isStopped, let track = audioTracks.first else { return }
         let durCM = (try? await asset.load(.duration)) ?? .zero
@@ -340,7 +355,10 @@ private final class AudioOutputController: @unchecked Sendable {
             do {
                 #if os(iOS)
                 let session = AVAudioSession.sharedInstance()
-                try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+                // 仅在类别不匹配时才重新设置，避免反复触发 AVAudioEngineConfigurationChange 导致 playerNode 被立即 stop 造成无声
+                if session.category != .playback || !session.categoryOptions.contains(.mixWithOthers) {
+                    try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+                }
                 try? session.setActive(true)
                 #endif
                 if !engine.isRunning {
@@ -363,8 +381,10 @@ private final class AudioOutputController: @unchecked Sendable {
 // MARK: - 后台 PCM 滑动窗口解码器（无重采样异常风险，全格式兼容）
 
 private final class PCMGrainReader: @unchecked Sendable {
-    private let asset: AVAsset
-    private let audioTrack: AVAssetTrack
+    private let asset: AVAsset?
+    private let audioTrack: AVAssetTrack?
+    private let decodedURL: URL?
+    private var decodedHandle: OpaquePointer?
     private let duration: Double
     private let targetSampleRate: Double
 
@@ -393,8 +413,27 @@ private final class PCMGrainReader: @unchecked Sendable {
     ) {
         self.asset = asset
         self.audioTrack = audioTrack
+        self.decodedURL = nil
         self.duration = duration
         self.targetSampleRate = targetSampleRate
+    }
+
+    init(
+        decodedURL: URL,
+        duration: Double,
+        targetSampleRate: Double
+    ) {
+        self.asset = nil
+        self.audioTrack = nil
+        self.decodedURL = decodedURL
+        self.duration = duration
+        self.targetSampleRate = targetSampleRate
+    }
+
+    deinit {
+        if let h = decodedHandle {
+            SCClose(h)
+        }
     }
 
     func clearCache() {
@@ -404,6 +443,10 @@ private final class PCMGrainReader: @unchecked Sendable {
             self.cachedEndSec = -1
             self.cachedLeft.removeAll(keepingCapacity: false)
             self.cachedRight.removeAll(keepingCapacity: false)
+            if let h = self.decodedHandle {
+                SCClose(h)
+                self.decodedHandle = nil
+            }
         }
     }
 
@@ -457,6 +500,52 @@ private final class PCMGrainReader: @unchecked Sendable {
         let winEnd = min(duration, targetSec + ahead)
         let winDur = winEnd - winStart
         guard winDur > 0.02 else { return }
+
+        // 非原生格式（MKV/TS/AV1 等）：直接通过 SCReadAudio 进程内解码 PCM（绕开 AVAssetReader 不支持自定义 URL 的限制）
+        if let decodedURL {
+            if decodedHandle == nil {
+                decodedHandle = SCOpen(decodedURL.path, true, nil)
+            }
+            guard let handle = decodedHandle else { return }
+            let srcRate = 48_000.0
+            let firstFrame = max(0, Int64((winStart * srcRate).rounded()))
+            let srcFrameCount = max(1, Int((winDur * srcRate).rounded(.up)))
+            var pcmBytes = [UInt8](repeating: 0, count: srcFrameCount * 4)
+            let ok = pcmBytes.withUnsafeMutableBytes { raw -> Bool in
+                guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return false }
+                return SCReadAudio(handle, firstFrame, Int32(srcFrameCount), base)
+            }
+            guard ok else { return }
+
+            let totalFrames = max(1, Int((winDur * targetSampleRate).rounded(.up)))
+            var left = [Float](repeating: 0, count: totalFrames)
+            var right = [Float](repeating: 0, count: totalFrames)
+            let maxSrcIdx = srcFrameCount - 1
+            let inv32768: Float = 1.0 / 32768.0
+            pcmBytes.withUnsafeBytes { rawBuf in
+                for dstIdx in 0..<totalFrames {
+                    let srcPos = min(Double(maxSrcIdx), (Double(dstIdx) / targetSampleRate) * srcRate)
+                    let idx0 = Int(srcPos)
+                    let idx1 = min(maxSrcIdx, idx0 + 1)
+                    let frac = Float(srcPos - Double(idx0))
+                    let off0 = idx0 * 4
+                    let off1 = idx1 * 4
+                    let l0 = Float(rawBuf.loadUnaligned(fromByteOffset: off0, as: Int16.self)) * inv32768
+                    let l1 = Float(rawBuf.loadUnaligned(fromByteOffset: off1, as: Int16.self)) * inv32768
+                    let r0 = Float(rawBuf.loadUnaligned(fromByteOffset: off0 + 2, as: Int16.self)) * inv32768
+                    let r1 = Float(rawBuf.loadUnaligned(fromByteOffset: off1 + 2, as: Int16.self)) * inv32768
+                    left[dstIdx] = l0 + (l1 - l0) * frac
+                    right[dstIdx] = r0 + (r1 - r0) * frac
+                }
+            }
+            cachedStartSec = winStart
+            cachedEndSec = winStart + Double(totalFrames) / targetSampleRate
+            cachedLeft = left
+            cachedRight = right
+            return
+        }
+
+        guard let asset, let audioTrack else { return }
 
         // 略微提前 40ms 启动读取，避免 AAC 帧边界/priming 导致窗口起始处落空静音
         let readerStart = max(0, winStart - 0.04)

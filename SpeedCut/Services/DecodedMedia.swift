@@ -61,8 +61,8 @@ private actor PreviewFrames {
     let decoder: VideoDecoder
     init(_ decoder: VideoDecoder) { self.decoder = decoder }
 
-    func image(at time: Double) -> CGImage? {
-        decoder.image(at: time, maxSize: 1280)
+    func image(at time: Double, maxSize: CGFloat) -> CGImage? {
+        decoder.image(at: time, maxSize: maxSize)
     }
 }
 
@@ -73,6 +73,7 @@ final class DecodedPreview: ObservableObject {
     private let frames: PreviewFrames
     private let fps: Double
     private var requestedTime: Double?
+    private var requestedFast: Bool = false
     private var task: Task<Void, Never>?
 
     init(decoder: VideoDecoder) {
@@ -81,17 +82,19 @@ final class DecodedPreview: ObservableObject {
         show(0)
     }
 
-    func show(_ time: Double) {
+    func show(_ time: Double, fast: Bool = false) {
         guard time.isFinite else { return }
-        if let previous = requestedTime, abs(previous - time) < 0.5 / fps { return }
+        if let previous = requestedTime, abs(previous - time) < 0.5 / fps, requestedFast == fast { return }
         requestedTime = time
+        requestedFast = fast
         guard task == nil else { return }
         task = Task { [weak self, frames] in
             while let target = self?.requestedTime {
-                let frame = await frames.image(at: target)
+                let isFast = self?.requestedFast ?? false
+                let frame = await frames.image(at: target, maxSize: isFast ? 640 : 1280)
                 guard let self else { return }
                 if let frame { self.image = frame }
-                if target == self.requestedTime { break }
+                if target == self.requestedTime && isFast == self.requestedFast { break }
             }
             self?.task = nil
         }

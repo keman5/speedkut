@@ -82,6 +82,7 @@ final class ExportManager: ObservableObject {
     private var activeJobID: UUID?
     private var activeSessionBox: ActiveExportSessionBox?
     private var isPausingForBackground = false
+    private var lastBackgroundTimestamp: CFAbsoluteTime = 0
     private var userPausedJobIDs: Set<UUID> = []
     private var cancelledJobIDs: Set<UUID> = []
     private var powerObserver: NSObjectProtocol?
@@ -379,6 +380,7 @@ final class ExportManager: ObservableObject {
 
     #if os(iOS)
     private func handleDidEnterBackground() {
+        lastBackgroundTimestamp = CFAbsoluteTimeGetCurrent()
         syncRuntimeState()
         guard incompleteJobsCount > 0 else { return }
         isPausingForBackground = false
@@ -514,8 +516,8 @@ final class ExportManager: ObservableObject {
         let keptClips = snapshot.keptClips ?? MediaEngine.reconstructClips(from: snapshot.chunks)
         var didDirectPassthrough = false
 
-        // 快速通道：未有历史分片时优先尝试单次无损直出（支持 .mp4 / .mov，零重编码、数秒内完成）
-        if completedSet.isEmpty && !keptClips.isEmpty {
+        // 仅短片（单分片）走单次直出；多分片任务走逐分片无损直出检查点，后台返回后可精准从上次进度续导
+        if snapshot.chunks.count <= 1 && completedSet.isEmpty && !keptClips.isEmpty {
             updateJob(jobID) { job in
                 job.usedPassthrough = true
             }
@@ -754,7 +756,7 @@ final class ExportManager: ObservableObject {
             markPaused(jobID: jobID, reason: .user)
             return true
         }
-        if isPausingForBackground || isAppInBackground {
+        if isPausingForBackground || isAppInBackground || (CFAbsoluteTimeGetCurrent() - lastBackgroundTimestamp) < 4.0 {
             markPaused(jobID: jobID, reason: .background)
             return true
         }

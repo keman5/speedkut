@@ -31,6 +31,13 @@ final class InteractionGate: @unchecked Sendable {
         lock.unlock()
     }
 
+    var isUserInteracting: Bool {
+        lock.lock()
+        let active = CFAbsoluteTimeGetCurrent() < activeUntil
+        lock.unlock()
+        return active
+    }
+
     var isActive: Bool {
         lock.lock()
         let active = exportActive || CFAbsoluteTimeGetCurrent() < activeUntil
@@ -41,6 +48,12 @@ final class InteractionGate: @unchecked Sendable {
     func waitIfActive() async {
         while !Task.isCancelled && isActive {
             try? await Task.sleep(nanoseconds: 45_000_000)
+        }
+    }
+
+    func waitIfUserInteracting() async {
+        while !Task.isCancelled && isUserInteracting {
+            try? await Task.sleep(nanoseconds: 35_000_000)
         }
     }
 }
@@ -309,15 +322,57 @@ actor MediaEngine {
             return cached
         }
 
-        let asset: AVURLAsset
+        // 快速路径：非原生格式直接进程内调用 SCReadAudio，跳过 DecodedAudio 的 AVAssetResourceLoader XPC 往返（提速 50x+）
         if let decodedInfo {
-            guard decodedInfo.hasAudio, let audio = DecodedAudio.asset(for: url, info: decodedInfo) else {
+            guard decodedInfo.hasAudio, let handle = SCOpen(url.path, true, nil) else {
                 return Array(repeating: 0.3, count: safeBins)
             }
-            asset = audio
-        } else {
-            asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
+            defer { SCClose(handle) }
+
+            let sampleRate = 48_000.0
+            let totalFrames = max(1, Int64((safeDuration * sampleRate).rounded()))
+            let chunkFrames: Int32 = 65_536
+            var pcmBytes = [UInt8](repeating: 0, count: Int(chunkFrames) * 4)
+            var sumAbs = Array(repeating: Float(0), count: safeBins)
+            var counts = Array(repeating: Int(0), count: safeBins)
+            let frameStride = max(1, Int(sampleRate / 120.0))
+            var frameCursor: Int64 = 0
+            var iter = 0
+
+            while frameCursor < totalFrames {
+                if Task.isCancelled { return Array(repeating: 0.3, count: safeBins) }
+                iter &+= 1
+                if (iter & 7) == 0 && InteractionGate.shared.isUserInteracting {
+                    await InteractionGate.shared.waitIfUserInteracting()
+                }
+                let toRead = Int32(min(Int64(chunkFrames), totalFrames - frameCursor))
+                let ok = pcmBytes.withUnsafeMutableBytes { raw -> Bool in
+                    guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return false }
+                    return SCReadAudio(handle, frameCursor, toRead, base)
+                }
+                if !ok { break }
+
+                let baseSec = Double(frameCursor) / sampleRate
+                pcmBytes.withUnsafeBytes { rawBuf in
+                    var f = 0
+                    let count = Int(toRead)
+                    while f < count {
+                        let sample = rawBuf.loadUnaligned(fromByteOffset: f * 4, as: Int16.self)
+                        let t = baseSec + Double(f) / sampleRate
+                        let ratio = min(0.9999, max(0.0, t / safeDuration))
+                        let bin = min(safeBins - 1, max(0, Int(ratio * Double(safeBins))))
+                        sumAbs[bin] += abs(Float(sample)) / 32768.0
+                        counts[bin] += 1
+                        f += frameStride
+                    }
+                }
+                frameCursor += Int64(toRead)
+            }
+
+            return Self.finalizeWaveform(sumAbs: sumAbs, counts: counts, safeBins: safeBins, cacheFile: cacheFile)
         }
+
+        let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
         guard let track = try? await asset.loadTracks(withMediaType: .audio).first else {
             // 无音轨时返回平直线，避免误判静音
             return Array(repeating: 0.3, count: safeBins)
@@ -359,8 +414,8 @@ actor MediaEngine {
                 return Array(repeating: 0.3, count: safeBins)
             }
             bufferCounter &+= 1
-            if (bufferCounter & 31) == 0 && InteractionGate.shared.isActive {
-                await InteractionGate.shared.waitIfActive()
+            if (bufferCounter & 255) == 0 && InteractionGate.shared.isUserInteracting {
+                await InteractionGate.shared.waitIfUserInteracting()
             }
             guard let sampleBuffer = output.copyNextSampleBuffer() else { break }
             let ptsSeconds = CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds
@@ -378,39 +433,66 @@ actor MediaEngine {
             let bytesPerFrame = MemoryLayout<Int16>.size * channelCount
             guard totalLength >= bytesPerFrame else { continue }
 
-            // 安全拷贝到字节数组，彻底规避非连续 CMBlockBuffer 与内存未对齐崩溃
-            if scratchBytes.count < totalLength {
-                scratchBytes = [UInt8](repeating: 0, count: totalLength)
-            }
-            let copyStatus = scratchBytes.withUnsafeMutableBytes { rawBuf -> OSStatus in
-                guard let base = rawBuf.baseAddress else { return kCMBlockBufferBadPointerParameterErr }
-                return CMBlockBufferCopyDataBytes(blockBuffer, atOffset: 0, dataLength: totalLength, destination: base)
-            }
-            guard copyStatus == kCMBlockBufferNoErr else { continue }
-
             let frameCount = totalLength / bytesPerFrame
-            // 每秒采样约 250 帧用于包络计算，兼顾精度与速度
-            let frameStride = max(1, Int(actualSampleRate / 250.0))
+            // 每秒采样约 120 帧用于包络计算，兼顾精度与速度
+            let frameStride = max(1, Int(actualSampleRate / 120.0))
+            let invDuration = 1.0 / safeDuration
+            let invSampleRate = 1.0 / actualSampleRate
+            let binsDouble = Double(safeBins)
 
-            scratchBytes.withUnsafeBytes { rawBuf in
+            @inline(__always)
+            func accumulate(rawBuf: UnsafeRawBufferPointer) {
                 var frame = 0
                 while frame < frameCount {
                     let byteOffset = frame * bytesPerFrame
                     let sample = rawBuf.loadUnaligned(fromByteOffset: byteOffset, as: Int16.self)
-                    let t = ptsSeconds + Double(frame) / actualSampleRate
-                    let ratio = t / safeDuration
+                    let t = ptsSeconds + Double(frame) * invSampleRate
+                    let ratio = t * invDuration
                     if ratio.isFinite {
                         let clampedRatio = min(0.9999, max(0.0, ratio))
-                        let bin = min(safeBins - 1, max(0, Int(clampedRatio * Double(safeBins))))
-                        let norm = abs(Float(sample)) / 32768.0
-                        sumAbs[bin] += norm
+                        let bin = min(safeBins - 1, max(0, Int(clampedRatio * binsDouble)))
+                        sumAbs[bin] += abs(Float(sample)) / 32768.0
                         counts[bin] += 1
                     }
                     frame += frameStride
                 }
             }
+
+            // 优先零拷贝直接读取连续 CMBlockBuffer，避免 10 分钟视频上百 MB 的逐包内存拷贝
+            var lengthAtOffset = 0
+            var totalLenOut = 0
+            var dataPointer: UnsafeMutablePointer<CChar>?
+            let ptrStatus = CMBlockBufferGetDataPointer(
+                blockBuffer,
+                atOffset: 0,
+                lengthAtOffsetOut: &lengthAtOffset,
+                totalLengthOut: &totalLenOut,
+                dataPointerOut: &dataPointer
+            )
+            if ptrStatus == kCMBlockBufferNoErr, let dataPointer, lengthAtOffset >= totalLength {
+                accumulate(rawBuf: UnsafeRawBufferPointer(start: dataPointer, count: totalLength))
+            } else {
+                if scratchBytes.count < totalLength {
+                    scratchBytes = [UInt8](repeating: 0, count: totalLength)
+                }
+                let copyStatus = scratchBytes.withUnsafeMutableBytes { rawBuf -> OSStatus in
+                    guard let base = rawBuf.baseAddress else { return kCMBlockBufferBadPointerParameterErr }
+                    return CMBlockBufferCopyDataBytes(blockBuffer, atOffset: 0, dataLength: totalLength, destination: base)
+                }
+                guard copyStatus == kCMBlockBufferNoErr else { continue }
+                scratchBytes.withUnsafeBytes { accumulate(rawBuf: $0) }
+            }
         }
 
+        return Self.finalizeWaveform(sumAbs: sumAbs, counts: counts, safeBins: safeBins, cacheFile: cacheFile)
+    }
+
+    private nonisolated static func finalizeWaveform(
+        sumAbs: [Float],
+        counts: [Int],
+        safeBins: Int,
+        cacheFile: URL?
+    ) -> [Float] {
         var means = Array(repeating: Float(0.05), count: safeBins)
         var lastValue: Float = 0.05
         for b in 0..<safeBins {
@@ -765,7 +847,7 @@ actor MediaEngine {
     }
 
     /// 将保留片段切分为不超过 `maxChunkDuration` 秒的检查点分片，支持随时暂停与断点续导
-    nonisolated static func buildChunks(from keptClips: [ClipSegment], maxChunkDuration: Double = 45.0) -> [ExportChunk] {
+    nonisolated static func buildChunks(from keptClips: [ClipSegment], maxChunkDuration: Double = 15.0) -> [ExportChunk] {
         var chunks: [ExportChunk] = []
         var idx = 0
         for clip in keptClips {
@@ -859,45 +941,68 @@ actor MediaEngine {
 
         let fm = FileManager.default
         try? fm.createDirectory(at: outputURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let tmpURL = outputURL.deletingLastPathComponent()
-            .appendingPathComponent("tmp_chunk_\(chunk.index)_\(UUID().uuidString).mp4")
-        try? fm.removeItem(at: tmpURL)
 
-        guard let session = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetHighestQuality) else {
-            throw MediaEngineError.exportSessionCreationFailed
-        }
-        session.outputURL = tmpURL
-        session.outputFileType = .mp4
-        session.shouldOptimizeForNetworkUse = false
-        sessionBox.set(session)
+        // 优先无损直出分片（秒级落盘且保留断点检查点），不支持或失败时自动回退重编码
+        let presets = [AVAssetExportPresetPassthrough, AVAssetExportPresetHighestQuality]
+        var lastErrorMsg = L10n.t("error.unknown")
 
-        let progressTask = Task {
-            while !Task.isCancelled {
-                progressHandler(Double(session.progress))
-                try? await Task.sleep(nanoseconds: 100_000_000)
-            }
-        }
-
-        await session.export()
-        progressTask.cancel()
-        sessionBox.set(nil)
-
-        switch session.status {
-        case .completed:
-            try? fm.removeItem(at: outputURL)
-            try fm.moveItem(at: tmpURL, to: outputURL)
-            progressHandler(1.0)
-        case .cancelled:
-            try? fm.removeItem(at: tmpURL)
-            throw MediaEngineError.exportCancelled
-        default:
-            try? fm.removeItem(at: tmpURL)
+        for (presetIndex, preset) in presets.enumerated() {
             if sessionBox.isCancelled || Task.isCancelled {
                 throw MediaEngineError.exportCancelled
             }
-            let msg = session.error?.localizedDescription ?? L10n.t("error.unknown")
-            throw MediaEngineError.exportFailed(msg)
+            guard let session = AVAssetExportSession(asset: composition, presetName: preset),
+                  session.supportedFileTypes.contains(.mp4) else {
+                continue
+            }
+
+            let tmpURL = outputURL.deletingLastPathComponent()
+                .appendingPathComponent("tmp_chunk_\(chunk.index)_\(UUID().uuidString).mp4")
+            try? fm.removeItem(at: tmpURL)
+
+            session.outputURL = tmpURL
+            session.outputFileType = .mp4
+            session.shouldOptimizeForNetworkUse = false
+            sessionBox.set(session)
+
+            let progressTask = Task {
+                while !Task.isCancelled {
+                    progressHandler(Double(session.progress))
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                }
+            }
+
+            await session.export()
+            progressTask.cancel()
+            sessionBox.set(nil)
+
+            switch session.status {
+            case .completed:
+                let fileSize = (try? fm.attributesOfItem(atPath: tmpURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+                if fileSize > 0 {
+                    try? fm.removeItem(at: outputURL)
+                    try fm.moveItem(at: tmpURL, to: outputURL)
+                    progressHandler(1.0)
+                    return
+                }
+                try? fm.removeItem(at: tmpURL)
+                if presetIndex == presets.count - 1 {
+                    throw MediaEngineError.exportFailed(L10n.t("error.unknown"))
+                }
+            case .cancelled:
+                try? fm.removeItem(at: tmpURL)
+                throw MediaEngineError.exportCancelled
+            default:
+                try? fm.removeItem(at: tmpURL)
+                if sessionBox.isCancelled || Task.isCancelled {
+                    throw MediaEngineError.exportCancelled
+                }
+                lastErrorMsg = session.error?.localizedDescription ?? L10n.t("error.unknown")
+                if presetIndex == presets.count - 1 {
+                    throw MediaEngineError.exportFailed(lastErrorMsg)
+                }
+            }
         }
+        throw MediaEngineError.exportFailed(lastErrorMsg)
     }
 
     /// Use AVFoundation edit lists to preserve AAC priming and video decode timestamps.
