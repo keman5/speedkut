@@ -192,6 +192,37 @@ final class DecoderAndLoaderTests: XCTestCase {
     }
 
     @MainActor
+    func testMobileScrubPreservesFineLinesAndColor() async throws {
+        let url = tempDir.appendingPathComponent("detail.mp4")
+        // 每四个像素一组黑白线。缩到 320 再放大会把它们混成一片。
+        let pattern = "nullsrc=size=1280x720:rate=10:duration=1," +
+            "geq=lum='if(lt(mod(X,4),2),16,235)':cb=128:cr=128," +
+            "drawbox=x=640:y=0:w=640:h=720:color=red:t=fill"
+        try runFFmpeg(["-f", "lavfi", "-i", pattern, "-c:v", "libx264", "-preset", "ultrafast", url.path])
+        let preview = MobileScrubPreview()
+        defer { preview.reset() }
+        let clip = ClipSegment(id: "detail", srcStart: 0, srcEnd: 1, markedDelete: false, tag: "")
+        let asset = AVURLAsset(url: url)
+        preview.prepare(at: 0, asset: asset)
+        for _ in 0..<200 where !preview.hasCachedFrame(at: 0, in: clip) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        preview.show(0, in: clip, asset: asset) { _ in XCTFail("Expected cached frame") }
+        let image = try XCTUnwrap(preview.layer.contents) as! CGImage
+        XCTAssertEqual(image.width, 768)
+        XCTAssertEqual(image.height, 432)
+        let bytes = try XCTUnwrap(image.dataProvider?.data) as Data
+        let row = image.bytesPerRow * (image.height / 2)
+        let stripes = (1..<image.width / 3).map { Int(bytes[row + $0 * 4]) }
+        XCTAssertGreaterThan(try XCTUnwrap(stripes.max()) - XCTUnwrap(stripes.min()), 80)
+        let red = row + (image.width * 3 / 4) * 4
+        XCTAssertGreaterThan(bytes[red + 2], 220)
+        XCTAssertLessThan(bytes[red + 1], 45)
+        XCTAssertLessThan(bytes[red], 45)
+        XCTAssertEqual(bytes[red + 3], 255)
+    }
+
+    @MainActor
     func testMobileScrubPreparesBidirectionalFramesAndRejectsLateReads() async throws {
         let url = tempDir.appendingPathComponent("window.mp4")
         try runFFmpeg([

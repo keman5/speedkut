@@ -107,10 +107,6 @@ final class ProjectStore: ObservableObject {
         activeScopedURL?.stopAccessingSecurityScopedResource()
     }
 
-    var selectedFolderName: String? {
-        selectedFolderURL?.lastPathComponent
-    }
-
     private func ensureDirectories() {
         try? fileManager.createDirectory(at: rootDir, withIntermediateDirectories: true)
         try? fileManager.createDirectory(at: coversDir, withIntermediateDirectories: true)

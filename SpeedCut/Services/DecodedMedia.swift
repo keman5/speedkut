@@ -137,8 +137,13 @@ private actor PreviewFrames {
     let decoder: VideoDecoder
     init(_ decoder: VideoDecoder) { self.decoder = decoder }
 
-    func image(at time: Double, maxSize: CGFloat, fast: Bool) -> CGImage? {
-        decoder.image(at: time, maxSize: maxSize, fast: fast)
+    func image(at time: Double, fast: Bool) -> CGImage? {
+        #if os(iOS)
+        let scrubSize = MobileScrubPreview.maxEdge
+        #else
+        let scrubSize = 480.0
+        #endif
+        return decoder.image(at: time, maxSize: fast ? scrubSize : 1280, fast: fast)
     }
 }
 
@@ -167,7 +172,7 @@ final class DecodedPreview: ObservableObject {
         task = Task { [weak self, frames] in
             while let target = self?.requestedTime {
                 let isFast = self?.requestedFast ?? false
-                let frame = await frames.image(at: target, maxSize: isFast ? 480 : 1280, fast: isFast)
+                let frame = await frames.image(at: target, fast: isFast)
                 guard let self else { return }
                 if let frame { self.image = frame }
                 if target == self.requestedTime && isFast == self.requestedFast { break }

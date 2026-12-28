@@ -59,6 +59,7 @@ struct SCDecoder {
     struct SwsContext *scale;
     SwrContext *resample;
     double origin, position, fps;
+    bool scrubOnly;
     bool draining;
     uint8_t *audio;
     int64_t audioStart;
@@ -164,6 +165,7 @@ double SCNextVideoKeyframe(const SCDecoder *d, double seconds) {
 
 // Only the independent preview handle can skip deblocking and non-reference pictures.
 void SCConfigureScrubDecoder(SCDecoder *d) {
+    d->scrubOnly = true;
     d->codec->skip_loop_filter = AVDISCARD_ALL;
     if (d->codec->width >= 1280 && d->fps >= 24) {
         d->codec->skip_frame = AVDISCARD_NONREF;
@@ -298,7 +300,8 @@ bool SCReadVideoNV12(SCDecoder *d, double seconds, uint8_t *yPlane, int yStride,
     if (!advanceVideoTo(d, seconds)) return false;
     AVFrame *f = d->frame;
     d->scale = sws_getCachedContext(d->scale, f->width, f->height, f->format,
-                                    width, height, AV_PIX_FMT_NV12, SWS_BILINEAR, NULL, NULL, NULL);
+                                    width, height, AV_PIX_FMT_NV12,
+                                    d->scrubOnly ? SWS_FAST_BILINEAR : SWS_BILINEAR, NULL, NULL, NULL);
     if (!d->scale) return false;
     configureSwsColorspace(d->scale, f, false);
     uint8_t *planes[] = {yPlane, uvPlane, NULL, NULL};

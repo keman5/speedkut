@@ -69,9 +69,11 @@ struct ExportProgressEntryButton: View {
                                 .stroke(ClipFlowTheme.borderStrong, lineWidth: 1)
                         }
 
-                        Image(systemName: manager.hasPausedJob && !manager.hasRunningJob ? "pause.fill" : "square.and.arrow.up")
-                            .font(.system(size: manager.hasPausedJob && !manager.hasRunningJob ? 10.5 : 12.5, weight: .semibold))
+                        let showPause = manager.hasPausedJob && !manager.hasRunningJob
+                        Image(systemName: showPause ? "pause.fill" : "square.and.arrow.up")
+                            .font(.system(size: showPause ? 10.5 : 12.5, weight: .semibold))
                             .foregroundStyle(hasIncomplete ? ringColor : ClipFlowTheme.textSecondary)
+                            .offset(y: showPause ? 0 : -1)
                     }
                     .frame(width: 30, height: 30)
 

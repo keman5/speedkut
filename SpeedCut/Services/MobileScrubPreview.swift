@@ -1,4 +1,5 @@
 import AVFoundation
+import Accelerate
 import QuartzCore
 import CoreImage
 #if os(iOS)
@@ -45,7 +46,75 @@ private struct ScrubWindows: Sendable {
     }
 }
 
-/// 顺序解码后直接缓存可绘制的小图，不占用解码器的原尺寸缓冲。
+/// 预读时按 NV12 保存，只有真正要上屏的帧才展开为 BGRA，每像素从 4 字节降到 1.5 字节。
+private struct ScrubPixels: Sendable {
+    private let width: Int
+    private let height: Int
+    private let stride: Int
+    private let bytes: Data
+    private let isHD: Bool
+
+    init?(decoder: VideoDecoder, time: Double, maxEdge: Double) {
+        let sourceWidth = Double(decoder.info.width)
+        let sourceHeight = Double(decoder.info.height)
+        let scale = min(1, maxEdge / max(sourceWidth, sourceHeight),
+                        sqrt(maxEdge * maxEdge * 9 / 16 / (sourceWidth * sourceHeight)))
+        let width = Int(sourceWidth * scale) & ~1
+        let height = Int(sourceHeight * scale) & ~1
+        guard width > 0, height > 0 else { return nil }
+        let stride = (width + 63) & ~63
+        var data = Data(count: stride * height * 3 / 2)
+        let ok = data.withUnsafeMutableBytes { bytes in
+            guard let base = bytes.baseAddress else { return false }
+            return decoder.readNV12(at: time, yPlane: base, yStride: stride,
+                                    uvPlane: base + stride * height, uvStride: stride,
+                                    width: width, height: height)
+        }
+        guard ok else { return nil }
+        self.width = width
+        self.height = height
+        self.stride = stride
+        self.bytes = data
+        isHD = decoder.info.isHD
+    }
+
+    // 与解码器输出的有限范围及高清、标清色彩矩阵配对。
+    private static func conversion(hd: Bool) -> vImage_YpCbCrToARGB? {
+        var range = vImage_YpCbCrPixelRange(Yp_bias: 16, CbCr_bias: 128, YpRangeMax: 235,
+                                            CbCrRangeMax: 240, YpMax: 235, YpMin: 16, CbCrMax: 240, CbCrMin: 16)
+        var info = vImage_YpCbCrToARGB()
+        guard let matrix = hd ? kvImage_YpCbCrToARGBMatrix_ITU_R_709_2 : kvImage_YpCbCrToARGBMatrix_ITU_R_601_4
+        else { return nil }
+        let status = vImageConvert_YpCbCrToARGB_GenerateConversion(
+            matrix, &range, &info, kvImage420Yp8_CbCr8, kvImageARGB8888, vImage_Flags(kvImageNoFlags))
+        return status == kvImageNoError ? info : nil
+    }
+
+    private static let hdConversion = conversion(hd: true)
+    private static let sdConversion = conversion(hd: false)
+
+    func image() -> CGImage? {
+        let flags = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        guard var info = isHD ? Self.hdConversion : Self.sdConversion,
+              let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: flags),
+              let output = context.data else { return nil }
+        return bytes.withUnsafeBytes { buffer in
+            guard let address = buffer.baseAddress else { return nil }
+            let base = UnsafeMutableRawPointer(mutating: address)
+            var y = vImage_Buffer(data: base, height: UInt(height), width: UInt(width), rowBytes: stride)
+            var uv = vImage_Buffer(data: base + stride * height, height: UInt(height / 2),
+                                   width: UInt(width / 2), rowBytes: stride)
+            var bgra = vImage_Buffer(data: output, height: UInt(height), width: UInt(width),
+                                     rowBytes: context.bytesPerRow)
+            let status = vImageConvert_420Yp8_CbCr8ToARGB8888(
+                &y, &uv, &bgra, &info, [3, 2, 1, 0], 255, vImage_Flags(kvImageDoNotTile))
+            return status == kvImageNoError ? context.makeImage() : nil
+        }
+    }
+}
+
+/// 顺序解码，不占用解码器的原尺寸缓冲。
 private actor ScrubPage {
     private var windows = ScrubWindows()
     private var decoder: VideoDecoder?
@@ -58,8 +127,20 @@ private actor ScrubPage {
     }
 
     struct Frame: Sendable {
+        enum Content: Sendable {
+            case bitmap(CGImage)
+            case video(ScrubPixels)
+        }
+
         let time: Double
-        let image: CGImage
+        let content: Content
+
+        func makeImage() -> CGImage? {
+            switch content {
+            case .bitmap(let image): image
+            case .video(let pixels): pixels.image()
+            }
+        }
     }
 
     private func canRead(interactive: Bool) -> Bool {
@@ -124,7 +205,7 @@ private actor ScrubPage {
             guard let image = autoreleasepool(invoking: {
                 Self.thumbnail(buffer, orientation: orientation)
             }) else { return false }
-            batch.append(Frame(time: time, image: image))
+            batch.append(Frame(time: time, content: .bitmap(image)))
             if batch.count == 6 || (interactive && next == 0) {
                 guard canRead(interactive: interactive),
                       let newRate = await publish(batch) else { return false }
@@ -150,12 +231,20 @@ private actor ScrubPage {
             // 页首换算为流时间戳后向下取整，浮点误差可能退回上一个关键帧。
             // 只给页首留 1 微秒余量，缓存仍以实际解码时间为准。
             let request = next == start ? start + 0.000001 : next
-            guard !Task.isCancelled, let image = decoder.image(at: request, maxSize: 320, fast: true) else {
+            guard !Task.isCancelled else { return false }
+            let content: Frame.Content
+            // 复用快滑采样档位。只调整接下来解码的帧，折返时仍直接复用缓存。
+            let maxEdge = rate == MobileScrubPreview.fastRate ? 640.0 : MobileScrubPreview.maxEdge
+            if let pixels = ScrubPixels(decoder: decoder, time: request, maxEdge: maxEdge) {
+                content = .video(pixels)
+            } else if let image = decoder.image(at: request, maxSize: 640, fast: true) {
+                content = .bitmap(image)
+            } else {
                 return false
             }
             let time = decoder.frameTime
             if time.isFinite, time > lastTime, time < end {
-                batch.append(Frame(time: time, image: image))
+                batch.append(Frame(time: time, content: content))
                 lastTime = time
             }
             if batch.count == 3 || (interactive && next == start && !batch.isEmpty) {
@@ -174,7 +263,7 @@ private actor ScrubPage {
     private static func thumbnail(_ buffer: CVPixelBuffer, orientation: CGAffineTransform) -> CGImage? {
         let raw = CIImage(cvPixelBuffer: buffer).transformed(by: orientation)
         let size = raw.extent.size
-        let scale = min(1, 320 / max(size.width, size.height), sqrt(320 * 180 / (size.width * size.height)))
+        let scale = min(1, 640 / max(size.width, size.height), sqrt(640 * 360 / (size.width * size.height)))
         let image = raw.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         // 强制在后台完成像素转换，主线程只换图。
         return context.createCGImage(image, from: image.extent, format: .BGRA8,
@@ -184,6 +273,8 @@ private actor ScrubPage {
 
 @MainActor
 final class MobileScrubPreview {
+    nonisolated static let maxEdge = 768.0
+    fileprivate nonisolated static let fastRate = 10.0
     let layer = CALayer()
     private var asset: AVAsset?
     private let backgroundAllowed: @Sendable () -> Bool
@@ -202,7 +293,7 @@ final class MobileScrubPreview {
     private var step = 0.0
     private var direction = 0
     private var fast: Bool { abs(step) >= 0.075 }
-    private var previewRate: Double { fast ? 10 : 20 }
+    private var previewRate: Double { fast ? Self.fastRate : 20 }
     private(set) var displayedTime: Double?
     var isScrubbing: Bool { target != nil && !waitingForPlayer }
     #if os(iOS)
@@ -335,7 +426,7 @@ final class MobileScrubPreview {
                    let frame = batch.min(by: { abs($0.time - target.time) < abs($1.time - target.time) }),
                    self.direction != 0, (frame.time - target.time) * Double(self.direction) <= 0,
                    abs(frame.time - target.time) <= max(0.2, abs(self.step) * 15) {
-                    self.present(frame.image, at: frame.time)
+                    self.present(frame)
                 }
                 return self.previewRate
             }
@@ -383,16 +474,18 @@ final class MobileScrubPreview {
 
     private func presentCached() -> Bool {
         guard let target, let frame = cachedFrame(at: target.time, in: target.clip) else { return false }
-        present(frame.image, at: frame.time)
-        return true
+        return present(frame)
     }
 
-    private func present(_ image: CGImage, at time: Double) {
-        guard let target, contains(time, in: target.clip) else { return }
+    @discardableResult
+    private func present(_ frame: ScrubPage.Frame) -> Bool {
+        guard let target, contains(frame.time, in: target.clip) else { return false }
         if let displayedTime, contains(displayedTime, in: target.clip),
-           abs(displayedTime - target.time) <= abs(time - target.time) { return }
-        layer.contents = image
-        displayedTime = time
+           abs(displayedTime - target.time) <= abs(frame.time - target.time) { return true }
+        guard let bitmap = frame.makeImage() else { return false }
+        layer.contents = bitmap
+        displayedTime = frame.time
+        return true
     }
 
     /// 冷跳转只允许一个随机读取。完成时重新检查最新目标，避免旧帧盖住预取命中。
@@ -400,7 +493,7 @@ final class MobileScrubPreview {
         let images = generator ?? AVAssetImageGenerator(asset: asset)
         if generator == nil {
             images.appliesPreferredTrackTransform = true
-            images.maximumSize = CGSize(width: 384, height: 384)
+            images.maximumSize = CGSize(width: 960, height: 960)
             generator = images
         }
         randomRead = Task { [weak self] in
@@ -422,7 +515,7 @@ final class MobileScrubPreview {
                 // 长 GOP 下一个请求可能跨越许多触摸事件。只要更接近当前目标就显示，
                 // 否则持续拖动时可能丢弃所有已解出的帧。
                 if let result, latest.clip.id == request.clip.id {
-                    self.present(result.image, at: result.actualTime.seconds)
+                    self.present(ScrubPage.Frame(time: result.actualTime.seconds, content: .bitmap(result.image)))
                 } else if result == nil && !self.waitingForPlayer {
                     self.clearDisplay()
                     fallback(latest.time)

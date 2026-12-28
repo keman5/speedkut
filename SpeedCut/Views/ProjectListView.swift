@@ -62,16 +62,18 @@ struct RootTabView: View {
 
     var body: some View {
         ZStack(alignment: .bottom) {
-            Group {
-                switch selectedTab {
-                case .home:
-                    ProjectListView(
-                        store: store,
-                        editingProject: $editingProject,
-                        showTrashSheet: $showTrashSheet,
-                        showExportTasksSheet: $showExportTasksSheet
-                    )
-                case .settings:
+            ZStack {
+                ProjectListView(
+                    store: store,
+                    editingProject: $editingProject,
+                    showTrashSheet: $showTrashSheet,
+                    showExportTasksSheet: $showExportTasksSheet
+                )
+                .opacity(selectedTab == .home ? 1 : 0)
+                .allowsHitTesting(selectedTab == .home)
+                .accessibilityHidden(selectedTab != .home)
+
+                if selectedTab == .settings {
                     SettingsView(
                         store: store,
                         showTrashSheet: $showTrashSheet,
@@ -122,6 +124,7 @@ struct ProjectListView: View {
 
     @State private var showFolderPicker = false
     @AppStorage("speedcut.projectList.selectedFilter") private var selectedFilter: ProjectFilter = .all
+    @State private var visitedFilters: Set<ProjectFilter> = []
     @State private var revealedRowID: UUID?
 
     @State private var renamingProject: VideoProject?
@@ -144,8 +147,8 @@ struct ProjectListView: View {
         store.projects.filter { $0.completed }.count
     }
 
-    private var filteredProjects: [VideoProject] {
-        switch selectedFilter {
+    private func projects(for filter: ProjectFilter) -> [VideoProject] {
+        switch filter {
         case .all:
             return store.projects
         case .unedited:
@@ -179,10 +182,25 @@ struct ProjectListView: View {
                     noFolderEmptyState
                 } else if store.projects.isEmpty {
                     emptyFolderState
-                } else if filteredProjects.isEmpty {
-                    emptyFilterState
                 } else {
-                    projectList
+                    // 保留访问过的滚动容器，切换时连同半行偏移一起恢复。
+                    ZStack {
+                        ForEach(ProjectFilter.allCases) { filter in
+                            let active = filter == selectedFilter
+                            if active || visitedFilters.contains(filter) {
+                                let items = projects(for: filter)
+                                if items.isEmpty {
+                                    if active { emptyFilterState }
+                                } else {
+                                    projectList(items, filter: filter)
+                                        .opacity(active ? 1 : 0)
+                                        .allowsHitTesting(active)
+                                        .accessibilityHidden(!active)
+                                }
+                            }
+                        }
+                    }
+                    .id(store.selectedFolderURL)
                 }
             }
 
@@ -232,6 +250,14 @@ struct ProjectListView: View {
 
     // MARK: - 顶部标题栏
 
+    private func headerIcon(_ name: String) -> some View {
+        Image(systemName: name)
+            .resizable()
+            .font(.system(size: 13.5, weight: .semibold))
+            .scaledToFit()
+            .frame(width: 13.5, height: 15)
+    }
+
     private var headerBar: some View {
         HStack(alignment: .center) {
             VStack(alignment: .leading, spacing: 2) {
@@ -239,17 +265,7 @@ struct ProjectListView: View {
                     .font(.system(size: 28, weight: .heavy))
                     .foregroundStyle(.white)
 
-                if let folderName = store.selectedFolderName {
-                    HStack(spacing: 4) {
-                        Image(systemName: "folder.fill")
-                            .font(.system(size: 10, weight: .semibold))
-                        Text(folderName)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(ClipFlowTheme.textMuted)
-                } else {
+                if store.selectedFolderURL == nil {
                     Text(L10n.t("app.subtitle"))
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(ClipFlowTheme.textMuted)
@@ -259,18 +275,17 @@ struct ProjectListView: View {
             Spacer()
 
             HStack(spacing: 10) {
-                sortMenu
-
                 ExportProgressEntryButton(manager: ExportManager.shared) {
                     showExportTasksSheet = true
                 }
+
+                sortMenu
 
                 Button {
                     showTrashSheet = true
                 } label: {
                     ZStack(alignment: .topTrailing) {
-                        Image(systemName: "trash")
-                            .font(.system(size: 13.5, weight: .semibold))
+                        headerIcon("trash")
                             .foregroundStyle(store.trashedProjects.isEmpty ? ClipFlowTheme.textSecondary : ClipFlowTheme.textPrimary)
                             .frame(width: 30, height: 30)
                             .background(ClipFlowTheme.bgSurface)
@@ -368,9 +383,7 @@ struct ProjectListView: View {
             }
             .pickerStyle(.inline)
         } label: {
-            Image(systemName: "arrow.up.arrow.down")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(ClipFlowTheme.textPrimary)
+            Color.clear
                 .frame(width: 30, height: 30)
                 .contentShape(Circle())
         }
@@ -381,6 +394,13 @@ struct ProjectListView: View {
         #endif
         .frame(width: 30, height: 30)
         .background(ClipFlowTheme.bgSurface, in: Circle())
+        .overlay {
+            // 在菜单外按原比例绘制，避免系统菜单重设符号尺寸。
+            headerIcon("arrow.up.arrow.down")
+                .foregroundStyle(ClipFlowTheme.textPrimary)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
         .overlay(Circle().stroke(ClipFlowTheme.borderStrong, lineWidth: 1).allowsHitTesting(false))
         .focusEffectDisabled()
         .accessibilityLabel(L10n.t("list.sort.title"))
@@ -501,6 +521,7 @@ struct ProjectListView: View {
 
                 Button {
                     withAnimation(.easeOut(duration: 0.16)) {
+                        visitedFilters.insert(selectedFilter)
                         selectedFilter = filter
                         revealedRowID = nil
                     }
@@ -551,7 +572,7 @@ struct ProjectListView: View {
 
     // MARK: - 项目列表
 
-    private var projectList: some View {
+    private func projectList(_ projects: [VideoProject], filter: ProjectFilter) -> some View {
         GeometryReader { geo in
             #if os(macOS)
             let useGrid = true
@@ -571,7 +592,7 @@ struct ProjectListView: View {
 
                 ScrollView {
                     LazyVGrid(columns: columns, spacing: spacing) {
-                        ForEach(filteredProjects) { project in
+                        ForEach(projects) { project in
                             let exists = store.videoExists(project)
                             GridProjectCardView(
                                 project: project,
@@ -586,7 +607,7 @@ struct ProjectListView: View {
                             .confirmationDialog(
                                 L10n.f("list.delete.confirm.title", project.title),
                                 isPresented: Binding(
-                                    get: { deletingProject?.id == project.id },
+                                    get: { selectedFilter == filter && deletingProject?.id == project.id },
                                     set: { if !$0 && deletingProject?.id == project.id { deletingProject = nil } }
                                 ),
                                 titleVisibility: .visible
@@ -617,7 +638,7 @@ struct ProjectListView: View {
             } else {
                 ScrollView {
                     LazyVStack(spacing: 10) {
-                        ForEach(filteredProjects) { project in
+                        ForEach(projects) { project in
                             let exists = store.videoExists(project)
                             SwipeableProjectRow(
                                 projectID: project.id,
@@ -649,7 +670,7 @@ struct ProjectListView: View {
                             .confirmationDialog(
                                 L10n.f("list.delete.confirm.title", project.title),
                                 isPresented: Binding(
-                                    get: { deletingProject?.id == project.id },
+                                    get: { selectedFilter == filter && deletingProject?.id == project.id },
                                     set: { if !$0 && deletingProject?.id == project.id { deletingProject = nil } }
                                 ),
                                 titleVisibility: .visible
