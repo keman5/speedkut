@@ -22,11 +22,17 @@ enum DecodedExport {
         let video = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.h264,
             AVVideoWidthKey: width, AVVideoHeightKey: height,
-            AVVideoCompressionPropertiesKey: [AVVideoAllowFrameReorderingKey: false]
+            AVVideoCompressionPropertiesKey: [
+                AVVideoAllowFrameReorderingKey: false,
+                AVVideoExpectedSourceFrameRateKey: Int(info.fps.rounded())
+            ]
         ])
+        // 直接使用 VideoToolbox 硬件编码器原生 NV12 + IOSurface，省去 CPU YUV→BGRA 与 GPU BGRA→NV12 双重转换
         let pixels = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: video, sourcePixelBufferAttributes: [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-            kCVPixelBufferWidthKey as String: width, kCVPixelBufferHeightKey as String: height
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            kCVPixelBufferWidthKey as String: width,
+            kCVPixelBufferHeightKey as String: height,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:]
         ])
         guard writer.canAdd(video) else { throw invalid }
         writer.add(video)
@@ -78,10 +84,21 @@ enum DecodedExport {
                     var buffer: CVPixelBuffer?
                     guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer) == kCVReturnSuccess,
                           let buffer, CVPixelBufferLockBaseAddress(buffer, []) == kCVReturnSuccess else { throw invalid }
-                    let ok = CVPixelBufferGetBaseAddress(buffer).map {
-                        decoder.read(at: clip.srcStart + Double(sample) / 48000, into: $0,
-                                     width: width, height: height, stride: CVPixelBufferGetBytesPerRow(buffer))
-                    } ?? false
+                    let ok: Bool
+                    if let yBase = CVPixelBufferGetBaseAddressOfPlane(buffer, 0),
+                       let uvBase = CVPixelBufferGetBaseAddressOfPlane(buffer, 1) {
+                        ok = decoder.readNV12(
+                            at: clip.srcStart + Double(sample) / 48000,
+                            yPlane: yBase,
+                            yStride: CVPixelBufferGetBytesPerRowOfPlane(buffer, 0),
+                            uvPlane: uvBase,
+                            uvStride: CVPixelBufferGetBytesPerRowOfPlane(buffer, 1),
+                            width: width,
+                            height: height
+                        )
+                    } else {
+                        ok = false
+                    }
                     CVPixelBufferUnlockBaseAddress(buffer, [])
                     guard ok, pixels.append(buffer, withPresentationTime: time) else { throw writer.error ?? invalid }
                 }

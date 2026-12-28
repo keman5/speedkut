@@ -74,6 +74,7 @@ final class EditorViewModel: ObservableObject {
             syncActiveClipState()
             if !isTrimmingBoundary {
                 schedulePersist()
+                schedulePreExport()
             }
         }
     }
@@ -154,6 +155,8 @@ final class EditorViewModel: ObservableObject {
 
     // 震动反馈
     private let haptics = PlatformHaptics()
+    // 编辑期后台静默预导出调度器（交互时立即让路，绝不影响搓轨与音频）
+    private let preExport = PreExportCoordinator()
 
     var isLoadingVideo: Bool {
         isAnalyzingWave
@@ -304,6 +307,7 @@ final class EditorViewModel: ObservableObject {
                 guard let self, !Task.isCancelled else { return }
                 self.waveform = wave
                 self.isAnalyzingWave = false
+                self.schedulePreExport()
             }
         }
     }
@@ -338,6 +342,7 @@ final class EditorViewModel: ObservableObject {
 
     func teardown() {
         flushPersist()
+        preExport.teardown()
         #if os(iOS)
         displayLink?.invalidate()
         displayLink = nil
@@ -524,6 +529,7 @@ final class EditorViewModel: ObservableObject {
 
     func togglePlay() {
         InteractionGate.shared.markActive(duration: 0.5)
+        preExport.suspendForInteraction()
         settleWorkItem?.cancel()
         scrubAudio.stop()
         inertiaVelocityPx = 0
@@ -592,6 +598,7 @@ final class EditorViewModel: ObservableObject {
     @discardableResult
     func onTrackTouchDown() -> Bool {
         InteractionGate.shared.markActive()
+        preExport.suspendForInteraction()
         settleWorkItem?.cancel()
         let wasSliding = isCoastingInertia || abs(inertiaVelocityPx) > 0.22
         capturedCoastingVelocityPx = 0
@@ -625,6 +632,7 @@ final class EditorViewModel: ObservableObject {
 
     func beginScrub(initialDx: Double) {
         InteractionGate.shared.markActive()
+        preExport.suspendForInteraction()
         settleWorkItem?.cancel()
         if isPlaying { pause() }
         hasBumpedStageThisSwipe = false
@@ -701,7 +709,19 @@ final class EditorViewModel: ObservableObject {
         if !isCoastingInertia {
             scrubAudio.scheduleStop()
             requestExactSettleCoalesced()
+            schedulePreExport()
         }
+    }
+
+    private func schedulePreExport() {
+        preExport.schedule(
+            sourceURL: videoURL,
+            clips: clips,
+            currentSrcTime: currentResolution?.srcTime ?? 0,
+            cacheDir: cacheDir,
+            isAnalyzingWave: isAnalyzingWave,
+            isPlaying: isPlaying
+        )
     }
 
     /// 松手惯性：

@@ -17,6 +17,7 @@ typedef struct {
 SCDecoder *SCOpen(const char *path, bool audio, SCMediaInfo *info);
 void SCClose(SCDecoder *decoder);
 bool SCReadVideo(SCDecoder *decoder, double seconds, uint8_t *bgra, int width, int height, int stride);
+bool SCReadVideoNV12(SCDecoder *decoder, double seconds, uint8_t *yPlane, int yStride, uint8_t *uvPlane, int uvStride, int width, int height);
 bool SCReadAudio(SCDecoder *decoder, int64_t firstSample, int frames, uint8_t *stereoPCM);
 #endif
 

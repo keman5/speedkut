@@ -29,6 +29,7 @@ struct ExportJob: Identifiable, Codable, Equatable {
     let deleteOriginalAfterExport: Bool
     let keptClipCount: Int
     let keptClips: [ClipSegment]?
+    let cacheDirPath: String?
     let chunks: [ExportChunk]
     var completedChunkIndices: [Int]
     var status: ExportJobStatus
@@ -145,6 +146,11 @@ final class ExportManager: ObservableObject {
 
     func attachStore(_ store: ProjectStore) {
         self.store = store
+        // 清理过期/超限的后台预导出缓存文件，避免占用过多磁盘空间
+        let cacheRoot = store.cacheDir
+        Task.detached(priority: .background) {
+            PreExportCache.pruneExpired(in: cacheRoot)
+        }
         // 应用启动恢复后，为已完成的历史导出任务与已完成项目补齐缺失的同名分割点 JSON
         backfillCompletedSplitPointsJSON()
         store.backfillCompletedProjectsSplitPointsJSON()
@@ -271,6 +277,7 @@ final class ExportManager: ObservableObject {
             deleteOriginalAfterExport: deleteOriginalAfterExport,
             keptClipCount: keptClips.count,
             keptClips: keptClips,
+            cacheDirPath: store?.projectCacheDir(for: project).path,
             chunks: chunks,
             completedChunkIndices: [],
             status: .queued,
@@ -503,6 +510,22 @@ final class ExportManager: ObservableObject {
             fileManager.fileExists(atPath: chunkURL(jobID: jobID, chunkIndex: idx).path)
         }
 
+        // 零拷贝复用编辑期间后台静默预导出的匹配分片（APFS 硬链接，0ms、0 额外空间）
+        if let cachePath = snapshot.cacheDirPath {
+            let cacheURL = URL(fileURLWithPath: cachePath)
+            for chunk in snapshot.chunks where !completedSet.contains(chunk.index) {
+                let dst = chunkURL(jobID: jobID, chunkIndex: chunk.index)
+                if PreExportCache.reuseCachedChunk(
+                    in: cacheURL,
+                    sourceURL: sourceURL,
+                    chunk: chunk,
+                    to: dst
+                ) {
+                    completedSet.insert(chunk.index)
+                }
+            }
+        }
+
         // 同步校验后的已完成分片
         updateJob(jobID) { job in
             job.completedChunkIndices = completedSet.sorted()
@@ -726,6 +749,9 @@ final class ExportManager: ObservableObject {
             }
 
             cleanupJobDirectory(jobID)
+            if let cachePath = snapshot.cacheDirPath {
+                PreExportCache.clear(cacheDir: URL(fileURLWithPath: cachePath))
+            }
             updateJob(jobID) { job in
                 job.status = .completed
                 job.pauseReason = nil
@@ -860,5 +886,266 @@ final class ExportManager: ObservableObject {
         try? fileManager.createDirectory(at: jobsRootDir, withIntermediateDirectories: true)
         guard let data = try? encoder.encode(jobs) else { return }
         try? data.write(to: manifestURL, options: [.atomic])
+    }
+}
+
+// MARK: - 编辑期后台静默预导出缓存（内容寻址 + 硬链接复用 + 自动过期/超限清理）
+
+enum PreExportCache {
+    static let folderName = "PreExport"
+    private static let maxAgeSeconds: TimeInterval = 3 * 24 * 3600 // 3 天自动过期
+    private static let maxTotalBytes: Int64 = 1_500_000_000 // 全局预导出缓存上限 1.5 GB
+
+    static func directory(in cacheDir: URL) -> URL {
+        cacheDir.appendingPathComponent(folderName, isDirectory: true)
+    }
+
+    static func sourceStamp(for sourceURL: URL) -> String {
+        let attrs = try? FileManager.default.attributesOfItem(atPath: sourceURL.path)
+        let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        let mtime = Int64(((attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0).rounded())
+        return "\(mtime)_\(size)"
+    }
+
+    static func fileName(stamp: String, chunk: ExportChunk) -> String {
+        let startMs = Int((chunk.srcStart * 1000.0).rounded())
+        let endMs = Int((chunk.srcEnd * 1000.0).rounded())
+        return "pre_\(stamp)_\(startMs)_\(endMs).mp4"
+    }
+
+    static func chunkURL(in cacheDir: URL, stamp: String, chunk: ExportChunk) -> URL {
+        directory(in: cacheDir).appendingPathComponent(fileName(stamp: stamp, chunk: chunk))
+    }
+
+    /// 导出时零拷贝硬链接复用已预导出分片（跨卷则自动回退拷贝）
+    static func reuseCachedChunk(
+        in cacheDir: URL,
+        sourceURL: URL,
+        chunk: ExportChunk,
+        to destinationURL: URL
+    ) -> Bool {
+        let fm = FileManager.default
+        let stamp = sourceStamp(for: sourceURL)
+        let src = chunkURL(in: cacheDir, stamp: stamp, chunk: chunk)
+        guard let size = (try? fm.attributesOfItem(atPath: src.path)[.size] as? NSNumber)?.int64Value,
+              size > 0 else {
+            return false
+        }
+        try? fm.createDirectory(at: destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? fm.removeItem(at: destinationURL)
+        do {
+            try fm.linkItem(at: src, to: destinationURL)
+            return true
+        } catch {
+            do {
+                try fm.copyItem(at: src, to: destinationURL)
+                return true
+            } catch {
+                return false
+            }
+        }
+    }
+
+    /// 清理当前项目中已失效的分片缓存（被用户修改/删除的片段与残留临时文件）
+    static func pruneStale(in cacheDir: URL, validFileNames: Set<String>) {
+        let fm = FileManager.default
+        let dir = directory(in: cacheDir)
+        guard let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return }
+        for url in items {
+            let name = url.lastPathComponent
+            if !validFileNames.contains(name) {
+                try? fm.removeItem(at: url)
+            }
+        }
+    }
+
+    /// 导出完成或清理项目时立即移除该项目的全部预导出缓存
+    static func clear(cacheDir: URL) {
+        try? FileManager.default.removeItem(at: directory(in: cacheDir))
+    }
+
+    /// 应用启动时全局扫描过期与超限预导出缓存（超 3 天删除 + 按 LRU 限制总容量 <= 1.5 GB）
+    static func pruneExpired(in cacheRootDir: URL) {
+        let fm = FileManager.default
+        guard let projectDirs = try? fm.contentsOfDirectory(
+            at: cacheRootDir,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+
+        let now = Date()
+        var surviving: [(url: URL, modDate: Date, size: Int64)] = []
+        var totalBytes: Int64 = 0
+
+        for projDir in projectDirs {
+            let preDir = directory(in: projDir)
+            guard let files = try? fm.contentsOfDirectory(
+                at: preDir,
+                includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+
+            for file in files {
+                let vals = try? file.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+                let mod = vals?.contentModificationDate ?? .distantPast
+                let size = Int64(vals?.fileSize ?? 0)
+                if file.lastPathComponent.hasPrefix("tmp_") || now.timeIntervalSince(mod) > maxAgeSeconds {
+                    try? fm.removeItem(at: file)
+                } else {
+                    surviving.append((file, mod, size))
+                    totalBytes += size
+                }
+            }
+        }
+
+        // 若仍超过全局容量上限，按最旧优先 LRU 淘汰
+        if totalBytes > maxTotalBytes {
+            let sorted = surviving.sorted { $0.modDate < $1.modDate }
+            for item in sorted {
+                if totalBytes <= maxTotalBytes { break }
+                try? fm.removeItem(at: item.url)
+                totalBytes -= item.size
+            }
+        }
+    }
+}
+
+/// 编辑期后台静默预导出调度器：
+/// - 仅在播放头后方安全区（>= 8s 之前）且用户静置 >= 2.2s 后启动单并发低优先级预导出
+/// - 用户一旦触摸滑轨、播放或发起导出，立即取消在途任务交还 100% 硬件编解码与 I/O 带宽
+/// - 低电量模式或设备发热（thermalState >= .serious）时自动休眠
+@MainActor
+final class PreExportCoordinator {
+    private let safetyMarginBehindPlayheadSec: Double = 8.0
+    private let idleDebounceSeconds: TimeInterval = 2.2
+
+    private var debounceWorkItem: DispatchWorkItem?
+    private var workerTask: Task<Void, Never>?
+    private var activeSessionBox: ActiveExportSessionBox?
+    private var isTornDown = false
+
+    func suspendForInteraction() {
+        debounceWorkItem?.cancel()
+        debounceWorkItem = nil
+        activeSessionBox?.cancel()
+        activeSessionBox = nil
+        workerTask?.cancel()
+        workerTask = nil
+    }
+
+    func teardown() {
+        isTornDown = true
+        suspendForInteraction()
+    }
+
+    func schedule(
+        sourceURL: URL,
+        clips: [ClipSegment],
+        currentSrcTime: Double,
+        cacheDir: URL?,
+        isAnalyzingWave: Bool,
+        isPlaying: Bool
+    ) {
+        guard !isTornDown, let cacheDir else { return }
+        debounceWorkItem?.cancel()
+        debounceWorkItem = nil
+
+        guard !isAnalyzingWave, !isPlaying else { return }
+
+        let keptClips = clips.filter { !$0.markedDelete }
+        let allChunks = MediaEngine.buildChunks(from: keptClips)
+        let stamp = PreExportCache.sourceStamp(for: sourceURL)
+        let validNames = Set(allChunks.map { PreExportCache.fileName(stamp: stamp, chunk: $0) })
+
+        // 每次编辑后及时清理已经失效的旧分片缓存
+        Task.detached(priority: .utility) {
+            PreExportCache.pruneStale(in: cacheDir, validFileNames: validNames)
+        }
+
+        // 仅对播放头之前安全区内的稳定分片进行静默预导出
+        let cutoff = currentSrcTime - safetyMarginBehindPlayheadSec
+        guard cutoff > 2.0 else { return }
+
+        let candidates = allChunks.filter { chunk in
+            chunk.srcEnd <= cutoff && !FileManager.default.fileExists(
+                atPath: PreExportCache.chunkURL(in: cacheDir, stamp: stamp, chunk: chunk).path
+            )
+        }
+        guard !candidates.isEmpty else { return }
+
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.isTornDown else { return }
+            self.startWorker(
+                sourceURL: sourceURL,
+                cacheDir: cacheDir,
+                stamp: stamp,
+                candidates: candidates
+            )
+        }
+        debounceWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + idleDebounceSeconds, execute: work)
+    }
+
+    private func startWorker(
+        sourceURL: URL,
+        cacheDir: URL,
+        stamp: String,
+        candidates: [ExportChunk]
+    ) {
+        guard workerTask == nil else { return }
+        guard !InteractionGate.shared.isActive else { return }
+        guard !ProcessInfo.processInfo.isLowPowerModeEnabled else { return }
+        let thermal = ProcessInfo.processInfo.thermalState
+        guard thermal != .serious && thermal != .critical else { return }
+
+        let sessionBox = ActiveExportSessionBox()
+        activeSessionBox = sessionBox
+
+        workerTask = Task.detached(priority: .utility) { [weak self] in
+            let sourceAsset = await AVURLAsset.editingAsset(for: sourceURL)
+            defer { withExtendedLifetime(sourceAsset) {} }
+            let needsDecoder = !(await sourceAsset.supportsEditing)
+            let preloadedVideoTrack = try? await sourceAsset.loadTracks(withMediaType: .video).first
+            let preloadedAudioTrack = try? await sourceAsset.loadTracks(withMediaType: .audio).first
+            let preferredTransform = preloadedVideoTrack != nil
+                ? (try? await preloadedVideoTrack?.load(.preferredTransform))
+                : nil
+
+            for chunk in candidates {
+                if Task.isCancelled || sessionBox.isCancelled { break }
+                if InteractionGate.shared.isActive { break }
+                if ProcessInfo.processInfo.isLowPowerModeEnabled { break }
+                let tState = ProcessInfo.processInfo.thermalState
+                if tState == .serious || tState == .critical { break }
+
+                let outURL = PreExportCache.chunkURL(in: cacheDir, stamp: stamp, chunk: chunk)
+                if FileManager.default.fileExists(atPath: outURL.path) { continue }
+
+                do {
+                    try await MediaEngine.exportSingleChunk(
+                        sourceURL: sourceURL,
+                        chunk: chunk,
+                        outputURL: outURL,
+                        sessionBox: sessionBox,
+                        needsDecoder: needsDecoder,
+                        preloadedVideoTrack: preloadedVideoTrack,
+                        preloadedAudioTrack: preloadedAudioTrack,
+                        preferredTransform: preferredTransform,
+                        progressHandler: { _ in }
+                    )
+                } catch {
+                    // 被用户交互取消或临时失败时静默退出，绝不弹窗干扰剪辑
+                    break
+                }
+            }
+
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if self.activeSessionBox === sessionBox {
+                    self.activeSessionBox = nil
+                }
+                self.workerTask = nil
+            }
+        }
     }
 }

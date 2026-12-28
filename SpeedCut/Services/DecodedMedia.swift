@@ -43,6 +43,28 @@ final class VideoDecoder {
                            Int32(width), Int32(height), Int32(stride))
     }
 
+    func readNV12(
+        at seconds: Double,
+        yPlane: UnsafeMutableRawPointer,
+        yStride: Int,
+        uvPlane: UnsafeMutableRawPointer,
+        uvStride: Int,
+        width: Int,
+        height: Int
+    ) -> Bool {
+        let time = max(0, min(seconds, info.duration - 1 / info.fps))
+        return SCReadVideoNV12(
+            handle,
+            time,
+            yPlane.assumingMemoryBound(to: UInt8.self),
+            Int32(yStride),
+            uvPlane.assumingMemoryBound(to: UInt8.self),
+            Int32(uvStride),
+            Int32(width),
+            Int32(height)
+        )
+    }
+
     func image(at seconds: Double, maxSize: CGFloat) -> CGImage? {
         let scale = min(1, maxSize / CGFloat(max(info.width, info.height)))
         let width = max(1, Int(CGFloat(info.width) * scale))

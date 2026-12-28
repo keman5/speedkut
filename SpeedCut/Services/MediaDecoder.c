@@ -126,7 +126,7 @@ static int nextFrame(SCDecoder *d) {
     }
 }
 
-bool SCReadVideo(SCDecoder *d, double seconds, uint8_t *bgra, int width, int height, int stride) {
+static bool advanceVideoTo(SCDecoder *d, double seconds) {
     double tolerance = 0.5 / d->fps;
     if (seconds < d->position - tolerance || seconds > fmax(0, d->position) + 1) {
         if (!seekTo(d, seconds)) return false;
@@ -145,12 +145,29 @@ bool SCReadVideo(SCDecoder *d, double seconds, uint8_t *bgra, int width, int hei
             return false;
         }
     }
+    return true;
+}
+
+bool SCReadVideo(SCDecoder *d, double seconds, uint8_t *bgra, int width, int height, int stride) {
+    if (!advanceVideoTo(d, seconds)) return false;
     AVFrame *f = d->frame;
     d->scale = sws_getCachedContext(d->scale, f->width, f->height, f->format,
                                     width, height, AV_PIX_FMT_BGRA, SWS_BILINEAR, NULL, NULL, NULL);
     if (!d->scale) return false;
     uint8_t *planes[] = {bgra, NULL, NULL, NULL};
     int strides[] = {stride, 0, 0, 0};
+    return sws_scale(d->scale, (const uint8_t *const *)f->data, f->linesize,
+                     0, f->height, planes, strides) == height;
+}
+
+bool SCReadVideoNV12(SCDecoder *d, double seconds, uint8_t *yPlane, int yStride, uint8_t *uvPlane, int uvStride, int width, int height) {
+    if (!advanceVideoTo(d, seconds)) return false;
+    AVFrame *f = d->frame;
+    d->scale = sws_getCachedContext(d->scale, f->width, f->height, f->format,
+                                    width, height, AV_PIX_FMT_NV12, SWS_FAST_BILINEAR, NULL, NULL, NULL);
+    if (!d->scale) return false;
+    uint8_t *planes[] = {yPlane, uvPlane, NULL, NULL};
+    int strides[] = {yStride, uvStride, 0, 0};
     return sws_scale(d->scale, (const uint8_t *const *)f->data, f->linesize,
                      0, f->height, planes, strides) == height;
 }
