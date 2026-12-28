@@ -75,8 +75,8 @@ struct PreviewStageView: View {
         let clipIndex = vm.activeClipIndex + 1
 
         ZStack {
-            // 真实视频画面渲染层（零拷贝 IOSurface 直出，原生 CALayer 圆角避免离屏遮罩）
-            if let preview = vm.decodedPreview {
+            // 真实视频画面渲染层（代理就绪后优先硬件 AVPlayerLayer，保证 MKV/TS/AV1 也能 60fps 全关键帧搓轨）
+            if let preview = vm.decodedPreview, !vm.isUsingProxy {
                 DecodedFrameView(preview: preview)
             } else {
                 AVPlayerLayerView(player: vm.player)

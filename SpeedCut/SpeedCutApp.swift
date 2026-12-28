@@ -9,7 +9,8 @@ struct SpeedCutApp: App {
         #if os(iOS)
         DispatchQueue.global(qos: .userInitiated).async {
             let session = AVAudioSession.sharedInstance()
-            try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try? session.setCategory(.playback, mode: .default)
+            try? session.setPreferredIOBufferDuration(0.005)
             try? session.setActive(true)
         }
         #endif

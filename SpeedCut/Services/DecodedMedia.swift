@@ -37,8 +37,12 @@ final class VideoDecoder {
     deinit { SCClose(handle) }
 
     func read(at seconds: Double, into bytes: UnsafeMutableRawPointer,
-              width: Int, height: Int, stride: Int) -> Bool {
+              width: Int, height: Int, stride: Int, fast: Bool = false) -> Bool {
         let time = max(0, min(seconds, info.duration - 1 / info.fps))
+        if fast {
+            return SCReadVideoFast(handle, time, bytes.assumingMemoryBound(to: UInt8.self),
+                                   Int32(width), Int32(height), Int32(stride))
+        }
         return SCReadVideo(handle, time, bytes.assumingMemoryBound(to: UInt8.self),
                            Int32(width), Int32(height), Int32(stride))
     }
@@ -65,7 +69,7 @@ final class VideoDecoder {
         )
     }
 
-    func image(at seconds: Double, maxSize: CGFloat) -> CGImage? {
+    func image(at seconds: Double, maxSize: CGFloat, fast: Bool = false) -> CGImage? {
         let scale = min(1, maxSize / CGFloat(max(info.width, info.height)))
         let width = max(1, Int(CGFloat(info.width) * scale))
         let height = max(1, Int(CGFloat(info.height) * scale))
@@ -73,7 +77,7 @@ final class VideoDecoder {
         guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
                                       bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: flags),
               let bytes = context.data,
-              read(at: seconds, into: bytes, width: width, height: height, stride: context.bytesPerRow)
+              read(at: seconds, into: bytes, width: width, height: height, stride: context.bytesPerRow, fast: fast)
         else { return nil }
         return context.makeImage()
     }
@@ -83,8 +87,8 @@ private actor PreviewFrames {
     let decoder: VideoDecoder
     init(_ decoder: VideoDecoder) { self.decoder = decoder }
 
-    func image(at time: Double, maxSize: CGFloat) -> CGImage? {
-        decoder.image(at: time, maxSize: maxSize)
+    func image(at time: Double, maxSize: CGFloat, fast: Bool) -> CGImage? {
+        decoder.image(at: time, maxSize: maxSize, fast: fast)
     }
 }
 
@@ -113,7 +117,7 @@ final class DecodedPreview: ObservableObject {
         task = Task { [weak self, frames] in
             while let target = self?.requestedTime {
                 let isFast = self?.requestedFast ?? false
-                let frame = await frames.image(at: target, maxSize: isFast ? 640 : 1280)
+                let frame = await frames.image(at: target, maxSize: isFast ? 480 : 1280, fast: isFast)
                 guard let self else { return }
                 if let frame { self.image = frame }
                 if target == self.requestedTime && isFast == self.requestedFast { break }

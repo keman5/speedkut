@@ -55,9 +55,11 @@ struct RootTabView: View {
     @StateObject private var store = ProjectStore()
     @ObservedObject private var exportManager = ExportManager.shared
     @State private var selectedTab: AppTab = .home
-    @State private var isEditing = false
+    @State private var editingProject: VideoProject?
     @State private var showTrashSheet = false
     @State private var showExportTasksSheet = false
+
+    private var isEditing: Bool { editingProject != nil }
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -66,7 +68,7 @@ struct RootTabView: View {
                 case .home:
                     ProjectListView(
                         store: store,
-                        isEditing: $isEditing,
+                        editingProject: $editingProject,
                         showTrashSheet: $showTrashSheet,
                         showExportTasksSheet: $showExportTasksSheet
                     )
@@ -84,6 +86,18 @@ struct RootTabView: View {
                 LiquidGlassTabBar(selectedTab: $selectedTab)
                     .padding(.bottom, 12)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            if let project = editingProject {
+                EditorRootView(project: project, store: store) {
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        editingProject = nil
+                    }
+                }
+                .id(project.id)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .transition(.move(edge: .trailing))
+                .zIndex(10)
             }
         }
         .preferredColorScheme(.dark)
@@ -104,12 +118,11 @@ struct RootTabView: View {
 struct ProjectListView: View {
     @ObservedObject var store: ProjectStore
     @ObservedObject private var exportManager = ExportManager.shared
-    @Binding var isEditing: Bool
+    @Binding var editingProject: VideoProject?
     @Binding var showTrashSheet: Bool
     @Binding var showExportTasksSheet: Bool
 
     @State private var showFolderPicker = false
-    @State private var editingProject: VideoProject?
     @AppStorage("speedcut.projectList.selectedFilter") private var selectedFilter: ProjectFilter = .all
     @State private var revealedRowID: UUID?
 
@@ -178,16 +191,6 @@ struct ProjectListView: View {
             if store.isScanning {
                 scanningOverlay
             }
-
-            #if os(macOS)
-            if let project = editingProject {
-                EditorRootView(project: project, store: store) {
-                    editingProject = nil
-                }
-                .id(project.id)
-                .transition(.opacity)
-            }
-            #endif
         }
         .preferredColorScheme(.dark)
         .fileImporter(
@@ -204,22 +207,12 @@ struct ProjectListView: View {
             }
         }
         #if os(iOS)
-        .fullScreenCover(item: $editingProject) { project in
-            EditorRootView(project: project, store: store) {
-                editingProject = nil
-            }
-        }
         .sheet(item: $sharingItem) { item in
             SystemShareSheet(url: item.url)
                 .presentationDetents([.medium, .large])
                 .ignoresSafeArea()
         }
         #endif
-        .onChange(of: editingProject?.id) { _, newID in
-            withAnimation(.easeOut(duration: 0.18)) {
-                isEditing = (newID != nil)
-            }
-        }
         .alert(L10n.t("list.rename.title"), isPresented: $showRenameAlert) {
             TextField(L10n.t("list.rename.placeholder"), text: $renameText)
             Button(L10n.t("common.cancel"), role: .cancel) {

@@ -92,9 +92,23 @@ private struct EditorContentView: View {
             let isLandscape = geo.size.width > geo.size.height
             #endif
 
+            #if os(iOS)
+            let dragProgress = min(1.0, max(0.0, edgeBackOffset / max(1, geo.size.width)))
+            #endif
+
             ZStack {
-                ClipFlowTheme.bgPhone
-                    .ignoresSafeArea()
+                #if os(iOS)
+                if edgeBackOffset > 0.5 {
+                    Color.black
+                        .opacity(0.36 * (1.0 - dragProgress))
+                        .ignoresSafeArea()
+                        .allowsHitTesting(false)
+                }
+                #endif
+
+                ZStack {
+                    ClipFlowTheme.bgPhone
+                        .ignoresSafeArea()
 
                 #if os(iOS)
                 HardwareKeyCatcher(
@@ -208,10 +222,12 @@ private struct EditorContentView: View {
                     }
                     .transition(.opacity.combined(with: .scale(scale: 0.96)))
                 }
+                }
+                #if os(iOS)
+                .offset(x: edgeBackOffset)
+                .shadow(color: edgeBackOffset > 0.5 ? .black.opacity(0.55) : .clear, radius: 14, x: -4, y: 0)
+                #endif
             }
-            #if os(iOS)
-            .offset(x: edgeBackOffset)
-            #endif
             .animation(.easeOut(duration: 0.18), value: vm.showBatchModal)
             .animation(.easeOut(duration: 0.18), value: showShortcutSettings)
         }
