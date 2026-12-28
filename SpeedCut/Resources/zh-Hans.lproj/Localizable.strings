@@ -1,7 +1,6 @@
 /* App & Project List */
 "app.name" = "轻剪";
 "app.subtitle" = "极速搓轨 · 批量删段";
-"lang.menu.title" = "语言";
 "lang.system" = "跟随系统";
 "lang.zh_hans" = "简体中文";
 "lang.en" = "English";
@@ -45,8 +44,17 @@
 "list.card.completed" = "已完成";
 "list.card.missing" = "文件丢失";
 "list.card.edited" = "%@编辑";
+"list.card.just_edited" = "刚刚编辑";
 "list.action.mark_completed" = "标记为已完成";
 "list.action.unmark_completed" = "取消完成标记";
+"list.sort.title" = "排序方式";
+"list.sort.name" = "名称";
+"list.sort.date" = "修改日期";
+"list.sort.size" = "文件大小";
+"list.sort.duration" = "视频时长";
+"list.sort.direction" = "排序方向";
+"list.sort.ascending" = "升序";
+"list.sort.descending" = "降序";
 "list.filter.all" = "全部";
 "list.filter.unedited" = "未剪辑";
 "list.filter.completed" = "已完成";

@@ -1,7 +1,6 @@
 /* App & Project List */
 "app.name" = "SpeedCut";
 "app.subtitle" = "Fast Scrubbing · Batch Trim";
-"lang.menu.title" = "Language";
 "lang.system" = "System Default";
 "lang.zh_hans" = "简体中文";
 "lang.en" = "English";
@@ -45,8 +44,17 @@
 "list.card.completed" = "Done";
 "list.card.missing" = "File Missing";
 "list.card.edited" = "Edited %@";
+"list.card.just_edited" = "Edited just now";
 "list.action.mark_completed" = "Mark as Completed";
 "list.action.unmark_completed" = "Remove Completed Mark";
+"list.sort.title" = "Sort By";
+"list.sort.name" = "Name";
+"list.sort.date" = "Date Modified";
+"list.sort.size" = "File Size";
+"list.sort.duration" = "Duration";
+"list.sort.direction" = "Sort Order";
+"list.sort.ascending" = "Ascending";
+"list.sort.descending" = "Descending";
 "list.filter.all" = "All";
 "list.filter.unedited" = "Unedited";
 "list.filter.completed" = "Completed";

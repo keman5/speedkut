@@ -33,10 +33,11 @@ fetch() {
 fetch dav1d-1.5.5 https://download.videolan.org/pub/videolan/dav1d/1.5.5/dav1d-1.5.5.tar.xz ca96b1d0ba3f01f55de7231d775892b64994ba061aaeeaaa4f662a390b3abf9e
 fetch ffmpeg-8.1.4 https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz 8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
-if [[ ! -x "$base/tools/bin/meson" ]]; then
+if [[ ! -x "$base/tools/bin/meson" || ! -x "$base/tools/bin/ninja" ]]; then
   python3 -m venv "$base/tools"
-  "$base/tools/bin/pip" install --no-cache-dir meson==1.9.1
+  "$base/tools/bin/python" -m pip install --no-cache-dir meson==1.9.1 ninja==1.13.2
 fi
+export PATH="$base/tools/bin:$PATH"
 sysroot="$(xcrun --sdk "$sdk" --show-sdk-path)"
 cc="$(xcrun --sdk "$sdk" -f clang)"
 cpu=arm64

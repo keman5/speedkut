@@ -102,7 +102,6 @@ struct RootTabView: View {
 }
 
 struct ProjectListView: View {
-    @EnvironmentObject private var languageManager: LanguageManager
     @ObservedObject var store: ProjectStore
     @ObservedObject private var exportManager = ExportManager.shared
     @Binding var isEditing: Bool
@@ -151,14 +150,6 @@ struct ProjectListView: View {
         case .unedited: return uneditedCount
         case .completed: return completedCount
         }
-    }
-
-    private func relativeEditedText(for date: Date) -> String {
-        let f = RelativeDateTimeFormatter()
-        f.locale = languageManager.locale
-        f.unitsStyle = .full
-        let rel = f.localizedString(for: date, relativeTo: Date())
-        return L10n.f("list.card.edited", rel)
     }
 
     var body: some View {
@@ -277,39 +268,7 @@ struct ProjectListView: View {
             Spacer()
 
             HStack(spacing: 10) {
-                Menu {
-                    Section(L10n.t("lang.menu.title")) {
-                        ForEach(AppLanguage.allCases) { option in
-                            Button {
-                                languageManager.language = option
-                            } label: {
-                                if languageManager.language == option {
-                                    Label(L10n.t(option.displayNameKey), systemImage: "checkmark")
-                                } else {
-                                    Text(L10n.t(option.displayNameKey))
-                                }
-                            }
-                        }
-                    }
-                } label: {
-                    Image(systemName: "globe")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(ClipFlowTheme.textPrimary)
-                        .frame(width: 30, height: 30)
-                        .background(ClipFlowTheme.bgSurface)
-                        .overlay(
-                            Circle()
-                                .stroke(ClipFlowTheme.borderStrong, lineWidth: 1)
-                        )
-                        .clipShape(Circle())
-                }
-                #if os(macOS)
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                #endif
-                .fixedSize()
-                .focusEffectDisabled()
-                .accessibilityLabel(L10n.t("lang.menu.title"))
+                sortMenu
 
                 ExportProgressEntryButton(manager: exportManager) {
                     showExportTasksSheet = true
@@ -389,6 +348,53 @@ struct ProjectListView: View {
         .padding(.top, 12)
         .padding(.bottom, 10)
         .focusEffectDisabled()
+    }
+
+    private var sortMenu: some View {
+        let order = store.sortOrder
+        let fieldName = L10n.t("list.sort.\(order.field.rawValue)")
+        let direction = L10n.t(order.ascending ? "list.sort.ascending" : "list.sort.descending")
+
+        return Menu {
+            Picker(L10n.t("list.sort.title"), selection: Binding(
+                get: { store.sortOrder.field },
+                set: { field in
+                    guard field != store.sortOrder.field else { return }
+                    store.sortOrder = ProjectSort(field: field, ascending: field == .name)
+                }
+            )) {
+                ForEach(ProjectSort.Field.allCases, id: \.self) { field in
+                    Text(L10n.t("list.sort.\(field.rawValue)")).tag(field)
+                }
+            }
+            .pickerStyle(.inline)
+
+            Divider()
+
+            Picker(L10n.t("list.sort.direction"), selection: $store.sortOrder.ascending) {
+                Label(L10n.t("list.sort.ascending"), systemImage: "arrow.up").tag(true)
+                Label(L10n.t("list.sort.descending"), systemImage: "arrow.down").tag(false)
+            }
+            .pickerStyle(.inline)
+        } label: {
+            Image(systemName: "arrow.up.arrow.down")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(ClipFlowTheme.textPrimary)
+                .frame(width: 30, height: 30)
+                .contentShape(Circle())
+        }
+        #if os(macOS)
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .help("\(L10n.t("list.sort.title")) · \(fieldName) · \(direction)")
+        #endif
+        .frame(width: 30, height: 30)
+        .background(ClipFlowTheme.bgSurface, in: Circle())
+        .overlay(Circle().stroke(ClipFlowTheme.borderStrong, lineWidth: 1).allowsHitTesting(false))
+        .focusEffectDisabled()
+        .accessibilityLabel(L10n.t("list.sort.title"))
+        .accessibilityValue("\(fieldName), \(direction)")
+        .onChange(of: order) { revealedRowID = nil }
     }
 
     // MARK: - 未选择文件夹空状态
@@ -579,8 +585,7 @@ struct ProjectListView: View {
                             GridProjectCardView(
                                 project: project,
                                 exists: exists,
-                                coverURL: store.coverURL(for: project),
-                                editedText: relativeEditedText(for: project.updatedAt)
+                                coverURL: store.coverURL(for: project)
                             )
                             .contentShape(Rectangle())
                             .onTapGesture {
@@ -799,9 +804,7 @@ struct ProjectListView: View {
                     }
                 }
 
-                Text(relativeEditedText(for: project.updatedAt))
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(ClipFlowTheme.textMuted)
+                ProjectMetadataView(project: project)
             }
 
             Spacer(minLength: 0)
@@ -1241,11 +1244,37 @@ private struct HorizontalSwipeOverlay: UIViewRepresentable {
 }
 #endif
 
+private struct ProjectMetadataView: View {
+    @Environment(\.locale) private var locale
+    let project: VideoProject
+
+    private var editedText: String {
+        if abs(project.updatedAt.timeIntervalSinceNow) < 1 {
+            return L10n.t("list.card.just_edited")
+        }
+        let edited = project.updatedAt.formatted(.relative(presentation: .numeric).locale(locale))
+        return L10n.f("list.card.edited", edited)
+    }
+
+    var body: some View {
+        HStack(spacing: 4) {
+            if let bytes = project.fileSize {
+                Text(Int64(bytes), format: .byteCount(style: .file))
+                    .layoutPriority(1)
+                Text("·")
+            }
+            Text(editedText)
+        }
+        .font(.system(size: 10.5))
+        .foregroundStyle(ClipFlowTheme.textMuted)
+        .lineLimit(1)
+    }
+}
+
 private struct GridProjectCardView: View {
     let project: VideoProject
     let exists: Bool
     let coverURL: URL?
-    let editedText: String
 
     @State private var isHovered = false
 
@@ -1329,10 +1358,7 @@ private struct GridProjectCardView: View {
                         .foregroundStyle(ClipFlowTheme.iosRed)
                 }
 
-                Text(editedText)
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(ClipFlowTheme.textMuted)
-                    .lineLimit(1)
+                ProjectMetadataView(project: project)
             }
             .padding(10)
         }

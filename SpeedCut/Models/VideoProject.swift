@@ -7,6 +7,7 @@ struct VideoProject: Identifiable, Codable, Hashable {
     var videoFileName: String      // 仅保存相对文件名，避免容器路径变化失效
     var coverFileName: String?     // 相对 Covers 目录的文件名
     var duration: Double
+    var fileSize: Int? = nil       // 原视频字节数，旧索引在扫描时补齐
     var createdAt: Date
     var updatedAt: Date
     var clips: [ClipSegment]
@@ -18,4 +19,38 @@ struct VideoProject: Identifiable, Codable, Hashable {
     var clipCount: Int { clips.count }
     var markedCount: Int { clips.filter(\.markedDelete).count }
     var keptDuration: Double { clips.filter { !$0.markedDelete }.reduce(0) { $0 + $1.duration } }
+}
+
+struct ProjectSort: Equatable {
+    enum Field: String, CaseIterable {
+        case name, date, size, duration
+    }
+
+    var field: Field
+    var ascending: Bool
+
+    func precedes(_ lhs: VideoProject, _ rhs: VideoProject) -> Bool {
+        switch field {
+        case .name:
+            break
+        case .date:
+            if lhs.updatedAt != rhs.updatedAt {
+                return ascending ? lhs.updatedAt < rhs.updatedAt : lhs.updatedAt > rhs.updatedAt
+            }
+        case .size:
+            // 无法读取大小的文件在两个方向都放到末尾。
+            if lhs.fileSize != rhs.fileSize {
+                guard let left = lhs.fileSize, let right = rhs.fileSize else { return lhs.fileSize != nil }
+                return ascending ? left < right : left > right
+            }
+        case .duration:
+            if lhs.duration != rhs.duration {
+                return ascending ? lhs.duration < rhs.duration : lhs.duration > rhs.duration
+            }
+        }
+
+        let order = lhs.title.localizedStandardCompare(rhs.title)
+        if order == .orderedSame { return lhs.videoFileName < rhs.videoFileName }
+        return field == .name && !ascending ? order == .orderedDescending : order == .orderedAscending
+    }
 }

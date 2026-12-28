@@ -75,12 +75,15 @@ SpeedCut/
 
 ## 构建与运行
 
-构建需要 Xcode 16+、Python 3、Ninja 和 pkg-config。首次构建会下载并校验 FFmpeg 和 dav1d 源码，在本地编译解码库。App 自带解码器，支持直接编辑 AV1、MKV 和 WebM 等素材。兼容解码时按需读取原片，导出为 H.264 MP4，有音轨时使用 AAC。
+构建需要 Xcode 16+、Python 3 和 pkg-config。首次构建时，脚本会在 `Build/Codecs/tools` 中自动安装 Meson 和 Ninja，下载并校验 FFmpeg 和 dav1d 源码，再在本地编译解码库。App 自带解码器，支持直接编辑 AV1、MKV 和 WebM 等素材。兼容解码时按需读取原片，导出为 H.264 MP4，有音轨时使用 AAC。
 
 ```bash
 # 本机 Mac 安装和 iOS 真机包构建
 ./scripts/macos/build.sh
 ./scripts/build.sh --build-only
+
+# 编译并安装到已连接的 iPhone，默认启动 App
+zsh scripts/build.sh
 
 # 从 Xcode 直接运行前，按目标平台准备依赖
 bash scripts/codecs/build.sh macosx arm64

@@ -29,6 +29,7 @@ xcodebuild -quiet -project "$root/SpeedCut.xcodeproj" \
   -scheme SpeedCutMac -configuration Release \
   -destination "platform=macOS,arch=$(uname -m)" \
   -derivedDataPath "$build_dir" INFOPLIST_FILE="$plist" \
+  SYMROOT="$build_dir/Build/Products" OBJROOT="$build_dir/Build/Intermediates.noindex" \
   MARKETING_VERSION="$version" CURRENT_PROJECT_VERSION="$number" \
   CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="Developer ID Application" \
   ONLY_ACTIVE_ARCH=YES ENABLE_HARDENED_RUNTIME=YES build
@@ -38,14 +39,28 @@ built_plist="$app/Contents/Info.plist"
 [[ "$(plutil -extract CFBundleIdentifier raw "$built_plist")" == com.speedcut.clipflow.mac ]]
 [[ "$(plutil -extract CFBundleShortVersionString raw "$built_plist")" == "$version" ]]
 [[ "$(plutil -extract CFBundleVersion raw "$built_plist")" == "$number" ]]
-if [[ -e "$target" ]]; then
+if [[ -e "$target" && -x "$installer" ]]; then
   "$installer" "$app" "$target"
 else
   staging="$(mktemp -d /Applications/.speedcut.XXXXXX)"
   trap 'rm -rf "$staging"' EXIT
-  ditto "$app" "$staging/SpeedCutMac.app"
-  "$installer" --check "$app" "$staging/SpeedCutMac.app"
-  mv "$staging/SpeedCutMac.app" "$target"
+  staged="$staging/SpeedCutMac.app"
+  ditto "$app" "$staged"
+  if [[ -x "$installer" ]]; then
+    "$installer" --check "$app" "$staged"
+  else
+    codesign --verify --deep --strict "$staged"
+  fi
+  if [[ -e "$target" ]]; then
+    [[ "$(plutil -extract CFBundleIdentifier raw "$source_plist")" == com.speedcut.clipflow.mac ]]
+    xcrun swift - "$target" "$staged" <<'SWIFT'
+import Foundation
+let urls = CommandLine.arguments.dropFirst().map { URL(fileURLWithPath: $0) }
+_ = try FileManager.default.replaceItemAt(urls[0], withItemAt: urls[1])
+SWIFT
+  else
+    mv "$staged" "$target"
+  fi
 fi
 codesign --verify --deep --strict "$target"
 echo "已安装 $target $version ($number)"

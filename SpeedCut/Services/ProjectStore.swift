@@ -23,6 +23,17 @@ enum ProjectStoreError: LocalizedError {
 
 @MainActor
 final class ProjectStore: ObservableObject {
+    private static let sortFieldKey = "speedcut.projectList.sortField"
+    private static let sortAscendingKey = "speedcut.projectList.sortAscending"
+
+    @Published var sortOrder: ProjectSort {
+        didSet {
+            guard sortOrder != oldValue else { return }
+            UserDefaults.standard.set(sortOrder.field.rawValue, forKey: Self.sortFieldKey)
+            UserDefaults.standard.set(sortOrder.ascending, forKey: Self.sortAscendingKey)
+            projects.sort(by: sortOrder.precedes)
+        }
+    }
     @Published private(set) var projects: [VideoProject] = []
     @Published private(set) var trashedProjects: [VideoProject] = []
     @Published private(set) var selectedFolderURL: URL?
@@ -61,6 +72,11 @@ final class ProjectStore: ObservableObject {
     ]
 
     init() {
+        let defaults = UserDefaults.standard
+        sortOrder = ProjectSort(
+            field: defaults.string(forKey: Self.sortFieldKey).flatMap(ProjectSort.Field.init(rawValue:)) ?? .date,
+            ascending: defaults.bool(forKey: Self.sortAscendingKey)
+        )
         let docs = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first!
         rootDir = docs.appendingPathComponent("ClipFlow", isDirectory: true)
         coversDir = rootDir.appendingPathComponent("Covers", isDirectory: true)
@@ -208,7 +224,7 @@ final class ProjectStore: ObservableObject {
         isScanning = true
         scanMessage = L10n.t("list.scanning")
 
-        let keys: [URLResourceKey] = [.isRegularFileKey, .contentModificationDateKey, .contentTypeKey]
+        let keys: [URLResourceKey] = [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey]
         let fileURLs: [URL]
         do {
             let contents = try fileManager.contentsOfDirectory(
@@ -228,9 +244,11 @@ final class ProjectStore: ObservableObject {
 
         for (idx, fileURL) in fileURLs.enumerated() {
             let fileName = fileURL.lastPathComponent
-            let modDate = (try? fileURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date()
+            let metadata = try? fileURL.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+            let modDate = metadata?.contentModificationDate ?? Date()
 
             if var existing = savedProjectsByFile[fileName] {
+                existing.fileSize = metadata?.fileSize
                 if let cover = existing.coverFileName {
                     let coverPath = coversDir.appendingPathComponent(cover).path
                     if !fileManager.fileExists(atPath: coverPath) {
@@ -274,6 +292,7 @@ final class ProjectStore: ObservableObject {
                 videoFileName: fileName,
                 coverFileName: coverFileName,
                 duration: dur,
+                fileSize: metadata?.fileSize,
                 createdAt: modDate,
                 updatedAt: modDate,
                 clips: [initialClip],
@@ -283,7 +302,7 @@ final class ProjectStore: ObservableObject {
             scanned.append(project)
         }
 
-        projects = scanned.sorted { $0.updatedAt > $1.updatedAt }
+        projects = scanned.sorted(by: sortOrder.precedes)
         saveIndex()
         backfillCompletedProjectsSplitPointsJSON()
         isScanning = false
@@ -437,7 +456,7 @@ final class ProjectStore: ObservableObject {
         projects[idx].updatedAt = Date()
         let updated = projects[idx]
         savedProjectsByFile[updated.videoFileName] = updated
-        projects.sort { $0.updatedAt > $1.updatedAt }
+        projects.sort(by: sortOrder.precedes)
         saveIndex()
     }
 
@@ -504,7 +523,7 @@ final class ProjectStore: ObservableObject {
         projects[idx].updatedAt = Date()
         let updated = projects[idx]
         savedProjectsByFile[updated.videoFileName] = updated
-        projects.sort { $0.updatedAt > $1.updatedAt }
+        projects.sort(by: sortOrder.precedes)
         saveIndex()
     }
 
@@ -599,12 +618,13 @@ final class ProjectStore: ObservableObject {
 
         trashedProjects.remove(at: idx)
         project.videoFileName = targetURL.lastPathComponent
+        project.fileSize = try? targetURL.resourceValues(forKeys: [.fileSizeKey]).fileSize
         project.deletedAt = nil
         project.updatedAt = Date()
 
         savedProjectsByFile[project.videoFileName] = project
         projects.insert(project, at: 0)
-        projects.sort { $0.updatedAt > $1.updatedAt }
+        projects.sort(by: sortOrder.precedes)
         saveIndex()
         saveTrashIndex()
         return true
