@@ -701,7 +701,7 @@ actor MediaEngine {
         }
     }
 
-    nonisolated private static func canRunBackgroundMediaWork() -> Bool {
+    nonisolated static func canRunBackgroundMediaWork() -> Bool {
         guard !Task.isCancelled else { return false }
         guard !InteractionGate.shared.isExportActive else { return false }
         guard !ProcessInfo.processInfo.isLowPowerModeEnabled else { return false }

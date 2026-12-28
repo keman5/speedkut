@@ -130,6 +130,16 @@ final class DecoderAndLoaderTests: XCTestCase {
     }
 
     @MainActor
+    private func renderedPixels(_ layer: CALayer) throws -> Data {
+        let context = try XCTUnwrap(CGContext(
+            data: nil, width: 160, height: 90, bitsPerComponent: 8, bytesPerRow: 160 * 4,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        layer.render(in: context)
+        return Data(bytes: try XCTUnwrap(context.data), count: context.bytesPerRow * context.height)
+    }
+
+    @MainActor
     func testMobileScrubKeepsUpdatingWhileWaveformIsPending() async throws {
         let url = tempDir.appendingPathComponent("mobile.mp4")
         try runFFmpeg([
@@ -150,15 +160,17 @@ final class DecoderAndLoaderTests: XCTestCase {
             preview.reset()
             vm.teardown()
         }
-        var previous: AnyObject?
+        preview.layer.frame = CGRect(x: 0, y: 0, width: 160, height: 90)
+        var previous = try renderedPixels(preview.layer)
         var updates = 0
         for tick in 0..<90 {
             InteractionGate.shared.markActive()
             let target = 5.0 + Double(min(tick, 90 - tick)) * 0.15
             preview.show(target, in: clip, asset: asset) { _ in XCTFail("Unexpected fallback") }
             try await Task.sleep(for: .milliseconds(12))
-            if let contents = preview.layer.contents as AnyObject?, contents !== previous {
-                previous = contents
+            let pixels = try renderedPixels(preview.layer)
+            if pixels != previous {
+                previous = pixels
                 updates += 1
             }
         }
@@ -170,13 +182,147 @@ final class DecoderAndLoaderTests: XCTestCase {
 
         preview.show(30, in: clip, asset: asset) { _ in XCTFail("Cancelled preview") }
         preview.reset()
-        preview.layer.contents = nil
         for _ in 0..<300 where vm.isAnalyzingWave {
             try await Task.sleep(for: .milliseconds(20))
         }
         XCTAssertNil(preview.layer.contents)
+        XCTAssertNil(preview.displayedTime)
         XCTAssertFalse(vm.isAnalyzingWave)
         XCTAssertEqual(MediaEngine.loadCachedWaveform(cacheDir: cache, sourceURL: url, bins: 390), vm.waveform)
+    }
+
+    @MainActor
+    func testMobileScrubPreparesBidirectionalFramesAndRejectsLateReads() async throws {
+        let url = tempDir.appendingPathComponent("window.mp4")
+        try runFFmpeg([
+            "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=18",
+            "-c:v", "libx264", "-preset", "ultrafast", "-g", "150", "-bf", "2", url.path
+        ])
+        let asset = AVURLAsset(url: url)
+        let clip = ClipSegment(id: "a", srcStart: 0, srcEnd: 18, markedDelete: false, tag: "")
+        let preview = MobileScrubPreview()
+        defer { preview.reset() }
+        let container = CALayer()
+        container.frame = CGRect(x: 0, y: 0, width: 160, height: 90)
+        let playerLayer = AVPlayerLayer()
+        playerLayer.frame = container.bounds
+        container.addSublayer(playerLayer)
+        preview.layer.frame = container.bounds
+        container.addSublayer(preview.layer)
+        let blank = try renderedPixels(container)
+        preview.prepare(at: 0, asset: asset)
+        for _ in 0..<300 {
+            if preview.hasCachedFrame(at: 8.2, in: clip) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNil(preview.displayedTime)
+        XCTAssertEqual(try renderedPixels(container), blank)
+        // 同一帧正拖和反拖的实际像素必须一致，相邻帧必须不同。
+        var pixelsByIndex: [Int: Data] = [:]
+        var previous = blank
+        for index in 0...140 {
+            let t = 0.8 + Double(min(index, 140 - index)) * 0.1
+            preview.show(t, in: clip, asset: asset) { _ in XCTFail("Cache miss") }
+            XCTAssertEqual(try XCTUnwrap(preview.displayedTime), t, accuracy: 0.001)
+            let pixels = try renderedPixels(container)
+            XCTAssertNotEqual(pixels, previous)
+            XCTAssertNotEqual(pixels, blank)
+            if index <= 70 {
+                pixelsByIndex[index] = pixels
+            } else {
+                XCTAssertEqual(pixels, pixelsByIndex[140 - index])
+            }
+            previous = pixels
+        }
+        let cut = ClipSegment(id: "b", srcStart: 1.01, srcEnd: 1.19, markedDelete: false, tag: "")
+        preview.show(1.012, in: cut, asset: asset) { _ in XCTFail("Cut fallback") }
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(preview.displayedTime), cut.srcStart)
+        preview.show(1.189, in: cut, asset: asset) { _ in XCTFail("Cut fallback") }
+        XCTAssertLessThan(try XCTUnwrap(preview.displayedTime), cut.srcEnd)
+        preview.show(15.9, in: clip, asset: asset) { _ in XCTFail("Late fallback") }
+        preview.show(7.2, in: clip, asset: asset) { _ in XCTFail("Late fallback") }
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(try XCTUnwrap(preview.displayedTime), 7.2, accuracy: 0.001)
+        preview.endScrub()
+        preview.clearDisplay()
+        XCTAssertEqual(try renderedPixels(container), blank)
+        preview.prepare(at: 0, asset: AVURLAsset(url: url))
+        XCTAssertFalse(preview.hasCachedFrame(at: 7.2, in: clip))
+    }
+
+    @MainActor
+    func testMobileScrubStillDecodesWhenIdlePreloadingIsDisabled() async throws {
+        let url = tempDir.appendingPathComponent("low-power.mp4")
+        try runFFmpeg([
+            "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30000/1001:duration=13",
+            "-c:v", "libx264", "-preset", "ultrafast", "-g", "250", "-bf", "2", url.path
+        ])
+        let asset = AVURLAsset(url: url)
+        let clip = ClipSegment(id: "low", srcStart: 0, srcEnd: 13, markedDelete: false, tag: "")
+        let blocked = expectation(description: "Idle preloading denied")
+        blocked.assertForOverFulfill = false
+        let blockedAgain = expectation(description: "Idle resume denied after release")
+        blockedAgain.expectedFulfillmentCount = 2
+        blockedAgain.assertForOverFulfill = false
+        let preview = MobileScrubPreview(backgroundAllowed: {
+            blocked.fulfill()
+            blockedAgain.fulfill()
+            return false
+        })
+        defer { preview.reset() }
+        preview.layer.frame = CGRect(x: 0, y: 0, width: 160, height: 90)
+        preview.prepare(at: 0, asset: asset)
+        await fulfillment(of: [blocked], timeout: 4)
+        XCTAssertFalse(preview.hasCachedFrame(at: 0, in: clip))
+        InteractionGate.shared.markActive()
+        preview.show(0, in: clip, asset: asset) { _ in XCTFail("Unexpected fallback") }
+        for _ in 0..<200 {
+            if preview.hasCachedFrame(at: 5.8, in: clip) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(preview.hasCachedFrame(at: 5.8, in: clip))
+        preview.endScrub()
+        preview.clearDisplay()
+        preview.prepare(at: 0, asset: asset)
+        await fulfillment(of: [blockedAgain], timeout: 4)
+        preview.show(0, in: clip, asset: asset) { _ in XCTFail("Lost interactive cache") }
+        XCTAssertEqual(preview.displayedTime, 0)
+        var previous = try renderedPixels(preview.layer)
+        for tick in 1...100 {
+            let seconds = 0.1 * Double(min(tick, 100 - tick))
+            preview.show(seconds, in: clip, asset: asset) { _ in XCTFail("Unexpected fallback") }
+            XCTAssertEqual(try XCTUnwrap(preview.displayedTime), seconds, accuracy: 0.035)
+            let pixels = try renderedPixels(preview.layer)
+            XCTAssertNotEqual(pixels, previous)
+            previous = pixels
+        }
+    }
+
+    @MainActor
+    func testMobileColdReleaseShowsLandingUntilPlayerIsReady() async throws {
+        let url = tempDir.appendingPathComponent("cold.mp4")
+        try runFFmpeg([
+            "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=5",
+            "-c:v", "libx264", "-g", "120", "-pix_fmt", "yuv420p", url.path
+        ])
+        let asset = AVURLAsset(url: url)
+        let clip = ClipSegment(id: "cold", srcStart: 0, srcEnd: 5, markedDelete: false, tag: "")
+        let preview = MobileScrubPreview()
+        defer { preview.reset() }
+        preview.layer.frame = CGRect(x: 0, y: 0, width: 160, height: 90)
+        let blank = try renderedPixels(preview.layer)
+        preview.show(3.2, in: clip, asset: asset) { _ in XCTFail("Unexpected fallback") }
+        preview.endScrub(at: 3.2)
+        XCTAssertFalse(preview.isScrubbing)
+        for _ in 0..<100 where preview.layer.contents == nil {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(try XCTUnwrap(preview.displayedTime), 3.2, accuracy: 0.04)
+        XCTAssertNotEqual(try renderedPixels(preview.layer), blank)
+        preview.endScrub()
+        preview.clearDisplay()
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(try renderedPixels(preview.layer), blank)
     }
 
     @MainActor

@@ -151,6 +151,25 @@ fail:
     return NULL;
 }
 
+double SCVideoFrameTime(const SCDecoder *d) {
+    return d->position;
+}
+
+double SCNextVideoKeyframe(const SCDecoder *d, double seconds) {
+    const double tick = av_q2d(d->stream->time_base);
+    int64_t timestamp = (int64_t)ceil((seconds + d->origin) / tick);
+    const AVIndexEntry *entry = avformat_index_get_entry_from_timestamp(d->stream, timestamp, 0);
+    return entry ? entry->timestamp * tick - d->origin : NAN;
+}
+
+// Only the independent preview handle can skip deblocking and non-reference pictures.
+void SCConfigureScrubDecoder(SCDecoder *d) {
+    d->codec->skip_loop_filter = AVDISCARD_ALL;
+    if (d->codec->width >= 1280 && d->fps >= 24) {
+        d->codec->skip_frame = AVDISCARD_NONREF;
+    }
+}
+
 static bool seekTo(SCDecoder *d, double seconds) {
     // MPEG-TS seeks by packet timestamps, which can land after the required SPS/PPS.
     bool transport = isTransportFormat(d);

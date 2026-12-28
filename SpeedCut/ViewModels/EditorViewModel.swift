@@ -160,7 +160,11 @@ final class EditorViewModel: ObservableObject {
     // 搓轨与播放管线状态
     private var toastWorkItem: DispatchWorkItem?
     private var zoomHudWorkItem: DispatchWorkItem?
+    #if os(iOS)
+    private var fingerHoldDeadline: CFTimeInterval?
+    #else
     private var settleWorkItem: DispatchWorkItem?
+    #endif
     private var exportTask: Task<Void, Never>?
     private var isTornDown: Bool = false
     private var activePlaybackClipIndex: Int?
@@ -225,6 +229,11 @@ final class EditorViewModel: ObservableObject {
         item.preferredForwardBufferDuration = 1.0
         self.player.replaceCurrentItem(with: item)
         self.seekChaser.attach(player: self.player)
+        #if os(iOS)
+        if source.decoder == nil {
+            seekChaser.mobilePreview.prepare(at: clips.first?.srcStart ?? 0, asset: asset)
+        }
+        #endif
 
         self.clock.set(0)
         syncActiveClipState()
@@ -250,6 +259,8 @@ final class EditorViewModel: ObservableObject {
         guard let link = NSScreen.main?.displayLink(target: displayLinkProxy, selector: selector) else { return }
         #else
         let link = CADisplayLink(target: displayLinkProxy, selector: selector)
+        let maximum = Float(UIScreen.main.maximumFramesPerSecond)
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, maximum), maximum: maximum, preferred: maximum)
         #endif
         link.isPaused = true
         link.add(to: .main, forMode: .common)
@@ -257,7 +268,11 @@ final class EditorViewModel: ObservableObject {
     }
 
     private func updateDisplayLinkRunning() {
+        #if os(iOS)
+        let shouldRun = isPlaying || isCoastingInertia || fingerHoldDeadline != nil
+        #else
         let shouldRun = isPlaying || isCoastingInertia
+        #endif
         if displayLink?.isPaused == shouldRun {
             lastDisplayTimestamp = nil
             displayLink?.isPaused = !shouldRun
@@ -520,8 +535,7 @@ final class EditorViewModel: ObservableObject {
         preExport.teardown()
         displayLink?.invalidate()
         displayLink = nil
-        settleWorkItem?.cancel()
-        settleWorkItem = nil
+        cancelFingerHold()
         loadWaveTask?.cancel()
         loadWaveTask = nil
         loadPCMTask?.cancel()
@@ -705,7 +719,7 @@ final class EditorViewModel: ObservableObject {
     func togglePlay() {
         InteractionGate.shared.markActive(duration: 0.5)
         preExport.suspendForInteraction()
-        settleWorkItem?.cancel()
+        cancelFingerHold()
         scrubAudio.stop()
         inertiaVelocityPx = 0
         if isPlaying {
@@ -765,12 +779,17 @@ final class EditorViewModel: ObservableObject {
         if isPlaying {
             isPlaying = false
             player.pause()
+            #if os(iOS)
+            if decodedPreview == nil || isUsingProxy, let asset = player.currentItem?.asset {
+                seekChaser.mobilePreview.prepare(at: currentResolution?.srcTime ?? 0, asset: asset)
+            }
+            #endif
         }
     }
 
     func step(by delta: Double) {
         InteractionGate.shared.markActive()
-        settleWorkItem?.cancel()
+        cancelFingerHold()
         if isPlaying { pause() }
         scrubAudio.stop()
         inertiaVelocityPx = 0
@@ -789,7 +808,7 @@ final class EditorViewModel: ObservableObject {
         scrubFrameClock = ScrubFrameClock()
         InteractionGate.shared.markActive()
         preExport.suspendForInteraction()
-        settleWorkItem?.cancel()
+        cancelFingerHold()
         let wasSliding = isCoastingInertia || abs(inertiaVelocityPx) > 0.22
         let now = CFAbsoluteTimeGetCurrent()
         if wasSliding {
@@ -811,7 +830,7 @@ final class EditorViewModel: ObservableObject {
 
     /// 滑行中轻点轨道刹车并精确落帧（不误触发片段标删）
     func brakeAndSettle() {
-        settleWorkItem?.cancel()
+        cancelFingerHold()
         scrubAudio.pause()
         capturedCoastingVelocityPx = 0
         inertiaVelocityPx = 0
@@ -824,7 +843,7 @@ final class EditorViewModel: ObservableObject {
     func beginScrub(initialDx: Double) {
         InteractionGate.shared.markActive()
         preExport.suspendForInteraction()
-        settleWorkItem?.cancel()
+        cancelFingerHold()
         if isPlaying { pause() }
         hasBumpedStageThisSwipe = false
 
@@ -887,7 +906,7 @@ final class EditorViewModel: ObservableObject {
     }
 
     func endScrub() {
-        settleWorkItem?.cancel()
+        cancelFingerHold()
         // 松手且无惯性滑行时，若音频主时钟已基本追上目标则直接落精确帧
         if !isCoastingInertia {
             scrubAudio.pause()
@@ -962,7 +981,7 @@ final class EditorViewModel: ObservableObject {
     }
 
     func cancelInertia() {
-        settleWorkItem?.cancel()
+        cancelFingerHold()
         capturedCoastingVelocityPx = 0
         inertiaVelocityPx = 0
         isCoastingInertia = false
@@ -1011,6 +1030,16 @@ final class EditorViewModel: ObservableObject {
     }
 
     fileprivate func onDisplayLinkTick(timestamp: CFTimeInterval) {
+        #if os(iOS)
+        // 拖动期间保持高刷新率请求。触摸回调直接送帧，屏幕时钟仅检测停手。
+        if let deadline = fingerHoldDeadline, !isPlaying, !isCoastingInertia {
+            if timestamp >= deadline {
+                cancelFingerHold()
+                settleFingerHold()
+            }
+            return
+        }
+        #endif
         let dt: Double
         if let last = lastDisplayTimestamp {
             dt = min(max(1.0 / 240.0, timestamp - last), 0.1)
@@ -1180,18 +1209,35 @@ final class EditorViewModel: ObservableObject {
 
     // MARK: - 精确落帧与停稳调度
 
-    /// 手指按住停稳 120ms：静音音频并补一次精确帧
-    private func scheduleFingerHoldSettle() {
+    private func cancelFingerHold() {
+        #if os(iOS)
+        fingerHoldDeadline = nil
+        updateDisplayLinkRunning()
+        #else
         settleWorkItem?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, !self.isPlaying, !self.isCoastingInertia else { return }
-            self.capturedCoastingVelocityPx = 0
-            self.flywheelStage = 0
-            self.scrubAudio.pause()
-            self.requestExactSettleCoalesced()
-        }
+        settleWorkItem = nil
+        #endif
+    }
+
+    /// 手指按住停稳 120ms：静音音频并补一次精确帧。
+    private func scheduleFingerHoldSettle() {
+        #if os(iOS)
+        fingerHoldDeadline = CACurrentMediaTime() + 0.12
+        updateDisplayLinkRunning()
+        #else
+        cancelFingerHold()
+        let work = DispatchWorkItem { [weak self] in self?.settleFingerHold() }
         settleWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
+        #endif
+    }
+
+    private func settleFingerHold() {
+        guard !isPlaying, !isCoastingInertia else { return }
+        capturedCoastingVelocityPx = 0
+        flywheelStage = 0
+        scrubAudio.pause()
+        requestExactSettleCoalesced()
     }
 
     private func requestExactSettleCoalesced() {

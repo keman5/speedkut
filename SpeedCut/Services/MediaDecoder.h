@@ -43,6 +43,9 @@ typedef struct {
 // Each handle owns a demuxer and one decoder. Use it on a single serial queue.
 SCDecoder *SCOpen(const char *path, bool audio, SCMediaInfo *info);
 void SCClose(SCDecoder *decoder);
+double SCVideoFrameTime(const SCDecoder *decoder);
+double SCNextVideoKeyframe(const SCDecoder *decoder, double seconds);
+void SCConfigureScrubDecoder(SCDecoder *decoder);
 bool SCReadVideo(SCDecoder *decoder, double seconds, uint8_t *bgra, int width, int height, int stride);
 bool SCReadVideoFast(SCDecoder *decoder, double seconds, uint8_t *bgra, int width, int height, int stride);
 bool SCReadVideoNV12(SCDecoder *decoder, double seconds, uint8_t *yPlane, int yStride, uint8_t *uvPlane, int uvStride, int width, int height);

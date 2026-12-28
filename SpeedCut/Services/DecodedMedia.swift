@@ -27,11 +27,18 @@ final class VideoDecoder {
     let info: SCMediaInfo
     private let handle: OpaquePointer
 
-    init?(_ url: URL) {
+    init?(_ url: URL, scrubOnly: Bool = false) {
         var metadata = SCMediaInfo()
         guard url.isFileURL, let handle = SCOpen(url.path, false, &metadata) else { return nil }
         self.handle = handle
         info = metadata
+        if scrubOnly { SCConfigureScrubDecoder(handle) }
+    }
+
+    var frameTime: Double { SCVideoFrameTime(handle) }
+
+    func nextKeyframe(at seconds: Double) -> Double {
+        SCNextVideoKeyframe(handle, seconds)
     }
 
     deinit { SCClose(handle) }

@@ -151,8 +151,9 @@ private struct AVPlayerLayerView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> PlayerContainerView {
         let view = PlayerContainerView()
-        view.scrubPreview = scrubPreview
-        view.layer.addSublayer(scrubPreview)
+        // 播放器会管理自己的视频子层，拖动预览单独放在播放器上方。
+        view.layer.addSublayer(view.playerLayer)
+        view.installPreview(scrubPreview)
         view.playerLayer.player = player
         view.playerLayer.videoGravity = .resizeAspect
         view.backgroundColor = .black
@@ -163,19 +164,31 @@ private struct AVPlayerLayerView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: PlayerContainerView, context: Context) {
+        uiView.installPreview(scrubPreview)
         if uiView.playerLayer.player !== player {
             uiView.playerLayer.player = player
         }
     }
 
     final class PlayerContainerView: UIView {
-        override static var layerClass: AnyClass { AVPlayerLayer.self }
-        var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
-        weak var scrubPreview: CALayer?
+        let playerLayer = AVPlayerLayer()
+        private weak var scrubPreview: CALayer?
+
+        func installPreview(_ preview: CALayer) {
+            guard preview.superlayer !== layer else { return }
+            if scrubPreview?.superlayer === layer { scrubPreview?.removeFromSuperlayer() }
+            scrubPreview = preview
+            layer.addSublayer(preview)
+            setNeedsLayout()
+        }
 
         override func layoutSubviews() {
             super.layoutSubviews()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            playerLayer.frame = bounds
             scrubPreview?.frame = bounds
+            CATransaction.commit()
         }
     }
 }

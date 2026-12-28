@@ -843,12 +843,17 @@ struct TimelineTrackView: View {
                     isDraggingTrack = true
                     #if os(macOS)
                     updateTrackCursor()
-                    #endif
                     lastDragTranslationX = dx
                     lastTouchTimestamp = now
+                    #else
+                    // 越过点击阈值的第一笔位移也要送到播放头。
+                    lastDragTranslationX = 0
+                    #endif
                     emaFingerPtsPerSec = 0
                     vm.beginScrub(initialDx: Double(dx))
+                    #if os(macOS)
                     return
+                    #endif
                 }
 
                 if isDraggingTrack {

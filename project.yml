@@ -39,6 +39,7 @@ targets:
         UIStatusBarStyle: UIStatusBarStyleLightContent
         UIRequiresFullScreen: false
         UIFileSharingEnabled: true
+        CADisableMinimumFrameDurationOnPhone: true
         LSSupportsOpeningDocumentsInPlace: true
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait

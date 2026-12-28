@@ -766,79 +766,6 @@ final class ScrubAudioEngine {
     }
 }
 
-/// iOS 拖动期间独立取小图，播放器保留在原位，松手后负责精确落帧。
-@MainActor
-final class MobileScrubPreview {
-    let layer = CALayer()
-    private var generator: AVAssetImageGenerator?
-    private var pending: (time: Double, clip: ClipSegment)?
-    private var task: Task<Void, Never>?
-    private var previous: Double?
-    private var failed = false
-    var isScrubbing: Bool { generator != nil }
-
-    init() {
-        layer.contentsGravity = .resizeAspect
-        layer.zPosition = 1
-        layer.actions = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull()]
-    }
-
-    func show(_ seconds: Double, in clip: ClipSegment, asset: AVAsset,
-              fallback: @escaping @MainActor (Double) -> Void) {
-        if failed {
-            fallback(seconds)
-            return
-        }
-        pending = (seconds, clip)
-        guard task == nil else { return }
-        let images = generator ?? AVAssetImageGenerator(asset: asset)
-        if generator == nil {
-            images.appliesPreferredTrackTransform = true
-            images.maximumSize = CGSize(width: 480, height: 480)
-            generator = images
-        }
-        task = Task { [weak self] in
-            while let request = self?.pending, !Task.isCancelled {
-                self?.pending = nil
-                let target = request.time
-                let step = abs(target - (self?.previous ?? target))
-                self?.previous = target
-                let tolerance = min(0.35, max(1.0 / 60, step * 0.5))
-                let range = request.clip
-                images.requestedTimeToleranceBefore = CMTime(
-                    seconds: max(0, min(tolerance, target - range.srcStart)), preferredTimescale: 60_000)
-                images.requestedTimeToleranceAfter = CMTime(
-                    seconds: max(0, min(tolerance, range.srcEnd - target)), preferredTimescale: 60_000)
-                let time = CMTime(seconds: target, preferredTimescale: 60_000)
-                let result = try? await images.image(at: time)
-                guard let self, !Task.isCancelled else { return }
-                // 同一片段内先显示已完成的画面，再直接读取最新位置。
-                if let result {
-                    if self.pending == nil || self.pending?.clip.id == range.id {
-                        self.layer.contents = result.image
-                    }
-                } else {
-                    self.failed = true
-                    self.layer.contents = nil
-                    fallback(self.pending?.time ?? target)
-                    self.pending = nil
-                }
-            }
-            if !Task.isCancelled { self?.task = nil }
-        }
-    }
-
-    func reset() {
-        task?.cancel()
-        task = nil
-        generator?.cancelAllCGImageGeneration()
-        generator = nil
-        pending = nil
-        previous = nil
-        failed = false
-    }
-}
-
 // MARK: - 单在途视频寻帧追赶器（上一次 seek 完成后才发下一次，绝不并发堆叠）
 
 @MainActor
@@ -890,7 +817,7 @@ final class SeekChaser {
             }
             return
         }
-        mobilePreview.reset()
+        mobilePreview.endScrub(at: seconds)
         if busy && tolerance != .zero {
             cancelSeek()
         }
@@ -913,7 +840,6 @@ final class SeekChaser {
         lastSeekDuration = 0
         #else
         mobilePreview.reset()
-        mobilePreview.layer.contents = nil
         #endif
         cancelSeek()
     }
@@ -953,7 +879,11 @@ final class SeekChaser {
                 }
                 #else
                 if self.wantedTime == target, !self.mobilePreview.isScrubbing {
-                    self.mobilePreview.layer.contents = nil
+                    self.mobilePreview.endScrub()
+                    self.mobilePreview.clearDisplay()
+                    if finished, let player = self.player, player.rate == 0, let asset = player.currentItem?.asset {
+                        self.mobilePreview.prepare(at: target.seconds, asset: asset)
+                    }
                 }
                 #endif
                 if self.wantedTime.isValid && (self.wantedTime != target || self.tolerance != allowed) {
