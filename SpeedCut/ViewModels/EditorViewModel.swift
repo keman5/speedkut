@@ -65,7 +65,6 @@ final class EditorViewModel: ObservableObject {
     private static let deleteOriginalPrefKey = PreferenceKey.deleteOriginal.rawValue
     private var persistWorkItem: DispatchWorkItem?
     private var loadWaveTask: Task<Void, Never>?
-    private var loadPCMTask: Task<Void, Never>?
     private var loadProxyTask: Task<Void, Never>?
     private var loadAspectTask: Task<Void, Never>?
 
@@ -86,7 +85,8 @@ final class EditorViewModel: ObservableObject {
     }
     private var scrubFrameClock = ScrubFrameClock()
     @Published private(set) var isUsingProxy: Bool = false
-    @Published var waveform: [Float] = []
+    @Published private(set) var waveform: [Float] = []
+    var waveformBinCount: Int { MediaEngine.waveformBins(duration: sourceDuration) }
     @Published var videoAspectRatio: CGFloat = 16.0 / 9.0
     @Published var isAnalyzingWave: Bool = false
     @Published private(set) var canSmartMark = false
@@ -180,7 +180,10 @@ final class EditorViewModel: ObservableObject {
     private let preExport = PreExportCoordinator()
 
     var isLoadingVideo: Bool {
-        isAnalyzingWave && waveform.isEmpty
+        guard isAnalyzingWave else { return false }
+        if waveform.isEmpty { return true }
+        guard waveform.count < waveformBinCount, let playhead = currentResolution else { return false }
+        return playhead.srcTime >= Double(waveform.count) * sourceDuration / Double(waveformBinCount)
     }
 
     init(
@@ -246,7 +249,6 @@ final class EditorViewModel: ObservableObject {
         displayLink?.invalidate()
         exportTask?.cancel()
         loadWaveTask?.cancel()
-        loadPCMTask?.cancel()
         loadProxyTask?.cancel()
         loadAspectTask?.cancel()
     }
@@ -285,7 +287,7 @@ final class EditorViewModel: ObservableObject {
     private func loadMedia(decodedInfo: SCMediaInfo?) {
         let url = videoURL
         let duration = sourceDuration
-        let waveBins = min(120_000, max(240, Int(duration * 6)))
+        let waveBins = waveformBinCount
         let cache = cacheDir
 
         loadAspectTask?.cancel()
@@ -304,7 +306,6 @@ final class EditorViewModel: ObservableObject {
         canSmartMark = false
         isAnalyzingWave = true
         loadWaveTask?.cancel()
-        loadPCMTask?.cancel()
         loadProxyTask?.cancel()
 
         let sampleCount = max(2, Int((duration * ScrubAudioEngine.sampleRate).rounded(.up)) + 48_000)
@@ -317,7 +318,7 @@ final class EditorViewModel: ObservableObject {
             }
 
             // 命中缓存时按需加载，避免打开长视频就预读整条音轨。
-            if let cached = MediaEngine.loadCachedPCMAndWaveform(cacheDir: cache, sourceURL: url, bins: waveBins),
+            if let cached = MediaEngine.loadCachedPCMAndWaveform(cacheDir: cache, sourceURL: url, bins: waveBins, duration: duration),
                let mapped = MappedPCMFile(url: cached.pcmURL),
                let context = PCMStreamContext(mapped: mapped, initialValidSamples: mapped.samples.count) {
                 guard !Task.isCancelled else { return }
@@ -341,131 +342,84 @@ final class EditorViewModel: ObservableObject {
                     guard let self, !self.isTornDown, !Task.isCancelled else { return }
                     self.waveform = cachedWave
                 }
-            } else if decodedInfo == nil,
-                      let preview = MediaEngine.waveformPreview(for: url, duration: duration, bins: waveBins) {
-                // 先显示稀疏采样。完整波形就绪后才能用于智能标删和持久化。
-                await MainActor.run { [weak self] in
-                    guard let self, !self.isTornDown, !Task.isCancelled else { return }
-                    self.waveform = preview
-                }
             }
             guard !Task.isCancelled else { return }
 
-            let pcmURL = cache.map { MediaEngine.pcmURL(in: $0, fingerprint: fp) }
-            let waveFile = cache.map { MediaEngine.waveURL(in: $0, fingerprint: fp, bins: waveBins) }
-            let readyURL = cache.map { MediaEngine.pcmReadyMarkerURL(in: $0, fingerprint: fp) }
-
-            if let decodedInfo {
-                // 非原生格式（MKV/TS/AV1 等）：Phase A 立即出波形，Phase B 流式写入 mmap PCM
-                if cachedWave == nil {
-                    let wave = await MediaEngine.extractWaveform(
-                        for: url,
-                        duration: duration,
-                        bins: waveBins,
-                        decodedInfo: decodedInfo,
-                        cacheFile: nil
-                    )
-                    guard !Task.isCancelled else { return }
-                    await MainActor.run { [weak self] in
-                        guard let self, !self.isTornDown, !Task.isCancelled else { return }
-                        self.waveform = wave
-                    }
-                }
-
-                guard !Task.isCancelled else { return }
-                if decodedInfo.hasAudio, let pcmURL, let readyURL,
-                   let mapped = MappedPCMFile(createAt: pcmURL, sampleCount: sampleCount, readyMarkerURL: readyURL),
-                   let context = PCMStreamContext(mapped: mapped, initialValidSamples: 0) {
-                    let attached = await MainActor.run { [weak self] () -> Bool in
-                        guard let self, !self.isTornDown, !Task.isCancelled else { return false }
-                        return self.scrubAudio.loadStreaming(context: context) != nil
-                    }
-                    guard !Task.isCancelled else { return }
-
-                    // 强持有 context 直到 C 写入线程彻底返回，杜绝 UAF
-                    let ok = await MediaEngine.streamDecodedPCM(
-                        url: url,
-                        context: context,
-                        readyMarkerURL: readyURL,
-                        fingerprint: fp
-                    )
-                    let full = ok ? MediaEngine.fullWaveform(context: context, duration: duration,
-                                                              bins: waveBins, cacheFile: waveFile) : nil
-                    await MainActor.run { [weak self] in
-                        guard let self, !self.isTornDown, !Task.isCancelled else { return }
-                        if let full { self.waveform = full }
-                        self.canSmartMark = full != nil
-                        self.isAnalyzingWave = false
-                        self.schedulePreExport()
-                        self.scrubMediaReady = ok && attached
-                        if self.scrubMediaReady, let cache {
-                            self.startBackgroundProxyGeneration(url: url, decodedInfo: decodedInfo, cacheDir: cache)
-                        }
-                    }
-                } else {
-                    await MainActor.run { [weak self] in
-                        guard let self, !self.isTornDown, !Task.isCancelled else { return }
-                        self.isAnalyzingWave = false
-                        self.scrubMediaReady = !decodedInfo.hasAudio
-                        if !decodedInfo.hasAudio, let cache {
-                            self.startBackgroundProxyGeneration(url: url, decodedInfo: decodedInfo, cacheDir: cache)
-                        }
+            guard decodedInfo?.hasAudio != false, let cache,
+                  let mapped = MappedPCMFile(createAt: MediaEngine.pcmURL(in: cache, fingerprint: fp),
+                                             sampleCount: sampleCount,
+                                             readyMarkerURL: MediaEngine.pcmReadyMarkerURL(in: cache, fingerprint: fp)),
+                  let context = PCMStreamContext(mapped: mapped, initialValidSamples: 0) else {
+                let silent = decodedInfo?.hasAudio == false
+                let wave = silent ? [] : cachedWave ?? MediaEngine.uncachedWaveform(
+                    for: url, duration: duration, bins: waveBins)
+                await MainActor.run { [weak self] in
+                    guard let self, !self.isTornDown, !Task.isCancelled else { return }
+                    self.waveform = wave
+                    self.isAnalyzingWave = false
+                    self.scrubMediaReady = silent
+                    self.schedulePreExport()
+                    if silent, let cache {
+                        self.startBackgroundProxyGeneration(url: url, decodedInfo: decodedInfo, cacheDir: cache)
                     }
                 }
                 return
             }
 
-            // 原生格式（MP4/MOV/hev1）：后台创建 mmap PCM（先删旧 .ready），单遍流式写入 + 累计波形
-            await InteractionGate.shared.waitIfActive()
+            let readyURL = MediaEngine.pcmReadyMarkerURL(in: cache, fingerprint: fp)
+            let waveFile = MediaEngine.waveURL(in: cache, fingerprint: fp, bins: waveBins)
+            let attached = await MainActor.run { [weak self] () -> Bool in
+                guard let self, !self.isTornDown, !Task.isCancelled else { return false }
+                return self.scrubAudio.loadStreaming(context: context) != nil
+            }
             guard !Task.isCancelled else { return }
-            if let pcmURL,
-               let mapped = MappedPCMFile(createAt: pcmURL, sampleCount: sampleCount, readyMarkerURL: readyURL),
-               let context = PCMStreamContext(mapped: mapped, initialValidSamples: 0) {
-                let attached = await MainActor.run { [weak self] () -> Bool in
-                    guard let self, !self.isTornDown, !Task.isCancelled else { return false }
-                    return self.scrubAudio.loadStreaming(context: context) != nil
-                }
-                guard !Task.isCancelled else { return }
 
-                // 强持有 context 直到 Swift/C 写入线程彻底退出，防止 teardown 后野指针写入
-                let (completed, wave) = await MediaEngine.streamNativePCMAndWaveform(
-                    for: url,
-                    duration: duration,
-                    bins: waveBins,
-                    context: context,
-                    waveFile: waveFile,
-                    readyMarkerURL: readyURL,
-                    fingerprint: fp
-                )
-                guard !Task.isCancelled else { return }
-                await MainActor.run { [weak self] in
-                    guard let self, !self.isTornDown, !Task.isCancelled else { return }
-                    if !wave.isEmpty { self.waveform = wave }
-                    self.canSmartMark = completed
-                    self.isAnalyzingWave = false
-                    self.scrubMediaReady = completed && attached
-                    self.schedulePreExport()
-                    // 仅在 PCM 完整就绪时才生成无音轨 720p 代理，避免失败时永久静音
-                    if self.scrubMediaReady, let cache {
-                        self.startBackgroundProxyGeneration(url: url, decodedInfo: decodedInfo, cacheDir: cache)
+            // Both readers publish immutable PCM in timeline order. A partial
+            // envelope is display-only and is never written to the cache.
+            let preview = Task.detached(priority: .utility) { [weak self] in
+                guard cachedWave == nil else { return }
+                var peaks = [Float]()
+                while !Task.isCancelled {
+                    let previous = peaks.count
+                    MediaEngine.appendPeaks(to: &peaks, context: context, duration: duration,
+                                            bins: waveBins, finished: false)
+                    if peaks.count > previous {
+                        let values = MediaEngine.normalizedPeaks(peaks)
+                        await MainActor.run { [weak self] in
+                            guard let self, !self.isTornDown, self.isAnalyzingWave, !Task.isCancelled else { return }
+                            self.waveform = values
+                        }
                     }
+                    try? await Task.sleep(for: .milliseconds(peaks.isEmpty ? 40 : 250))
                 }
+            }
+            defer { preview.cancel() }
+            let completed: Bool
+            let wave: [Float]
+            if decodedInfo != nil {
+                let ok = await MediaEngine.streamDecodedPCM(url: url, context: context,
+                                                            readyMarkerURL: readyURL, fingerprint: fp)
+                wave = ok ? MediaEngine.fullWaveform(context: context, duration: duration,
+                                                      bins: waveBins, cacheFile: waveFile) ?? [] : []
+                completed = !wave.isEmpty
             } else {
-                // 无缓存目录或 mmap 创建失败时兜底纯波形提取（不切无音轨代理，保留 AVPlayer 原声）
-                let wave = await MediaEngine.extractWaveform(
-                    for: url,
-                    duration: duration,
-                    bins: waveBins,
-                    decodedInfo: nil,
-                    cacheFile: nil
-                )
-                guard !Task.isCancelled else { return }
-                await MainActor.run { [weak self] in
-                    guard let self, !self.isTornDown, !Task.isCancelled else { return }
-                    self.waveform = wave
-                    self.isAnalyzingWave = false
-                    self.scrubMediaReady = false
-                    self.schedulePreExport()
+                (completed, wave) = await MediaEngine.streamNativePCMAndWaveform(
+                    for: url, duration: duration, bins: waveBins, context: context,
+                    waveFile: waveFile, readyMarkerURL: readyURL, fingerprint: fp)
+            }
+            preview.cancel()
+            guard !Task.isCancelled else { return }
+            let result = completed ? wave : cachedWave ?? MediaEngine.uncachedWaveform(
+                for: url, duration: duration, bins: waveBins)
+            await MainActor.run { [weak self] in
+                guard let self, !self.isTornDown, !Task.isCancelled else { return }
+                self.waveform = result
+                self.canSmartMark = completed
+                self.isAnalyzingWave = false
+                self.scrubMediaReady = completed && attached
+                self.schedulePreExport()
+                if self.scrubMediaReady {
+                    self.startBackgroundProxyGeneration(url: url, decodedInfo: decodedInfo, cacheDir: cache)
                 }
             }
         }
@@ -545,8 +499,6 @@ final class EditorViewModel: ObservableObject {
         cancelFingerHold()
         loadWaveTask?.cancel()
         loadWaveTask = nil
-        loadPCMTask?.cancel()
-        loadPCMTask = nil
         loadProxyTask?.cancel()
         loadProxyTask = nil
         loadAspectTask?.cancel()
@@ -1571,7 +1523,8 @@ final class EditorViewModel: ObservableObject {
             return
         }
         let duration = sourceDuration
-        let silentRanges = MediaEngine.detectSilentRanges(waveform: waveform, duration: duration)
+        let peaks = MediaEngine.silencePeaks(waveform, duration: duration)
+        let silentRanges = MediaEngine.detectSilentRanges(waveform: peaks, duration: duration)
         guard !silentRanges.isEmpty else {
             toast(L10n.t("toast.smart.none"))
             return

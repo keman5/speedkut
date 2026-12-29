@@ -406,7 +406,7 @@ actor MediaEngine {
     }
 
     nonisolated static func waveURL(in cacheDir: URL, fingerprint: String, bins: Int) -> URL {
-        cacheDir.appendingPathComponent("wave_\(fingerprint)_full2_\(max(1, bins)).json")
+        cacheDir.appendingPathComponent("wave_\(fingerprint)_peaks3_\(max(1, bins)).json")
     }
 
     nonisolated static func proxyURL(in cacheDir: URL, fingerprint: String) -> URL {
@@ -416,7 +416,7 @@ actor MediaEngine {
     nonisolated static func loadCachedPCMAndWaveform(
         cacheDir: URL?,
         sourceURL: URL,
-        bins: Int
+        bins: Int, duration: Double? = nil
     ) -> (pcmURL: URL, waveform: [Float])? {
         guard let cacheDir else { return nil }
         let fm = FileManager.default
@@ -428,12 +428,16 @@ actor MediaEngine {
               let marker = try? String(contentsOf: readyURL, encoding: .utf8),
               marker.trimmingCharacters(in: .whitespacesAndNewlines) == fp,
               let size = (try? fm.attributesOfItem(atPath: pcmFile.path)[.size] as? NSNumber)?.int64Value,
-              size >= 16,
-              let data = try? Data(contentsOf: waveFile),
-              let wave = try? JSONDecoder().decode([Float].self, from: data),
-              wave.count == max(1, bins) else {
-            return nil
+              size >= 16 else { return nil }
+        if let duration, size < Int64(ceil(duration * 48_000)) * 4 { return nil }
+        if let wave = loadCachedWaveform(cacheDir: cacheDir, sourceURL: sourceURL, bins: bins) {
+            return (pcmFile, wave)
         }
+        // An older editor may already have decoded the whole soundtrack.
+        guard let duration, let mapped = MappedPCMFile(url: pcmFile),
+              let context = PCMStreamContext(mapped: mapped, initialValidSamples: mapped.samples.count),
+              let wave = fullWaveform(context: context, duration: duration, bins: bins,
+                                      cacheFile: waveFile) else { return nil }
         return (pcmFile, wave)
     }
 
@@ -458,7 +462,7 @@ actor MediaEngine {
             let name = url.lastPathComponent
             if name == PreExportCache.folderName { continue }
             if (name.hasPrefix("audio_") || name.hasPrefix("wave_") || name.hasPrefix("proxy_") || name.hasPrefix("tmp_"))
-                && (!name.contains("_\(keepFingerprint)_") || (name.hasPrefix("wave_") && !name.contains("_full2_"))) {
+                && (!name.contains("_\(keepFingerprint)_") || (name.hasPrefix("wave_") && !name.contains("_peaks3_"))) {
                 try? fm.removeItem(at: url)
             }
         }
@@ -467,6 +471,8 @@ actor MediaEngine {
     private final class CancellableFlagBox: @unchecked Sendable {
         private let lock = NSLock()
         private var cancelled = false
+        let context: PCMStreamContext
+        init(_ context: PCMStreamContext) { self.context = context }
         func cancel() { lock.lock(); cancelled = true; lock.unlock() }
         func isCancelled() -> Bool { lock.lock(); let v = cancelled; lock.unlock(); return v }
     }
@@ -480,7 +486,7 @@ actor MediaEngine {
         fingerprint: String
     ) async -> Bool {
         guard url.isFileURL, let capacity = context.mapped.mutableSamples?.count else { return false }
-        let cancelBox = CancellableFlagBox()
+        let cancelBox = CancellableFlagBox(context)
 
         return await withTaskCancellationHandler {
             // C 解码循环只能同步等待，把它放到独立的后台队列，避免占用预览任务的执行线程。
@@ -490,7 +496,7 @@ actor MediaEngine {
                     let cb: @convention(c) (UnsafeMutableRawPointer?) -> Bool = { rawCtx in
                         guard let rawCtx else { return true }
                         let flag = Unmanaged<CancellableFlagBox>.fromOpaque(rawCtx).takeUnretainedValue()
-                        while InteractionGate.shared.isActive && !flag.isCancelled() {
+                        while MediaEngine.shouldYieldAudio(after: flag.context.validSampleCount) && !flag.isCancelled() {
                             Thread.sleep(forTimeInterval: 0.025)
                         }
                         return flag.isCancelled()
@@ -515,25 +521,67 @@ actor MediaEngine {
         }
     }
 
-    // Analyze only completed PCM. Peak magnitude over every sample keeps short
-    // speech audible in a bin even if most of that bin is silent.
-    nonisolated static func fullWaveform(context: PCMStreamContext, duration: Double,
-                                         bins: Int, cacheFile: URL?) -> [Float]? {
+    // Decode the initial viewport even while dragging, then yield to scrubbing.
+    private nonisolated static func shouldYieldAudio(after samples: Int) -> Bool {
+        let gate = InteractionGate.shared
+        return gate.isActive && (samples >= 12 * 48_000 || gate.isExportActive)
+    }
+
+    // Subdivide each original silence-detection window into display bins, up
+    // to 192 per second at 160 pt/s, with a bounded footprint on long takes.
+    nonisolated static func waveformBins(duration: Double) -> Int {
+        let windows = min(120_000, max(240, Int(duration * 6)))
+        let subdivisions = max(1, min(32, Int(duration * 192) / windows, 2_000_000 / windows))
+        return windows * subdivisions
+    }
+
+    nonisolated static func silencePeaks(_ waveform: [Float], duration: Double) -> [Float] {
+        let windows = min(120_000, max(240, Int(duration * 6)))
+        let step = max(1, waveform.count / windows)
+        guard step > 1 else { return waveform }
+        return stride(from: 0, to: waveform.count, by: step).map {
+            waveform[$0..<min(waveform.count, $0 + step)].max() ?? 0
+        }
+    }
+
+    // Only read the immutable, atomically published prefix. Never stretch it
+    // across the rest of the timeline or rescan earlier audio for each update.
+    nonisolated static func appendPeaks(to peaks: inout [Float], context: PCMStreamContext,
+                                        duration: Double, bins: Int, finished: Bool) {
         let valid = min(context.validSampleCount, context.mapped.samples.count)
         guard duration.isFinite, duration > 0, bins > 0, valid > 1,
-              let base = context.mapped.samples.baseAddress else { return nil }
-        let count = min(context.mapped.samples.count, Int((duration * 48_000).rounded(.up)))
-        var peaks = [Float](repeating: 0, count: bins)
-        for bin in 0..<bins {
-            if Task.isCancelled { return nil }
+              let base = context.mapped.samples.baseAddress else { return }
+        let count = Int(ceil(duration * 48_000))
+        let limit = finished ? bins : min(bins, valid * bins / count)
+        guard limit > peaks.count else { return }
+        for bin in peaks.count..<limit {
+            if Task.isCancelled { return }
             let start = bin * count / bins
             let end = min(valid, (bin + 1) * count / bins)
-            guard end > start else { continue }
-            vDSP_maxmgv(base.advanced(by: start), 1, &peaks[bin], vDSP_Length(end - start))
+            var peak: Float = 0
+            if end > start {
+                vDSP_maxmgv(base.advanced(by: start), 1, &peak, vDSP_Length(end - start))
+            }
+            peaks.append(peak.isFinite ? peak : 0)
         }
-        guard !Task.isCancelled else { return nil }
-        return finalizeWaveform(sumAbs: peaks, counts: Array(repeating: 1, count: bins),
-                                safeBins: bins, cacheFile: cacheFile)
+    }
+
+    nonisolated static func fullWaveform(context: PCMStreamContext, duration: Double,
+                                         bins: Int, cacheFile: URL?) -> [Float]? {
+        var peaks = [Float]()
+        peaks.reserveCapacity(bins)
+        appendPeaks(to: &peaks, context: context, duration: duration, bins: bins, finished: true)
+        guard !Task.isCancelled, peaks.count == bins, !peaks.isEmpty else { return nil }
+        let normalized = normalizedPeaks(peaks)
+        if let cacheFile, let encoded = try? JSONEncoder().encode(normalized), !Task.isCancelled {
+            try? encoded.write(to: cacheFile, options: [.atomic])
+        }
+        return normalized
+    }
+
+    nonisolated static func normalizedPeaks(_ peaks: [Float]) -> [Float] {
+        let scale: Float = 0.95 / max(0.001, peaks.max() ?? 0)
+        return peaks.map { $0 * scale }
     }
 
     nonisolated static func streamNativePCMAndWaveform(
@@ -584,12 +632,12 @@ actor MediaEngine {
         var scratchBytes = [UInt8]()
 
         while reader.status == .reading {
-            if InteractionGate.shared.isActive {
+            if shouldYieldAudio(after: writtenSamples) {
                 await InteractionGate.shared.waitIfActive()
             }
             if Task.isCancelled {
                 reader.cancelReading()
-                return (false, Array(repeating: 0.3, count: safeBins))
+                return (false, [])
             }
             guard let sb = output.copyNextSampleBuffer() else { break }
             let pts = CMSampleBufferGetPresentationTimeStamp(sb)
@@ -660,7 +708,7 @@ actor MediaEngine {
         }
 
         if Task.isCancelled {
-            return (false, Array(repeating: 0.3, count: safeBins))
+            return (false, [])
         }
 
         if writtenSamples > lastPublished {
@@ -952,326 +1000,13 @@ actor MediaEngine {
         return writer.status == .completed
     }
 
-    /// 从真实视频音轨按时间轴精准分桶提取归一化波形振幅（支持磁盘缓存，4 kHz 单声道高速提取）
-    nonisolated static func extractWaveform(
-        for url: URL,
-        duration: Double,
-        bins: Int,
-        decodedInfo: SCMediaInfo? = nil,
-        cacheFile: URL? = nil
-    ) async -> [Float] {
-        let safeBins = max(1, bins)
-        let safeDuration = max(0.1, duration)
-
-        // 先尝试读取缓存
-        if let cacheFile,
-           let data = try? Data(contentsOf: cacheFile),
-           let cached = try? JSONDecoder().decode([Float].self, from: data),
-           cached.count == safeBins {
-            return cached
-        }
-
-        // 快速路径：非原生格式直接调用 C 层 SCExtractWaveform（长视频 220 锚点稀疏寻址 + 无 swr_convert 重采样，10 分钟 4K 仅需 1~3 秒）
-        if let decodedInfo {
-            guard decodedInfo.hasAudio else {
-                return Array(repeating: 0.3, count: safeBins)
-            }
-            if let fastWave = extractWaveformViaC(url: url, duration: safeDuration, bins: safeBins) {
-                return fastWave
-            }
-            return Array(repeating: 0.3, count: safeBins)
-        }
-
-        // 原生格式长视频（> 60s）：4 路并发分段 AVAssetReader 提取，低电量模式下也保持秒级完成
-        if safeDuration > 60.0 {
-            if let parallelWave = await extractWaveformParallelNative(
-                url: url,
-                duration: safeDuration,
-                bins: safeBins,
-                slices: 4,
-                cacheFile: cacheFile
-            ) {
-                return parallelWave
-            }
-        }
-
-        let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
-        guard let track = try? await asset.loadTracks(withMediaType: .audio).first else {
-            // 若原生未能识别音轨，尝试 C 层兜底
-            if let fallback = extractWaveformViaC(url: url, duration: safeDuration, bins: safeBins) {
-                return fallback
-            }
-            return Array(repeating: 0.3, count: safeBins)
-        }
-
-        // 使用最通用的原生采样率/声道数 LinearPCM 设置，避免重采样或声道混音触发 NSInvalidArgumentException
-        let outputSettings: [String: Any] = [
-            AVFormatIDKey: kAudioFormatLinearPCM,
-            AVLinearPCMBitDepthKey: 16,
-            AVLinearPCMIsBigEndianKey: false,
-            AVLinearPCMIsFloatKey: false,
-            AVLinearPCMIsNonInterleaved: false,
-        ]
-
-        guard let reader = try? AVAssetReader(asset: asset) else {
-            return extractWaveformViaC(url: url, duration: safeDuration, bins: safeBins)
-                ?? Array(repeating: 0.3, count: safeBins)
-        }
-        let output = AVAssetReaderTrackOutput(track: track, outputSettings: outputSettings)
-        output.alwaysCopiesSampleData = false
-        guard reader.canAdd(output) else {
-            return Array(repeating: 0.3, count: safeBins)
-        }
-        reader.add(output)
-        guard reader.startReading() else {
-            return extractWaveformViaC(url: url, duration: safeDuration, bins: safeBins)
-                ?? Array(repeating: 0.3, count: safeBins)
-        }
-
-        var sumAbs = Array(repeating: Float(0), count: safeBins)
-        var counts = Array(repeating: Int(0), count: safeBins)
-        var scratchBytes = [UInt8]()
-        var actualSampleRate = 44100.0
-        var channelCount = 1
-        var bufferCounter = 0
-
-        while reader.status == .reading {
-            if Task.isCancelled {
-                reader.cancelReading()
-                return Array(repeating: 0.3, count: safeBins)
-            }
-            bufferCounter &+= 1
-            if (bufferCounter & 255) == 0 && InteractionGate.shared.isUserInteracting {
-                await InteractionGate.shared.waitIfUserInteracting()
-            }
-            guard let sampleBuffer = output.copyNextSampleBuffer() else { break }
-            Self.accumulateAudioSampleBuffer(
-                sampleBuffer,
-                safeDuration: safeDuration,
-                safeBins: safeBins,
-                actualSampleRate: &actualSampleRate,
-                channelCount: &channelCount,
-                scratchBytes: &scratchBytes,
-                sumAbs: &sumAbs,
-                counts: &counts
-            )
-        }
-
-        return Self.finalizeWaveform(sumAbs: sumAbs, counts: counts, safeBins: safeBins, cacheFile: cacheFile)
-    }
-
-
-    nonisolated static func waveformPreview(for url: URL, duration: Double, bins: Int) -> [Float]? {
-        guard duration > 60, bins > 0, !Task.isCancelled else { return nil }
-        return extractWaveformViaC(url: url, duration: duration, bins: bins)
-    }
-
-    // Sparse samples are for immediate display only.
-    private nonisolated static func extractWaveformViaC(url: URL, duration: Double, bins: Int) -> [Float]? {
-        guard url.isFileURL else { return nil }
-        var out = Array(repeating: Float(0.3), count: bins)
-        let ok = out.withUnsafeMutableBufferPointer { buf -> Bool in
-            guard let base = buf.baseAddress else { return false }
-            return SCExtractWaveform(url.path, duration, Int32(bins), base, { _ in Task.isCancelled }, nil)
-        }
-        guard ok, !Task.isCancelled else { return nil }
-        return out
-    }
-
-    private nonisolated static func extractWaveformParallelNative(
-        url: URL,
-        duration: Double,
-        bins: Int,
-        slices: Int,
-        cacheFile: URL?
-    ) async -> [Float]? {
-        let probeAsset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
-        guard (try? await probeAsset.loadTracks(withMediaType: .audio).first) != nil else {
-            return nil
-        }
-
-        let segDur = duration / Double(slices)
-        let outputSettings: [String: Any] = [
-            AVFormatIDKey: kAudioFormatLinearPCM,
-            AVLinearPCMBitDepthKey: 16,
-            AVLinearPCMIsBigEndianKey: false,
-            AVLinearPCMIsFloatKey: false,
-            AVLinearPCMIsNonInterleaved: false,
-        ]
-
-        let partialResults = await withTaskGroup(of: ([Float], [Int])?.self) { group in
-            for i in 0..<slices {
-                let startSec = Double(i) * segDur
-                let sliceDur = (i == slices - 1) ? max(0.05, duration - startSec) : segDur
-                group.addTask {
-                    let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
-                    guard let track = try? await asset.loadTracks(withMediaType: .audio).first,
-                          let reader = try? AVAssetReader(asset: asset) else {
-                        return nil
-                    }
-                    reader.timeRange = CMTimeRange(
-                        start: CMTime(seconds: startSec, preferredTimescale: 600),
-                        duration: CMTime(seconds: sliceDur, preferredTimescale: 600)
-                    )
-                    let output = AVAssetReaderTrackOutput(track: track, outputSettings: outputSettings)
-                    output.alwaysCopiesSampleData = false
-                    guard reader.canAdd(output) else { return nil }
-                    reader.add(output)
-                    guard reader.startReading() else { return nil }
-
-                    var localSum = Array(repeating: Float(0), count: bins)
-                    var localCounts = Array(repeating: Int(0), count: bins)
-                    var scratchBytes = [UInt8]()
-                    var sr = 44100.0
-                    var ch = 1
-                    var counter = 0
-
-                    while reader.status == .reading {
-                        if Task.isCancelled {
-                            reader.cancelReading()
-                            return nil
-                        }
-                        counter &+= 1
-                        if (counter & 255) == 0 && InteractionGate.shared.isUserInteracting {
-                            await InteractionGate.shared.waitIfUserInteracting()
-                        }
-                        guard let sb = output.copyNextSampleBuffer() else { break }
-                        Self.accumulateAudioSampleBuffer(
-                            sb,
-                            safeDuration: duration,
-                            safeBins: bins,
-                            actualSampleRate: &sr,
-                            channelCount: &ch,
-                            scratchBytes: &scratchBytes,
-                            sumAbs: &localSum,
-                            counts: &localCounts
-                        )
-                    }
-                    return (localSum, localCounts)
-                }
-            }
-
-            var mergedSum = Array(repeating: Float(0), count: bins)
-            var mergedCounts = Array(repeating: Int(0), count: bins)
-            var succeeded = 0
-            for await item in group {
-                guard let (s, c) = item else { continue }
-                succeeded += 1
-                for b in 0..<bins {
-                    mergedSum[b] += s[b]
-                    mergedCounts[b] += c[b]
-                }
-            }
-            return succeeded > 0 ? (mergedSum, mergedCounts) : nil
-        }
-
-        guard !Task.isCancelled, let (sumAbs, counts) = partialResults else { return nil }
-        return Self.finalizeWaveform(sumAbs: sumAbs, counts: counts, safeBins: bins, cacheFile: cacheFile)
-    }
-
-    private nonisolated static func accumulateAudioSampleBuffer(
-        _ sampleBuffer: CMSampleBuffer,
-        safeDuration: Double,
-        safeBins: Int,
-        actualSampleRate: inout Double,
-        channelCount: inout Int,
-        scratchBytes: inout [UInt8],
-        sumAbs: inout [Float],
-        counts: inout [Int]
-    ) {
-        let ptsSeconds = CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds
-        guard ptsSeconds.isFinite else { return }
-
-        if let fmt = CMSampleBufferGetFormatDescription(sampleBuffer),
-           let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fmt)?.pointee {
-            if asbd.mSampleRate > 0 { actualSampleRate = asbd.mSampleRate }
-            if asbd.mChannelsPerFrame > 0 { channelCount = Int(asbd.mChannelsPerFrame) }
-        }
-
-        guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
-        let totalLength = CMBlockBufferGetDataLength(blockBuffer)
-        let bytesPerFrame = MemoryLayout<Int16>.size * channelCount
-        guard totalLength >= bytesPerFrame else { return }
-
-        let frameCount = totalLength / bytesPerFrame
-        let frameStride = max(1, Int(actualSampleRate / 120.0))
-        let invDuration = 1.0 / safeDuration
-        let invSampleRate = 1.0 / actualSampleRate
-        let binsDouble = Double(safeBins)
-
-        @inline(__always)
-        func accumulate(rawBuf: UnsafeRawBufferPointer) {
-            var frame = 0
-            while frame < frameCount {
-                let byteOffset = frame * bytesPerFrame
-                let sample = rawBuf.loadUnaligned(fromByteOffset: byteOffset, as: Int16.self)
-                let t = ptsSeconds + Double(frame) * invSampleRate
-                let ratio = t * invDuration
-                if ratio.isFinite {
-                    let clampedRatio = min(0.9999, max(0.0, ratio))
-                    let bin = min(safeBins - 1, max(0, Int(clampedRatio * binsDouble)))
-                    sumAbs[bin] += abs(Float(sample)) / 32768.0
-                    counts[bin] += 1
-                }
-                frame += frameStride
-            }
-        }
-
-        var lengthAtOffset = 0
-        var totalLenOut = 0
-        var dataPointer: UnsafeMutablePointer<CChar>?
-        let ptrStatus = CMBlockBufferGetDataPointer(
-            blockBuffer,
-            atOffset: 0,
-            lengthAtOffsetOut: &lengthAtOffset,
-            totalLengthOut: &totalLenOut,
-            dataPointerOut: &dataPointer
-        )
-        if ptrStatus == kCMBlockBufferNoErr, let dataPointer, lengthAtOffset >= totalLength {
-            accumulate(rawBuf: UnsafeRawBufferPointer(start: dataPointer, count: totalLength))
-        } else {
-            if scratchBytes.count < totalLength {
-                scratchBytes = [UInt8](repeating: 0, count: totalLength)
-            }
-            let copyStatus = scratchBytes.withUnsafeMutableBytes { rawBuf -> OSStatus in
-                guard let base = rawBuf.baseAddress else { return kCMBlockBufferBadPointerParameterErr }
-                return CMBlockBufferCopyDataBytes(blockBuffer, atOffset: 0, dataLength: totalLength, destination: base)
-            }
-            guard copyStatus == kCMBlockBufferNoErr else { return }
-            scratchBytes.withUnsafeBytes { accumulate(rawBuf: $0) }
-        }
-    }
-
-    private nonisolated static func finalizeWaveform(
-        sumAbs: [Float],
-        counts: [Int],
-        safeBins: Int,
-        cacheFile: URL?
-    ) -> [Float] {
-        var means = Array(repeating: Float(0.05), count: safeBins)
-        var lastValue: Float = 0.05
-        for b in 0..<safeBins {
-            if counts[b] > 0 {
-                let v = sumAbs[b] / Float(counts[b])
-                means[b] = v
-                lastValue = v
-            } else {
-                means[b] = lastValue
-            }
-        }
-
-        let maxVal = max(0.001, means.max() ?? 1)
-        let normalized = means.map { min(0.95, max(0.04, ($0 / maxVal) * 0.95)) }
-
-        if let cacheFile, let encoded = try? JSONEncoder().encode(normalized) {
-            try? FileManager.default.createDirectory(
-                at: cacheFile.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
-            try? encoded.write(to: cacheFile, options: [.atomic])
-        }
-
-        return normalized
+    // Without a writable PCM cache, reduce decoded samples directly into
+    // bins. A missing audio track has no waveform.
+    nonisolated static func uncachedWaveform(for url: URL, duration: Double, bins: Int) -> [Float] {
+        guard url.isFileURL, bins > 0, !Task.isCancelled else { return [] }
+        var peaks = [Float](repeating: 0, count: bins)
+        let ok = SCExtractWaveform(url.path, duration, Int32(bins), &peaks, { _ in Task.isCancelled }, nil)
+        return ok && !Task.isCancelled ? normalizedPeaks(peaks) : []
     }
 
     /// 自动识别静音低能量区间（返回原片起止时间数组）

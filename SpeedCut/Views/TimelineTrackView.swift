@@ -4,6 +4,65 @@ import UIKit
 import UIKit.UIGestureRecognizerSubclass
 #endif
 
+/// Screen columns are anchored to the clip, so scrolling never changes the
+/// audio represented by a column. Never join two clips across a cut.
+enum TimelineWaveform {
+    static func path(peaks: [Float], binsPerSecond: Double, sourceStart: Double,
+                     clipX: CGFloat, pointsPerSecond: CGFloat, visible: CGRect) -> CGPath {
+        let path = CGMutablePath()
+        guard !peaks.isEmpty, binsPerSecond > 0, pointsPerSecond > 0, visible.width > 0 else { return path }
+        let center = visible.midY
+        let height = max(0, visible.height / 2 - 5)
+        let step: CGFloat = 0.65
+        let binsPerPoint = binsPerSecond / pointsPerSecond
+        let origin = sourceStart * binsPerSecond
+        let limit = min(visible.maxX, clipX + (Double(peaks.count) - origin) / binsPerPoint)
+        guard limit > visible.minX else { return path }
+        var x = clipX + floor((visible.minX - clipX) / step) * step
+        var points: [CGPoint] = []
+        points.reserveCapacity(Int(visible.width / step) + 2)
+        while x < limit {
+            let right = min(x + step, limit)
+            let first = max(0, Int(floor(origin + (x - clipX) * binsPerPoint)))
+            let end = min(peaks.count, Int(ceil(origin + (right - clipX) * binsPerPoint)))
+            if end > first {
+                // Peak preserves brief attacks. RMS over the same bins shows
+                // sustained sound without letting one spike fill the column.
+                var peak: Float = 0
+                var power: Float = 0
+                for i in first..<end {
+                    let value = peaks[i]
+                    peak = max(peak, value)
+                    power += value * value
+                }
+                let rms = sqrt(power / Float(end - first))
+                let level = min(1, CGFloat(0.4 * peak + 0.6 * rms))
+                points.append(CGPoint(x: (x + right) / 2, y: height * level))
+            }
+            x += step
+        }
+        guard let first = points.first, let last = points.last else { return path }
+        // Round only adjacent screen columns. Silent bins stay on the axis.
+        path.move(to: CGPoint(x: visible.minX, y: center - first.y))
+        var previous = first
+        for point in points.dropFirst() {
+            path.addQuadCurve(to: CGPoint(x: (previous.x + point.x) / 2, y: center - (previous.y + point.y) / 2),
+                              control: CGPoint(x: previous.x, y: center - previous.y))
+            previous = point
+        }
+        path.addLine(to: CGPoint(x: limit, y: center - last.y))
+        path.addLine(to: CGPoint(x: limit, y: center + last.y))
+        for point in points.dropLast().reversed() {
+            path.addQuadCurve(to: CGPoint(x: (previous.x + point.x) / 2, y: center + (previous.y + point.y) / 2),
+                              control: CGPoint(x: previous.x, y: center + previous.y))
+            previous = point
+        }
+        path.addLine(to: CGPoint(x: visible.minX, y: center + first.y))
+        path.closeSubpath()
+        return path
+    }
+}
+
 struct TimelineTrackView: View {
     @ObservedObject var vm: EditorViewModel
     @ObservedObject var clock: PlayheadClock
@@ -268,30 +327,11 @@ struct TimelineTrackView: View {
             var layerCtx = ctx
             layerCtx.clip(to: trackPath)
 
-            // 预计算可见片段起始偏移，避免波形循环内重复 O(n) 查找
             let clips = vm.clips
-            var clipStarts: [Double] = []
-            clipStarts.reserveCapacity(clips.count)
-            var runningAcc = 0.0
-            for c in clips {
-                clipStarts.append(runningAcc)
-                runningAcc += c.duration
-            }
-            func fastSrcTime(at tlT: Double, cursor: inout Int) -> Double {
-                guard !clips.isEmpty else { return 0 }
-                let clamped = max(0, min(safeTotal, tlT))
-                while cursor < clips.count - 1 && clamped > clipStarts[cursor] + clips[cursor].duration {
-                    cursor += 1
-                }
-                let local = max(0, min(clips[cursor].duration, clamped - clipStarts[cursor]))
-                return clips[cursor].srcStart + local
-            }
-
             // 轨道底色与中轴参考线
             let visibleTrackLeft = max(0, offsetX)
             let visibleTrackRight = min(viewportW, offsetX + safeTrackW)
             let visibleTrackW = max(0, visibleTrackRight - visibleTrackLeft)
-            let srcDur = vm.sourceDuration
 
             layerCtx.fill(
                 Path(CGRect(x: visibleTrackLeft, y: waveY, width: visibleTrackW, height: waveH)),
@@ -302,47 +342,14 @@ struct TimelineTrackView: View {
                 with: .color(Color.white.opacity(0.08))
             )
 
-            // 音频波形（按屏幕 4pt 步长采样可见区间，对称铺满整个轨道高度）
-            let barSpacing: CGFloat = 4
-            let waveform = vm.waveform
-            var quietBars = Path()
-            var normalBars = Path()
-            let startBarX = floor(visibleTrackLeft / barSpacing) * barSpacing
-            var bx = startBarX
-            var waveCursor = 0
-            while bx <= visibleTrackRight {
-                let tlT = Double((bx - offsetX) / safeTrackW) * safeTotal
-                if tlT >= 0 && tlT <= safeTotal {
-                    let srcT = fastSrcTime(at: tlT, cursor: &waveCursor)
-                    let amp: Double
-                    let isNG: Bool
-                    if !waveform.isEmpty {
-                        let idx = min(waveform.count - 1, max(0, Int((srcT / srcDur) * Double(waveform.count))))
-                        amp = Double(waveform[idx])
-                        isNG = amp < 0.14
-                    } else {
-                        amp = 0.25
-                        isNG = false
-                    }
-                    let bh = max(3, CGFloat(amp) * (waveH - 12))
-                    let by = waveY + (waveH - bh) / 2
-                    let barRect = CGRect(x: bx + 1, y: by, width: 2, height: bh)
-                    if isNG {
-                        quietBars.addRect(barRect)
-                    } else {
-                        normalBars.addRect(barRect)
-                    }
-                }
-                bx += barSpacing
-            }
-            layerCtx.fill(quietBars, with: .color(ClipFlowTheme.waveNG))
-            layerCtx.fill(normalBars, with: .color(ClipFlowTheme.waveKeep))
-
-            // 5. 片段状态覆盖层（保留绿线 / 待删斜纹+虚线 / 标签徽章）
+            let binsPerSecond = Double(vm.waveformBinCount) / vm.sourceDuration
+            let pointsPerSecond = safeTrackW / safeTotal
+            var clipStart = 0.0
             for (index, clip) in clips.enumerated() {
                 let dur = clip.duration
-                let clipStartX = offsetX + CGFloat(clipStarts[index] / safeTotal) * safeTrackW
-                let clipEndX = offsetX + CGFloat((clipStarts[index] + dur) / safeTotal) * safeTrackW
+                let clipStartX = offsetX + clipStart * pointsPerSecond
+                clipStart += dur
+                let clipEndX = offsetX + clipStart * pointsPerSecond
 
                 guard clipEndX >= 0 && clipStartX <= viewportW else { continue }
 
@@ -352,6 +359,11 @@ struct TimelineTrackView: View {
                 guard visW > 0 else { continue }
 
                 let visRect = CGRect(x: visStart, y: contentTop, width: visW, height: trackH)
+
+                let envelope = TimelineWaveform.path(peaks: vm.waveform, binsPerSecond: binsPerSecond,
+                                                      sourceStart: clip.srcStart, clipX: clipStartX,
+                                                      pointsPerSecond: pointsPerSecond, visible: visRect)
+                layerCtx.fill(Path(envelope), with: .color(ClipFlowTheme.waveKeep))
 
                 if clip.markedDelete {
                     var segCtx = layerCtx

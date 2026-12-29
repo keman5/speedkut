@@ -442,179 +442,22 @@ bool SCReadAudio(SCDecoder *d, int64_t first, int frames, uint8_t *output) {
     return true;
 }
 
-static float frameMeanAbs(const AVFrame *f) {
-    int n = f->nb_samples;
-    if (n <= 0 || !f->extended_data || !f->extended_data[0]) return 0.0f;
-    int channels = f->ch_layout.nb_channels > 0 ? f->ch_layout.nb_channels : 1;
-    int stride = n > 256 ? n / 64 : 1;
-    double sum = 0.0;
-    int count = 0;
-
-    switch (f->format) {
-        case AV_SAMPLE_FMT_FLTP: {
-            const float *p = (const float *)f->extended_data[0];
-            for (int i = 0; i < n; i += stride) { sum += fabsf(p[i]); count++; }
-            break;
-        }
-        case AV_SAMPLE_FMT_FLT: {
-            const float *p = (const float *)f->extended_data[0];
-            for (int i = 0; i < n; i += stride) { sum += fabsf(p[i * channels]); count++; }
-            break;
-        }
-        case AV_SAMPLE_FMT_S16P: {
-            const int16_t *p = (const int16_t *)f->extended_data[0];
-            for (int i = 0; i < n; i += stride) { sum += fabsf((float)p[i] / 32768.0f); count++; }
-            break;
-        }
-        case AV_SAMPLE_FMT_S16: {
-            const int16_t *p = (const int16_t *)f->extended_data[0];
-            for (int i = 0; i < n; i += stride) { sum += fabsf((float)p[i * channels] / 32768.0f); count++; }
-            break;
-        }
-        case AV_SAMPLE_FMT_S32P: {
-            const int32_t *p = (const int32_t *)f->extended_data[0];
-            for (int i = 0; i < n; i += stride) { sum += fabsf((float)p[i] / 2147483648.0f); count++; }
-            break;
-        }
-        case AV_SAMPLE_FMT_S32: {
-            const int32_t *p = (const int32_t *)f->extended_data[0];
-            for (int i = 0; i < n; i += stride) { sum += fabsf((float)p[i * channels] / 2147483648.0f); count++; }
-            break;
-        }
-        default:
-            return 0.25f;
+// A failed mmap must not bring back a sparse or interpolated waveform.
+// The low-memory path reduces the very same timestamp-aligned mono samples.
+static void storeAudio(float *pcm, float *peaks, int bins, int64_t capacity,
+                       int64_t start, const float *src, int64_t length) {
+    if (pcm) {
+        memcpy(pcm + start, src, (size_t)length * sizeof(float));
+        return;
     }
-    return count > 0 ? (float)(sum / (double)count) : 0.0f;
+    for (int64_t i = 0; i < length; i++) {
+        int bin = (int)(((start + i + 1) * bins - 1) / capacity);
+        peaks[bin] = fmaxf(peaks[bin], fabsf(src[i]));
+    }
 }
 
-bool SCExtractWaveform(const char *path, double duration, int bins, float *outBins, bool (*shouldCancel)(void *ctx), void *ctx) {
-    if (!path || !outBins || bins <= 0 || duration <= 0.1) return false;
-    SCDecoder *d = SCOpen(path, true, NULL);
-    if (!d) return false;
-
-    float *sumAbs = av_calloc((size_t)bins, sizeof(float));
-    int *counts = av_calloc((size_t)bins, sizeof(int));
-    if (!sumAbs || !counts) {
-        av_free(sumAbs);
-        av_free(counts);
-        SCClose(d);
-        return false;
-    }
-
-    // 长视频（> 45s）采用快速稀疏锚点采样（180 个均匀锚点 × 每次仅解 ~0.25s 音频包），
-    // 跳过 95%+ 的视频包磁盘读取，且完全不做 swr_convert 重采样，10 分钟 4K MKV/TS/AV1 可在 1~3 秒内出波形。
-    bool useSparse = duration > 45.0;
-    int sampledWindows = 0;
-
-    if (useSparse) {
-        int anchors = bins < 220 ? bins : 220;
-        double step = duration / (double)anchors;
-        double windowLen = fmin(0.28, step * 0.65);
-
-        for (int a = 0; a < anchors; a++) {
-            if (shouldCancel && shouldCancel(ctx)) goto cancelled;
-            double target = (a + 0.5) * step;
-            int64_t pts = (int64_t)floor((target + d->origin) / av_q2d(d->stream->time_base));
-            if (av_seek_frame(d->file, d->stream->index, pts, AVSEEK_FLAG_BACKWARD) < 0) {
-                continue;
-            }
-            avcodec_flush_buffers(d->codec);
-            av_frame_unref(d->frame);
-            d->position = -1;
-            d->draining = false;
-
-            double windowEnd = target + windowLen;
-            int framesRead = 0;
-            while (framesRead < 16) {
-                int st = nextFrame(d);
-                if (st < 0) break;
-                framesRead++;
-                double t = d->position;
-                if (!isfinite(t)) continue;
-                if (t < target - 1.5) continue;
-                float amp = frameMeanAbs(d->frame);
-                double ratio = t / duration;
-                if (ratio < 0.0) ratio = 0.0;
-                if (ratio > 0.9999) ratio = 0.9999;
-                int b = (int)(ratio * (double)bins);
-                if (b >= 0 && b < bins) {
-                    sumAbs[b] += amp;
-                    counts[b] += 1;
-                    sampledWindows++;
-                }
-                if (t >= windowEnd) break;
-            }
-        }
-    }
-
-    // 短视频或稀疏寻址失败的流：直接顺序 C 解码（无 swr_convert 重采样，依然比 Swift 逐帧快 10x+）
-    if (!useSparse || sampledWindows < 8) {
-        seekTo(d, 0.0);
-        int iter = 0;
-        while (nextFrame(d) == 0) {
-            if ((++iter & 63) == 0 && shouldCancel && shouldCancel(ctx)) goto cancelled;
-            double t = d->position;
-            if (!isfinite(t) || t < 0.0) continue;
-            float amp = frameMeanAbs(d->frame);
-            double ratio = t / duration;
-            if (ratio > 0.9999) ratio = 0.9999;
-            int b = (int)(ratio * (double)bins);
-            if (b >= 0 && b < bins) {
-                sumAbs[b] += amp;
-                counts[b] += 1;
-            }
-        }
-    }
-
-    // 线性填补稀疏采样之间的空白桶，保证波形连贯平滑
-    int lastValid = -1;
-    for (int i = 0; i < bins; i++) {
-        if (counts[i] > 0) {
-            float v = sumAbs[i] / (float)counts[i];
-            outBins[i] = v;
-            if (lastValid >= 0 && i - lastValid > 1) {
-                float v0 = outBins[lastValid];
-                int span = i - lastValid;
-                for (int k = 1; k < span; k++) {
-                    outBins[lastValid + k] = v0 + (v - v0) * ((float)k / (float)span);
-                }
-            } else if (lastValid < 0 && i > 0) {
-                for (int k = 0; k < i; k++) outBins[k] = v;
-            }
-            lastValid = i;
-        }
-    }
-    if (lastValid < 0) {
-        for (int i = 0; i < bins; i++) outBins[i] = 0.3f;
-    } else if (lastValid < bins - 1) {
-        float tail = outBins[lastValid];
-        for (int i = lastValid + 1; i < bins; i++) outBins[i] = tail;
-    }
-
-    float maxVal = 0.001f;
-    for (int i = 0; i < bins; i++) {
-        if (outBins[i] > maxVal) maxVal = outBins[i];
-    }
-    for (int i = 0; i < bins; i++) {
-        float norm = (outBins[i] / maxVal) * 0.95f;
-        if (norm < 0.04f) norm = 0.04f;
-        if (norm > 0.95f) norm = 0.95f;
-        outBins[i] = norm;
-    }
-
-    av_free(sumAbs);
-    av_free(counts);
-    SCClose(d);
-    return true;
-
-cancelled:
-    av_free(sumAbs);
-    av_free(counts);
-    SCClose(d);
-    return false;
-}
-
-bool SCExtractPCMIntoMappedBuffer(
+static bool extractAudio(
+    float *peaks, int bins,
     const char *path,
     float *outMono48k,
     int64_t maxSamples,
@@ -623,7 +466,7 @@ bool SCExtractPCMIntoMappedBuffer(
     bool (*shouldCancel)(void *ctx),
     void *ctx
 ) {
-    if (!path || !outMono48k || maxSamples <= 0) return false;
+    if (!path || (!outMono48k && !peaks) || maxSamples <= 0) return false;
     SCDecoder *d = SCOpen(path, true, NULL);
     if (!d) return false;
 
@@ -683,12 +526,15 @@ bool SCExtractPCMIntoMappedBuffer(
                 cursor += gap;
             }
         }
-        if (cursor >= maxSamples) break;
+        if (cursor >= maxSamples) {
+            if (peaks) status = AVERROR_EOF; // Audio can outlast the video timeline.
+            break;
+        }
 
         int64_t toCopy = (int64_t)validOut;
         if (cursor + toCopy > maxSamples) toCopy = maxSamples - cursor;
         if (toCopy > 0) {
-            memcpy(outMono48k + cursor, tmp + srcOffset, (size_t)toCopy * sizeof(float));
+            storeAudio(outMono48k, peaks, bins, maxSamples, cursor, tmp + srcOffset, toCopy);
             cursor += toCopy;
             if (validSamplesAtomic && (cursor - lastPublished) >= publishStep) {
                 if (shouldCancel && shouldCancel(ctx)) {
@@ -718,7 +564,7 @@ bool SCExtractPCMIntoMappedBuffer(
                     int64_t toCopy = (int64_t)converted;
                     if (cursor + toCopy > maxSamples) toCopy = maxSamples - cursor;
                     if (toCopy > 0) {
-                        memcpy(outMono48k + cursor, tmp, (size_t)toCopy * sizeof(float));
+                        storeAudio(outMono48k, peaks, bins, maxSamples, cursor, tmp, toCopy);
                         cursor += toCopy;
                     }
                 }
@@ -740,4 +586,19 @@ bool SCExtractPCMIntoMappedBuffer(
     av_free(tmp);
     SCClose(d);
     return ok && cursor >= 2;
+}
+
+bool SCExtractPCMIntoMappedBuffer(const char *path, float *pcm, int64_t maxSamples,
+                                  SCAtomicU64 *valid, int64_t *written,
+                                  bool (*shouldCancel)(void *), void *ctx) {
+    return extractAudio(NULL, 0, path, pcm, maxSamples, valid, written, shouldCancel, ctx);
+}
+
+bool SCExtractWaveform(const char *path, double duration, int bins, float *outBins,
+                       bool (*shouldCancel)(void *), void *ctx) {
+    if (!outBins || bins <= 0 || !isfinite(duration) || duration <= 0 ||
+        ceil(duration * 48000) >= INT64_MAX / bins) return false;
+    memset(outBins, 0, (size_t)bins * sizeof(float));
+    return extractAudio(outBins, bins, path, NULL, (int64_t)ceil(duration * 48000),
+                        NULL, NULL, shouldCancel, ctx);
 }

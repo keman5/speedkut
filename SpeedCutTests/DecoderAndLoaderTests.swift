@@ -1,5 +1,6 @@
 import AVFoundation
 import XCTest
+import SwiftUI
 @testable import SpeedCutMac
 
 final class DecoderAndLoaderTests: XCTestCase {
@@ -178,7 +179,7 @@ final class DecoderAndLoaderTests: XCTestCase {
         XCTAssertFalse(vm.isLoadingVideo)
         XCTAssertTrue(vm.isAnalyzingWave)
         XCTAssertFalse(vm.waveform.isEmpty)
-        XCTAssertNil(MediaEngine.loadCachedWaveform(cacheDir: cache, sourceURL: url, bins: 390))
+        XCTAssertNil(MediaEngine.loadCachedWaveform(cacheDir: cache, sourceURL: url, bins: MediaEngine.waveformBins(duration: 65)))
 
         preview.show(30, in: clip, asset: asset) { _ in XCTFail("Cancelled preview") }
         preview.reset()
@@ -188,7 +189,7 @@ final class DecoderAndLoaderTests: XCTestCase {
         XCTAssertNil(preview.layer.contents)
         XCTAssertNil(preview.displayedTime)
         XCTAssertFalse(vm.isAnalyzingWave)
-        XCTAssertEqual(MediaEngine.loadCachedWaveform(cacheDir: cache, sourceURL: url, bins: 390), vm.waveform)
+        XCTAssertEqual(MediaEngine.loadCachedWaveform(cacheDir: cache, sourceURL: url, bins: MediaEngine.waveformBins(duration: 65)), vm.waveform)
     }
 
     @MainActor
@@ -538,7 +539,7 @@ extension DecoderAndLoaderTests {
         let fp = MediaEngine.sourceFingerprint(for: url)
         let old = cache.appendingPathComponent("wave_\(fp)_390.json")
         try JSONEncoder().encode([Float](repeating: 0.04, count: 390)).write(to: old)
-        XCTAssertNil(MediaEngine.loadCachedWaveform(cacheDir: cache, sourceURL: url, bins: 390))
+        XCTAssertNil(MediaEngine.loadCachedWaveform(cacheDir: cache, sourceURL: url, bins: MediaEngine.waveformBins(duration: 65)))
         let decoder = try XCTUnwrap(VideoDecoder(url))
         let original = ClipSegment(id: "speech", srcStart: 0, srcEnd: 65, markedDelete: false, tag: "")
         let project = VideoProject(id: UUID(), title: "speech", videoFileName: url.lastPathComponent,
@@ -549,16 +550,92 @@ extension DecoderAndLoaderTests {
         defer { vm.teardown() }
         for _ in 0..<100 where vm.waveform.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
         XCTAssertFalse(vm.waveform.isEmpty)
+        XCTAssertLessThan(vm.waveform.count, vm.waveformBinCount)
+        XCTAssertEqual(vm.waveform.max(), 0)
+        vm.currentTime = 31
+        XCTAssertTrue(vm.isLoadingVideo)
         XCTAssertFalse(vm.canSmartMark)
         vm.smartMarkWaste()
         XCTAssertEqual(vm.clips, [original])
         for _ in 0..<300 where vm.isAnalyzingWave { try await Task.sleep(for: .milliseconds(20)) }
         XCTAssertTrue(vm.canSmartMark)
         XCTAssertFalse(FileManager.default.fileExists(atPath: old.path))
-        XCTAssertEqual(MediaEngine.loadCachedWaveform(cacheDir: cache, sourceURL: url, bins: 390), vm.waveform)
+        XCTAssertEqual(MediaEngine.loadCachedWaveform(cacheDir: cache, sourceURL: url, bins: MediaEngine.waveformBins(duration: 65)), vm.waveform)
         vm.smartMarkWaste()
         XCTAssertTrue(vm.clips.contains(where: { $0.markedDelete }))
         XCTAssertTrue(vm.clips.contains { !$0.markedDelete && $0.srcStart <= 31.0 && $0.srcEnd >= 31.16 })
+    }
+
+    func testTenMinuteAudioPreservesIsolatedBurstsWithoutInterpolation() throws {
+        let url = tempDir.appendingPathComponent("bursts.mkv")
+        try runFFmpeg(["-f", "lavfi", "-i", "color=size=64x64:rate=1:duration=600",
+                       "-f", "lavfi", "-i", "aevalsrc='sin(2*PI*440*t)*(between(t,2,2.025)+0.25*between(t,301,301.1)+between(t,599.85,599.9))':s=8000:d=600",
+                       "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "pcm_s16le", url.path])
+        let bins = MediaEngine.waveformBins(duration: 600)
+        let wave = MediaEngine.uncachedWaveform(for: url, duration: 600, bins: bins)
+        XCTAssertEqual(wave.count, bins)
+        guard wave.count == bins else { return }
+        let rate = bins / 600
+        XCTAssertGreaterThan(wave[2 * rate + 2], 0.85)
+        XCTAssertEqual(wave[301 * rate + 5], 0.2375, accuracy: 0.03)
+        XCTAssertGreaterThan(wave[599 * rate + Int(0.87 * Double(rate))], 0.85)
+        XCTAssertEqual(wave[(2 * rate + 8)..<(301 * rate - 2)].max(), 0)
+        XCTAssertEqual(wave[(302 * rate)..<(599 * rate)].max(), 0)
+    }
+
+    @MainActor
+    func testTimelineTracksNativeAudioAtDifferentZoomLevelsAndAfterTrim() async throws {
+        let url = tempDir.appendingPathComponent("levels.mp4")
+        try runFFmpeg(["-f", "lavfi", "-i", "color=size=64x64:rate=10:duration=65",
+                       "-f", "lavfi", "-i", "aevalsrc='sin(2*PI*440*t)*(0.25*between(t,30,30.4)+between(t,31,31.03)+between(t,32,34)*(0.55+0.3*sin(19*t)+0.15*sin(53*t)))':s=48000:d=65",
+                       "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", url.path])
+        let clip = ClipSegment(id: "levels", srcStart: 29, srcEnd: 35, markedDelete: false, tag: "")
+        let project = VideoProject(id: UUID(), title: "test", videoFileName: url.lastPathComponent,
+                                   duration: 65, createdAt: Date(), updatedAt: Date(), clips: [clip])
+        let cache = tempDir.appendingPathComponent("cache")
+        let vm = EditorViewModel(project: project, videoURL: url,
+                                 source: EditorSource(asset: AVURLAsset(url: url), decoder: nil),
+                                 cacheDir: cache, persist: { _ in })
+        defer { vm.teardown() }
+        for _ in 0..<300 where vm.isAnalyzingWave { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertTrue(vm.canSmartMark)
+        XCTAssertEqual(vm.waveform.count, vm.waveformBinCount)
+        let rate = Double(vm.waveformBinCount) / 65
+        for scale: CGFloat in [10, 20, 160] {
+            let frame = CGRect(x: 0, y: 0, width: scale * 6, height: 100)
+            let path = TimelineWaveform.path(peaks: vm.waveform, binsPerSecond: rate, sourceStart: 29,
+                                             clipX: 0, pointsPerSecond: scale, visible: frame)
+            XCTAssertTrue(path.contains(CGPoint(x: 1.2 * scale, y: 55)))
+            XCTAssertFalse(path.contains(CGPoint(x: 1.2 * scale, y: 75)))
+            XCTAssertTrue(path.contains(CGPoint(x: 2.015 * scale, y: 61)))
+            XCTAssertFalse(path.contains(CGPoint(x: 2.5 * scale, y: 52)))
+            XCTAssertFalse(path.contains(CGPoint(x: 5.5 * scale, y: 52)))
+        }
+        vm.currentTime = 3
+        vm.zoom = 4
+        // ImageRenderer can't capture a live Canvas. Host it offscreen.
+        let host = NSHostingView(rootView: TimelineTrackView(vm: vm, clock: vm.clock)
+            .frame(width: 520, height: 132))
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 520, height: 132),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        host.displayIfNeeded()
+        let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        let attachment = XCTAttachment(data: try XCTUnwrap(bitmap.representation(using: .png, properties: [:])),
+                                       uniformTypeIdentifier: "public.png")
+        attachment.name = "Waveform after trim"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+
+        // Rebuild the display cache from completed PCM, not from an old preview.
+        let fp = MediaEngine.sourceFingerprint(for: url)
+        let file = MediaEngine.waveURL(in: cache, fingerprint: fp, bins: vm.waveformBinCount)
+        try FileManager.default.removeItem(at: file)
+        let rebuilt = MediaEngine.loadCachedPCMAndWaveform(cacheDir: cache, sourceURL: url,
+                                                          bins: vm.waveformBinCount, duration: 65)
+        XCTAssertEqual(rebuilt?.waveform, vm.waveform)
     }
 
     func testChangingTransportAudioLayoutAndRate() throws {
