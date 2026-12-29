@@ -93,11 +93,13 @@ struct RootTabView: View {
 
             if let project = editingProject {
                 EditorRootView(project: project, store: store) {
-                    editingProject = nil
+                    var transaction = Transaction(animation: nil)
+                    transaction.disablesAnimations = true
+                    withTransaction(transaction) { editingProject = nil }
                 }
                 .id(project.id)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .transition(.move(edge: .trailing))
+                .transition(.asymmetric(insertion: .move(edge: .trailing), removal: .identity))
                 .zIndex(10)
             }
         }
@@ -1636,12 +1638,11 @@ private struct TrashSheetView: View {
                         return
                     }
                     PlatformHaptics().light()
-                    let ok = withAnimation(.easeOut(duration: 0.2)) {
-                        store.restoreFromTrash(project.id)
-                    }
-                    if !ok {
-                        restoreErrorMessage = L10n.t("list.trash.restore_failed.missing")
-                        showRestoreError = true
+                    Task {
+                        if !(await store.restoreFromTrash(project.id)) {
+                            restoreErrorMessage = L10n.t("list.trash.restore_failed.missing")
+                            showRestoreError = true
+                        }
                     }
                 } label: {
                     Image(systemName: "arrow.uturn.backward")

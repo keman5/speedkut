@@ -27,6 +27,23 @@ struct ExportFileStamp: Codable, Equatable, Sendable {
     }
 }
 
+struct ExportCheckpoint: Codable, Equatable, Sendable {
+    let chunk: ExportChunk
+    let file: ExportFileStamp
+
+    init?(_ chunk: ExportChunk, at url: URL) {
+        guard let stamp = ExportFileStamp(url) else { return nil }
+        self.chunk = chunk
+        self.file = stamp
+    }
+
+    func verifiedURL(for planned: ExportChunk, in directory: URL) -> URL? {
+        guard chunk == planned, ["chunk_\(chunk.index).mp4", "chunk_\(chunk.index).mov"].contains(file.name) else { return nil }
+        let url = directory.appendingPathComponent(file.name)
+        return ExportFileStamp(url) == file ? url : nil
+    }
+}
+
 private struct StitchReceipt: Codable {
     let inputs: [ExportFileStamp]
     let output: ExportFileStamp
@@ -1533,36 +1550,7 @@ actor MediaEngine {
         expectVideo: Bool,
         expectAudio: Bool
     ) async throws {
-        let fm = FileManager.default
-        let size = (try? fm.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
-        guard size > 0 else {
-            throw MediaEngineError.exportFailed(L10n.t("export.error.validation_failed"))
-        }
-
-        let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
-        let videoTracks = (try? await asset.loadTracks(withMediaType: .video)) ?? []
-        let audioTracks = (try? await asset.loadTracks(withMediaType: .audio)) ?? []
-        if expectVideo && videoTracks.isEmpty {
-            throw MediaEngineError.exportFailed(L10n.t("export.error.validation_failed"))
-        }
-        if expectAudio && audioTracks.isEmpty {
-            throw MediaEngineError.exportFailed(L10n.t("export.error.validation_failed"))
-        }
-
-        let actualDuration = (try? await asset.load(.duration).seconds) ?? 0
-        // Bound rounding / codec padding independently of movie length.
-        let tolerance = min(0.15, expectedDuration * 0.1)
-        guard expectedDuration.isFinite, expectedDuration > 0, actualDuration.isFinite,
-              abs(actualDuration - expectedDuration) <= tolerance else {
-            throw MediaEngineError.exportFailed(L10n.t("export.error.validation_failed"))
-        }
-        if expectVideo, let video = videoTracks.first {
-            let range = try await video.load(.timeRange)
-            guard range.duration.seconds.isFinite,
-                  abs(range.duration.seconds - expectedDuration) <= tolerance else {
-                throw MediaEngineError.exportFailed(L10n.t("export.error.validation_failed"))
-            }
-        }
+        try await ExportTimeline.full(duration: expectedDuration, video: expectVideo, audio: expectAudio).validate(url)
     }
 
     /// 单次无损直出通道（AVAssetExportPresetPassthrough）：
@@ -1612,9 +1600,9 @@ actor MediaEngine {
             if sessionBox.isCancelled || Task.isCancelled {
                 throw MediaEngineError.exportCancelled
             }
-            let start = CMTime(seconds: max(0, clip.srcStart), preferredTimescale: 600)
-            let dur = CMTime(seconds: max(0.05, clip.duration), preferredTimescale: 600)
-            let range = CMTimeRange(start: start, duration: dur)
+            let range = ExportTimeline.range(start: clip.srcStart, duration: clip.duration)
+            let start = range.start
+            let dur = range.duration
 
             if let srcVideoTrack, let compVideo {
                 let effectiveVideoRange = videoRange.map { CMTimeRangeGetIntersection(range, otherRange: $0) } ?? range
@@ -1790,14 +1778,17 @@ actor MediaEngine {
             }
         }
 
-        let start = CMTime(seconds: chunk.srcStart, preferredTimescale: 600)
-        let dur = CMTime(seconds: max(0.05, chunk.duration), preferredTimescale: 600)
-        let range = CMTimeRange(start: start, duration: dur)
+        let range = ExportTimeline.range(start: chunk.srcStart, duration: chunk.duration)
+        let start = range.start
 
         guard let srcVideoTrack, let compVideo else {
             throw MediaEngineError.exportFailed(L10n.t("export.error.validation_failed"))
         }
-        try compVideo.insertTimeRange(range, of: srcVideoTrack, at: .zero)
+        let frames = CMTimeRangeGetIntersection(range, otherRange: try await srcVideoTrack.load(.timeRange))
+        guard frames.duration.seconds > 0 else {
+            throw MediaEngineError.exportFailed(L10n.t("export.error.validation_failed"))
+        }
+        try compVideo.insertTimeRange(frames, of: srcVideoTrack, at: frames.start - start)
         if let srcAudioTrack {
             guard let compAudio else { throw MediaEngineError.exportSessionCreationFailed }
             let available = try await srcAudioTrack.load(.timeRange)
@@ -2111,12 +2102,7 @@ actor MediaEngine {
                 throw MediaEngineError.exportFailed(L10n.t("export.error.missing_chunk"))
             }
 
-            let chunkDur: CMTime
-            if let vTrack, let vRange = try? await vTrack.load(.timeRange), vRange.duration.seconds > 0.01 {
-                chunkDur = vRange.duration
-            } else {
-                chunkDur = (try? await asset.load(.duration)) ?? .zero
-            }
+            let chunkDur = try await asset.load(.duration)
             guard chunkDur.seconds > 0.01 else {
                 throw MediaEngineError.exportFailed(L10n.t("export.error.missing_chunk"))
             }
@@ -2127,7 +2113,11 @@ actor MediaEngine {
                     compVideo.preferredTransform = transform
                     didSetTransform = true
                 }
-                try compVideo.insertTimeRange(range, of: vTrack, at: cursor)
+                let frames = CMTimeRangeGetIntersection(range, otherRange: try await vTrack.load(.timeRange))
+                guard frames.duration.seconds > 0 else {
+                    throw MediaEngineError.exportFailed(L10n.t("export.error.missing_chunk"))
+                }
+                try compVideo.insertTimeRange(frames, of: vTrack, at: cursor + frames.start)
                 hasVideo = true
             }
             if let aTrack, let compAudio {
@@ -2222,9 +2212,9 @@ actor MediaEngine {
         destination: ExportDestination,
         beforeWriteToFolder: (@MainActor @Sendable () -> Void)? = nil,
         replacingOriginalURL: URL? = nil,
-        backupOriginal: (@MainActor @Sendable () -> URL?)? = nil,
+        backupOriginal: (@MainActor @Sendable () async -> URL?)? = nil,
         commitOriginalBackup: (@MainActor @Sendable () -> Void)? = nil,
-        abortOriginalBackup: (@MainActor @Sendable (URL) -> Void)? = nil,
+        abortOriginalBackup: (@MainActor @Sendable (URL) async -> Void)? = nil,
         expectedOriginal: ExportSourceIdentity? = nil
     ) async throws -> URL {
         let fm = FileManager.default

@@ -64,6 +64,12 @@ if awk '/struct ProjectListView/,/MARK: - 顶部标题栏/' SpeedCut/Views/Proje
   exit 1
 fi
 
+# 编辑器只能在手势拖动时水平移出，点击返回和导出关闭不能附加右滑转场。
+if awk '/EditorRootView\(project:/,/\.zIndex\(10\)/' SpeedCut/Views/ProjectListView.swift | grep -Fq '.transition(.move(edge: .trailing))'; then
+  echo "FAIL: 编辑器退出不能使用向右移出的转场" >&2
+  exit 1
+fi
+
 echo "PASS: 静态红线扫描通过"
 
 echo "=== [2/5] 生成 Xcode 工程 ==="

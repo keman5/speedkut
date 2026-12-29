@@ -1025,3 +1025,220 @@ extension ExportAndCacheTests {
         XCTAssertTrue(FileManager.default.fileExists(atPath: source.path))
     }
 }
+
+@MainActor
+extension ExportAndCacheTests {
+    private func reviewSource(video: Double, audio: Double) async throws -> (ProjectStore, VideoProject, URL) {
+        let folder = tempDir.appendingPathComponent("media")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let url = folder.appendingPathComponent("source.mp4")
+        try runFFmpeg([
+            "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=30:duration=\(video)",
+            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=\(audio)",
+            "-c:v", "libx264", "-g", "60", "-c:a", "aac", url.path
+        ])
+        let store = makeIsolatedStore()
+        try await store.selectFolder(folder)
+        return (store, try XCTUnwrap(store.projects.first), url)
+    }
+
+    private func reviewClip(_ from: Double, _ to: Double) -> ClipSegment {
+        ClipSegment(id: ClipSegment.newID(), srcStart: from, srcEnd: to, markedDelete: false, tag: "")
+    }
+
+    private func reviewEnqueue(_ store: ProjectStore, _ project: VideoProject, _ url: URL,
+                               clips: [ClipSegment], replace: Bool) throws -> (ExportManager, ExportJob) {
+        let manager = ExportManager(jobsRootDir: tempDir.appendingPathComponent("jobs"))
+        manager.attachStore(store)
+        let job = try XCTUnwrap(manager.enqueue(
+            project: project, sourceURL: url, keptClips: clips,
+            destination: .originalFolder(url.deletingLastPathComponent()), deleteOriginalAfterExport: replace))
+        return (manager, job)
+    }
+
+    func testReviewAudioTail() async throws {
+        let (store, project, url) = try await reviewSource(video: 2, audio: 2.2)
+        XCTAssertGreaterThan(project.duration, 2.15)
+        let (manager, _) = try reviewEnqueue(store, project, url, clips: project.clips, replace: false)
+        let result = try await waitForExport(manager)
+        XCTAssertEqual(result.status, .completed, result.errorMessage ?? "")
+    }
+
+    func testReviewCutOutsideAudioRange() async throws {
+        let (store, project, url) = try await reviewSource(video: 4, audio: 1)
+        let (manager, _) = try reviewEnqueue(store, project, url, clips: [reviewClip(2, 4)], replace: false)
+        let result = try await waitForExport(manager)
+        XCTAssertEqual(result.status, .completed, result.errorMessage ?? "")
+    }
+
+    func testReviewReplacedCheckpointCannotOverwriteSourceWithMissingAudio() async throws {
+        let (store, project, url) = try await reviewSource(video: 4, audio: 4)
+        let before = try Data(contentsOf: url)
+        let (first, job) = try reviewEnqueue(store, project, url,
+                                             clips: [reviewClip(0, 1), reviewClip(2, 3)], replace: true)
+        first.pauseJob(job.id)
+        var record = job
+        record.status = .running
+        record.completedChunkIndices = [0, 1]
+        record.preferCheckpoints = true
+        let dir = tempDir.appendingPathComponent("jobs").appendingPathComponent(job.id.uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var receipts = [Int: ExportCheckpoint]()
+        for chunk in job.chunks {
+            let actual = try await MediaEngine.exportSingleChunk(
+                sourceURL: url, chunk: chunk,
+                outputURL: dir.appendingPathComponent("chunk_\(chunk.index).mp4"),
+                sessionBox: ActiveExportSessionBox(), progressHandler: { _ in })
+            receipts[chunk.index] = try XCTUnwrap(ExportCheckpoint(chunk, at: actual.outputURL))
+        }
+        record.checkpoints = receipts
+        // Simulate a same-duration, silent checkpoint replacing the second valid fragment.
+        try runFFmpeg(["-f", "lavfi", "-i", "color=black:size=160x90:rate=30:duration=1",
+                       "-c:v", "libx264", dir.appendingPathComponent("chunk_1.mp4").path])
+        let manager = try reopenQueue(with: record)
+        XCTAssertEqual(manager.jobs.first?.completedChunkIndices, [0])
+        manager.attachStore(store)
+        let result = try await waitForExport(manager)
+        XCTAssertEqual(result.status, .completed, result.errorMessage ?? "")
+        let asset = AVURLAsset(url: url)
+        let duration = try await asset.load(.duration).seconds
+        let audio = try await asset.loadTracks(withMediaType: .audio).first?.load(.timeRange).duration.seconds
+        XCTAssertEqual(try Data(contentsOf: store.trashedVideoURL(for: project)), before)
+        XCTAssertEqual(duration, 2, accuracy: 0.05)
+        XCTAssertEqual(audio ?? 0, 2, accuracy: 0.05, "Source replaced with incomplete audio")
+    }
+
+    func testReviewOrphanedBackup() async throws {
+        let (store, project, url) = try await reviewSource(video: 4, audio: 4)
+        let before = try Data(contentsOf: url)
+        let pending = await store.backupOriginalToTrash(sourceURL: url, projectID: project.id)
+        let backup = try XCTUnwrap(pending)
+        XCTAssertEqual(try Data(contentsOf: backup), before)
+        let next = makeIsolatedStore()
+        try await next.selectFolder(url.deletingLastPathComponent())
+        let item = try XCTUnwrap(next.projects.first)
+        let (manager, _) = try reviewEnqueue(next, item, url, clips: [reviewClip(0, 2)], replace: true)
+        let result = try await waitForExport(manager)
+        XCTAssertEqual(result.status, .completed, result.errorMessage ?? "")
+        XCTAssertEqual(next.trashedProjects.count, 2)
+        XCTAssertEqual(Set(next.trashedProjects.map(\.id)).count, 2)
+        for saved in next.trashedProjects {
+            XCTAssertEqual(try Data(contentsOf: next.trashedVideoURL(for: saved)), before)
+        }
+    }
+
+    func testReviewTrashIndexFailure() async throws {
+        let (store, project, url) = try await reviewSource(video: 4, audio: 4)
+        let before = try Data(contentsOf: url)
+        // Make the trash index unwritable without changing machine permissions.
+        let index = store.trashDir.deletingLastPathComponent().appendingPathComponent("trash.json")
+        try FileManager.default.createDirectory(at: index, withIntermediateDirectories: true)
+        let (manager, _) = try reviewEnqueue(store, project, url, clips: [reviewClip(1, 3)], replace: true)
+        let result = try await waitForExport(manager)
+        XCTAssertEqual(result.status, .failed)
+        XCTAssertEqual(try Data(contentsOf: url), before)
+        XCTAssertTrue(store.trashedProjects.isEmpty)
+    }
+
+    func testValidationRejectsPartialAudioAndVideoEvenWhenContainerMatches() async throws {
+        for (video, audio) in [(4, 1), (1, 4)] {
+            let url = tempDir.appendingPathComponent("short-\(video).mp4")
+            try runFFmpeg(["-f", "lavfi", "-i", "testsrc2=size=160x90:rate=30:duration=\(video)",
+                           "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=\(audio)",
+                           "-c:v", "libx264", "-c:a", "aac", url.path])
+            do {
+                try await MediaEngine.validateExportedVideo(at: url, expectedDuration: 4, expectVideo: true, expectAudio: true)
+                XCTFail("Missing track coverage should block replacement")
+            } catch MediaEngineError.exportFailed { }
+        }
+    }
+
+    func testRelinkingAnIdenticalCopyRestartsWithoutReplacement() async throws {
+        let (_, _, source, initial) = try makeQueueFixture()
+        var job = initial
+        job.status = .paused
+        job.pauseReason = .needsReauthorization
+        job.preferCheckpoints = true
+        let folder = tempDir.appendingPathComponent("other")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let copy = folder.appendingPathComponent(source.lastPathComponent)
+        try FileManager.default.copyItem(at: source, to: copy)
+        let before = try Data(contentsOf: copy)
+        let manager = try reopenQueue(with: job)
+        manager.relinkJob(job.id, to: folder)
+        let finished = try await waitForExport(manager)
+        XCTAssertEqual(finished.status, .completed, finished.errorMessage ?? "")
+        XCTAssertFalse(finished.deleteOriginalAfterExport)
+        XCTAssertNil(finished.chunkModes)
+        XCTAssertEqual(try Data(contentsOf: copy), before)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appendingPathComponent("clip_v1.mp4").path))
+    }
+
+    func testBackgroundReservationRejectsLateLaunchAndExpiration() {
+        var state = ExportTaskReservation()
+        XCTAssertTrue(state.reserve(1))
+        state.finish(1)
+        XCTAssertFalse(state.reserve(2))
+        XCTAssertNil(state.launch())
+        XCTAssertTrue(state.reserve(2))
+        state.reject(1)
+        XCTAssertEqual(state.launch(), 2)
+        state.finish(1)
+        XCTAssertEqual(state.current, 2)
+        state.finish(2)
+        XCTAssertTrue(state.reserve(3))
+        state.reject(3)
+        XCTAssertTrue(state.reserve(4))
+    }
+
+    func testLegacyOrphanIsVisibleAndCanBeRestored() async throws {
+        let (store, project, source) = try await reviewSource(video: 2, audio: 2)
+        let backup = store.trashedVideoURL(for: project)
+        try FileManager.default.copyItem(at: source, to: backup)
+        let next = makeIsolatedStore()
+        try await next.selectFolder(source.deletingLastPathComponent())
+        XCTAssertEqual(next.trashedProjects.first?.id, project.id)
+        let restored = await next.restoreFromTrash(project.id)
+        XCTAssertTrue(restored)
+        XCTAssertEqual(Set(next.projects.map(\.id)).count, 2)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: source.path))
+    }
+
+    func testBackgroundTrashMoveAndRestorePreserveBytes() async throws {
+        let (store, project, url) = try await reviewSource(video: 2, audio: 2)
+        let original = try Data(contentsOf: url)
+        let moved = await store.moveToTrash(sourceURL: url, projectID: project.id)
+        XCTAssertTrue(moved)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        XCTAssertEqual(try Data(contentsOf: store.trashedVideoURL(for: project)), original)
+        let restored = await store.restoreFromTrash(project.id)
+        XCTAssertTrue(restored)
+        XCTAssertTrue(store.trashedProjects.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: url), original)
+    }
+
+    func testPreExportCacheRejectsReplacedMedia() throws {
+        let chunk = ExportChunk(index: 0, srcStart: 0, srcEnd: 1)
+        let url = PreExportCache.chunkURL(in: tempDir, stamp: "source", chunk: chunk)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("first".utf8).write(to: url)
+        let stamp = try XCTUnwrap(ExportFileStamp(url))
+        try JSONEncoder().encode(stamp).write(to: url.appendingPathExtension("receipt"))
+        let out = tempDir.appendingPathComponent("chunk_0.mp4")
+        XCTAssertNotNil(PreExportCache.reuseCachedChunk(in: tempDir, stamp: "source", chunk: chunk, to: out))
+        try Data("other".utf8).write(to: url, options: .atomic)
+        XCTAssertNil(PreExportCache.reuseCachedChunk(in: tempDir, stamp: "source", chunk: chunk, to: out))
+    }
+
+    func testUnstampedCheckpointIsDiscardedOnReload() throws {
+        let (_, _, _, job) = try makeQueueFixture()
+        var record = job
+        record.status = .running
+        record.completedChunkIndices = [0]
+        let dir = tempDir.appendingPathComponent("jobs").appendingPathComponent(job.id.uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try Data([1]).write(to: dir.appendingPathComponent("chunk_0.mp4"))
+        let manager = try reopenQueue(with: record)
+        XCTAssertEqual(manager.jobs.first?.completedChunkIndices, [])
+    }
+}

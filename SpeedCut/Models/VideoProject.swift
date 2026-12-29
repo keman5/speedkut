@@ -13,6 +13,7 @@ struct VideoProject: Identifiable, Codable, Hashable {
     var updatedAt: Date
     var clips: [ClipSegment]
     var isCompleted: Bool? = nil   // 可选字段兼容旧版 projects.json
+    var trashBackupPending: Bool? = nil
     var deletedAt: Date? = nil     // 回收站删除时间（非 nil 表示在回收站中）
 
     var completed: Bool { isCompleted == true }

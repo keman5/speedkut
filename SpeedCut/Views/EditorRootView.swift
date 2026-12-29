@@ -78,7 +78,7 @@ private struct EditorContentView: View {
                     store?.delete(project.id)
                 },
                 onRestoreOriginal: { [weak store] in
-                    _ = store?.restoreFromTrash(project.id)
+                    Task { await store?.restoreFromTrash(project.id) }
                 }
             )
         )
@@ -185,14 +185,7 @@ private struct EditorContentView: View {
                                         edgeBackOffset = geo.size.width
                                     }
                                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
-                                        vm.restorePortraitOrientation()
-                                        vm.teardown()
-                                        // 禁用外层重复 slide-out 转场
-                                        var tx = Transaction()
-                                        tx.disablesAnimations = true
-                                        withTransaction(tx) {
-                                            onClose()
-                                        }
+                                        vm.returnHome(onClose: onClose)
                                     }
                                 } else {
                                     withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
@@ -248,6 +241,7 @@ private struct EditorContentView: View {
         }
         .onDisappear {
             vm.teardown()
+            vm.restorePortraitOrientation()
         }
         #if os(macOS)
         .onAppear {

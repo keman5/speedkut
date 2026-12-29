@@ -47,6 +47,9 @@ final class ProjectStore: ObservableObject {
     let trashDir: URL
     private let indexURL: URL
     private let trashIndexURL: URL
+    // Keyed by the active project, even if an older backup already owns its trash ID.
+    private var pendingTrash: [UUID: VideoProject] = [:]
+    private var restoringTrash = Set<UUID>()
     private let bookmarkURL: URL
 
     private nonisolated(unsafe) var activeScopedURL: URL?
@@ -142,18 +145,53 @@ final class ProjectStore: ObservableObject {
     }
 
     private func loadTrashIndex() {
-        guard let data = try? Data(contentsOf: trashIndexURL),
-              let decoded = try? decoder.decode([VideoProject].self, from: data) else {
-            trashedProjects = []
-            return
+        let data = try? Data(contentsOf: trashIndexURL)
+        let records = data.flatMap { try? decoder.decode([VideoProject].self, from: $0) } ?? []
+        // A pending entry is durable before copying starts. Only the completed copy
+        // has the final name, so a restart never exposes an interrupted partial copy.
+        var recovered = records.compactMap { record -> VideoProject? in
+            var item = record
+            if item.trashBackupPending == true {
+                if !trashedVideoExists(item) {
+                    let partial = trashDir.appendingPathComponent(".copy-\(item.id.uuidString)")
+                    try? fileManager.removeItem(at: partial)
+                    return nil
+                }
+                item.trashBackupPending = nil
+            }
+            return item
         }
-        trashedProjects = decoded.sorted { ($0.deletedAt ?? .distantPast) > ($1.deletedAt ?? .distantPast) }
+        var known = Set(recovered.map(\.id))
+        // Adopt UUID-prefixed backups left by versions without a pending record.
+        let files = (try? fileManager.contentsOfDirectory(at: trashDir, includingPropertiesForKeys: nil,
+                                                          options: .skipsHiddenFiles)) ?? []
+        for url in files {
+            let parts = url.lastPathComponent.split(separator: "_", maxSplits: 1)
+            guard parts.count == 2, let id = UUID(uuidString: String(parts[0])), !known.contains(id),
+                  Self.isVideoFile(url), let stamp = ExportFileStamp(url) else { continue }
+            let name = String(parts[1])
+            let date = Date(timeIntervalSinceReferenceDate: stamp.modified)
+            var item = savedProjectsByFile[name].flatMap { $0.id == id ? $0 : nil }
+                ?? VideoProject(id: id, title: (name as NSString).deletingPathExtension,
+                                videoFileName: name, duration: 0, createdAt: date, updatedAt: date, clips: [])
+            item.deletedAt = date
+            item.fileSize = stamp.size
+            recovered.append(item)
+            known.insert(id)
+        }
+        trashedProjects = recovered.sorted { ($0.deletedAt ?? .distantPast) > ($1.deletedAt ?? .distantPast) }
+        if recovered != records { saveTrashIndex() }
     }
 
-    private func saveTrashIndex() {
-        ensureDirectories()
-        guard let data = try? encoder.encode(trashedProjects) else { return }
-        try? data.write(to: trashIndexURL, options: [.atomic])
+    @discardableResult
+    private func saveTrashIndex() -> Bool {
+        do {
+            let data = try encoder.encode(trashedProjects + Array(pendingTrash.values))
+            try data.write(to: trashIndexURL, options: [.atomic])
+            return true
+        } catch {
+            return false
+        }
     }
 
     // MARK: - 安全书签与文件夹管理
@@ -313,7 +351,7 @@ final class ProjectStore: ObservableObject {
                 let newSize = metadata?.fileSize
                 let sizeChanged = existing.fileSize != nil && newSize != nil && existing.fileSize != newSize
                 let mtimeChanged = existing.sourceModifiedAt.map { abs(modDate.timeIntervalSince($0)) > 1.5 } ?? false
-                let fileReplaced = sizeChanged || mtimeChanged
+                let fileReplaced = sizeChanged || mtimeChanged || existing.duration <= 0
                 existing.fileSize = newSize
                 existing.sourceModifiedAt = modDate
 
@@ -669,108 +707,172 @@ final class ProjectStore: ObservableObject {
         return project
     }
 
-    func backupOriginalToTrash(sourceURL: URL, projectID: UUID) -> URL? {
-        guard let project = originalForExport(sourceURL: sourceURL, projectID: projectID) else { return nil }
+    func backupOriginalToTrash(sourceURL: URL, projectID: UUID,
+                               expected: ExportSourceIdentity? = nil) async -> URL? {
+        guard var backup = originalForExport(sourceURL: sourceURL, projectID: projectID),
+              pendingTrash[projectID] == nil else { return nil }
         ensureDirectories()
-        let dstURL = trashedVideoURL(for: project)
-        // An interrupted earlier replacement might have left the only copy here.
-        guard !fileManager.fileExists(atPath: dstURL.path),
-              let size = try? sourceURL.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 0 else { return nil }
-        do {
-            do {
-                try fileManager.linkItem(at: sourceURL, to: dstURL)
-            } catch {
-                try fileManager.copyItem(at: sourceURL, to: dstURL)
-            }
-            guard (try? dstURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) == size else {
-                try? fileManager.removeItem(at: dstURL)
-                return nil
-            }
-            return dstURL
-        } catch {
+        if trashedProjects.contains(where: { $0.id == projectID }) || trashedVideoExists(backup) {
+            backup.id = UUID()
+            backup.coverFileName = nil
+        }
+        backup.deletedAt = Date()
+        backup.trashBackupPending = true
+        pendingTrash[projectID] = backup
+        guard saveTrashIndex() else {
+            pendingTrash.removeValue(forKey: projectID)
             return nil
         }
+        let destination = trashedVideoURL(for: backup)
+        let temporary = trashDir.appendingPathComponent(".copy-\(backup.id.uuidString)")
+        let ready = await Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            defer { try? fm.removeItem(at: temporary) }
+            guard let before = ExportFileStamp(sourceURL), expected?.matches(url: sourceURL) != false else { return false }
+            do {
+                do { try fm.linkItem(at: sourceURL, to: temporary) }
+                catch { try fm.copyItem(at: sourceURL, to: temporary) }
+                guard ExportFileStamp(temporary)?.size == before.size,
+                      ExportFileStamp(sourceURL) == before else { return false }
+                try fm.moveItem(at: temporary, to: destination)
+                return true
+            } catch {
+                return false
+            }
+        }.value
+        guard ready else {
+            pendingTrash.removeValue(forKey: projectID)
+            saveTrashIndex()
+            return nil
+        }
+        return destination
     }
 
     @discardableResult
-    func moveToTrash(sourceURL: URL, projectID: UUID) -> Bool {
+    func moveToTrash(sourceURL: URL, projectID: UUID, expected: ExportSourceIdentity? = nil) async -> Bool {
         guard let project = originalForExport(sourceURL: sourceURL, projectID: projectID) else { return false }
-        ensureDirectories()
-        do {
-            try fileManager.moveItem(at: sourceURL, to: trashedVideoURL(for: project))
-        } catch {
+        let folder = sourceURL.deletingLastPathComponent()
+        let scoped = folder.startAccessingSecurityScopedResource()
+        defer { if scoped { folder.stopAccessingSecurityScopedResource() } }
+        guard let identity = await Task.detached(priority: .utility, operation: {
+            expected ?? ExportSourceIdentity.capture(for: sourceURL)
+        }).value,
+        let backup = await backupOriginalToTrash(sourceURL: sourceURL, projectID: projectID, expected: identity)
+        else { return false }
+
+        let removed = await Task.detached(priority: .utility) {
+            guard identity.matches(url: sourceURL) else { return false }
+            do {
+                try FileManager.default.removeItem(at: sourceURL)
+                return true
+            } catch { return false }
+        }.value
+        guard removed else {
+            await abortTrashedOriginalBackup(backup, projectID: projectID, sourceURL: sourceURL, expected: identity)
             return false
         }
         commitTrashedOriginal(project, sourceURL: sourceURL)
         return true
     }
 
-    func commitTrashedOriginal(_ original: VideoProject, sourceURL: URL) {
-        var project = original
-        if videoURL(for: original).standardizedFileURL == sourceURL.standardizedFileURL {
-            projects.removeAll { $0.id == original.id && $0.videoFileName == original.videoFileName }
-            if savedProjectsByFile[original.videoFileName]?.id == original.id {
-                savedProjectsByFile.removeValue(forKey: original.videoFileName)
-            }
-            try? fileManager.removeItem(at: projectCacheDir(for: original))
-            saveIndex()
+    private func removeOriginalFromIndex(_ original: VideoProject, sourceURL: URL) {
+        guard videoURL(for: original).standardizedFileURL == sourceURL.standardizedFileURL else { return }
+        projects.removeAll { $0.id == original.id && $0.videoFileName == original.videoFileName }
+        if savedProjectsByFile[original.videoFileName]?.id == original.id {
+            savedProjectsByFile.removeValue(forKey: original.videoFileName)
         }
-        project.deletedAt = Date()
-        trashedProjects.insert(project, at: 0)
+        let cache = projectCacheDir(for: original)
+        Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: cache) }
+        saveIndex()
+    }
+
+    func commitTrashedOriginal(_ original: VideoProject, sourceURL: URL) {
+        guard var backup = pendingTrash.removeValue(forKey: original.id) else { return }
+        removeOriginalFromIndex(original, sourceURL: sourceURL)
+        backup.trashBackupPending = nil
+        trashedProjects.insert(backup, at: 0)
+        // If finalization fails, the durable pending record still locates the backup.
         saveTrashIndex()
     }
 
-    func abortTrashedOriginalBackup(_ backupURL: URL) {
-        try? fileManager.removeItem(at: backupURL)
+    func abortTrashedOriginalBackup(_ url: URL, projectID: UUID, sourceURL: URL,
+                                    expected: ExportSourceIdentity) async {
+        guard var item = pendingTrash[projectID], trashedVideoURL(for: item) == url else { return }
+        let discarded = await Task.detached(priority: .utility) {
+            guard expected.matches(url: sourceURL) else { return false }
+            do {
+                try FileManager.default.removeItem(at: url)
+                return true
+            } catch { return false }
+        }.value
+        pendingTrash.removeValue(forKey: projectID)
+        if !discarded {
+            item.trashBackupPending = nil
+            trashedProjects.insert(item, at: 0)
+        }
+        saveTrashIndex()
     }
 
     func moveToTrash(_ id: UUID) {
-        guard let project = projects.first(where: { $0.id == id }) else { return }
+        guard let project = projects.first(where: { $0.id == id }), pendingTrash[id] == nil else { return }
         let source = videoURL(for: project)
         if !fileManager.fileExists(atPath: source.path) {
-            // Preserve the existing ability to remove a missing entry from the list.
-            commitTrashedOriginal(project, sourceURL: source)
+            removeOriginalFromIndex(project, sourceURL: source)
             return
         }
-        moveToTrash(sourceURL: source, projectID: id)
+        Task { await moveToTrash(sourceURL: source, projectID: id) }
     }
 
     @discardableResult
-    func restoreFromTrash(_ id: UUID) -> Bool {
-        guard let idx = trashedProjects.firstIndex(where: { $0.id == id }),
-              let folderURL = selectedFolderURL else {
-            return false
+    func restoreFromTrash(_ id: UUID) async -> Bool {
+        guard var project = trashedProjects.first(where: { $0.id == id }),
+              let folderURL = selectedFolderURL, restoringTrash.insert(id).inserted else { return false }
+        let scoped = folderURL.startAccessingSecurityScopedResource()
+        defer {
+            if scoped { folderURL.stopAccessingSecurityScopedResource() }
+            restoringTrash.remove(id)
         }
-
-        var project = trashedProjects[idx]
         let srcURL = trashedVideoURL(for: project)
-        guard fileManager.fileExists(atPath: srcURL.path) else {
-            return false
-        }
-
         let targetURL = uniqueDestinationURL(in: folderURL, preferredFileName: project.videoFileName)
+        if project.duration <= 0 {
+            // Legacy backup without a saved project: rebuild its initial clip before restoring.
+            let duration = await MediaEngine.shared.duration(for: srcURL)
+            if duration.isFinite, duration > 0 {
+                project.duration = duration
+                project.clips = [ClipSegment(id: ClipSegment.newID(), srcStart: 0, srcEnd: duration,
+                                             markedDelete: false, tag: "")]
+            }
+        }
         do {
-            try fileManager.moveItem(at: srcURL, to: targetURL)
+            try await Task.detached(priority: .utility) {
+                try FileManager.default.moveItem(at: srcURL, to: targetURL)
+            }.value
         } catch {
             return false
         }
-
-        trashedProjects.remove(at: idx)
+        trashedProjects.removeAll { $0.id == id }
+        saveTrashIndex()
+        guard selectedFolderURL == folderURL else { return true }
+        if savedProjectsByFile.values.contains(where: { $0.id == project.id }) {
+            project.id = UUID()
+            project.coverFileName = nil
+        }
         project.videoFileName = targetURL.lastPathComponent
         project.fileSize = try? targetURL.resourceValues(forKeys: [.fileSizeKey]).fileSize
         project.deletedAt = nil
         project.updatedAt = Date()
 
         savedProjectsByFile[project.videoFileName] = project
+        projects.removeAll { $0.videoFileName == project.videoFileName }
         projects.insert(project, at: 0)
         projects.sort(by: sortOrder.precedes)
         saveIndex()
-        saveTrashIndex()
         return true
     }
 
     func permanentlyDelete(_ id: UUID) {
-        guard let idx = trashedProjects.firstIndex(where: { $0.id == id }) else { return }
+        guard !restoringTrash.contains(id),
+              let idx = trashedProjects.firstIndex(where: { $0.id == id }) else { return }
         let project = trashedProjects.remove(at: idx)
 
         let videoFile = trashedVideoURL(for: project)
@@ -785,8 +887,8 @@ final class ProjectStore: ObservableObject {
     }
 
     func emptyTrash() {
-        let all = trashedProjects
-        trashedProjects.removeAll()
+        let all = trashedProjects.filter { !restoringTrash.contains($0.id) }
+        trashedProjects.removeAll { !restoringTrash.contains($0.id) }
         for project in all {
             let videoFile = trashedVideoURL(for: project)
             if fileManager.fileExists(atPath: videoFile.path) {

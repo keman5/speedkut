@@ -1660,7 +1660,6 @@ final class EditorViewModel: ObservableObject {
 
     func returnHome(onClose: () -> Void) {
         guard !isTornDown else { return }
-        restorePortraitOrientation()
         teardown()
         onClose()
     }
