@@ -37,6 +37,7 @@ typedef struct {
     bool hasAudio;
     int rotation;     // Display rotation in degrees: 0, 90, 180, or 270
     bool isHD;        // True if display dimensions are HD (>= 1280 or >= 720)
+    bool isPQ, isHLG;
     bool isFullRange; // True if source pixel range is JPEG/full
 } SCMediaInfo;
 
@@ -44,11 +45,12 @@ typedef struct {
 SCDecoder *SCOpen(const char *path, bool audio, SCMediaInfo *info);
 void SCClose(SCDecoder *decoder);
 double SCVideoFrameTime(const SCDecoder *decoder);
+bool SCVideoCutsAreSync(const char *path, const double *edges, int count);
 double SCNextVideoKeyframe(const SCDecoder *decoder, double seconds);
 void SCConfigureScrubDecoder(SCDecoder *decoder);
 bool SCReadVideo(SCDecoder *decoder, double seconds, uint8_t *bgra, int width, int height, int stride);
 bool SCReadVideoFast(SCDecoder *decoder, double seconds, uint8_t *bgra, int width, int height, int stride);
-bool SCReadVideoNV12(SCDecoder *decoder, double seconds, uint8_t *yPlane, int yStride, uint8_t *uvPlane, int uvStride, int width, int height);
+bool SCReadVideoBiPlanar(SCDecoder *decoder, double seconds, bool hdr, uint8_t *yPlane, int yStride, uint8_t *uvPlane, int uvStride, int width, int height);
 bool SCReadAudio(SCDecoder *decoder, int64_t firstSample, int frames, uint8_t *stereoPCM);
 bool SCExtractWaveform(const char *path, double duration, int bins, float *outBins, bool (*shouldCancel)(void *ctx), void *ctx);
 bool SCExtractPCMIntoMappedBuffer(

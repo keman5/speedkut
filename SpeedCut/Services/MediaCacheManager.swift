@@ -22,7 +22,7 @@ enum PreExportCache {
     static func fileName(stamp: String, chunk: ExportChunk, ext: String = "mp4") -> String {
         let startMs = Int((chunk.srcStart * 1000.0).rounded())
         let endMs = Int((chunk.srcEnd * 1000.0).rounded())
-        return "pre_\(stamp)_\(startMs)_\(endMs).\(ext)"
+        return "pre_v2_\(stamp)_\(startMs)_\(endMs).\(ext)"
     }
 
     static func chunkURL(in cacheDir: URL, stamp: String, chunk: ExportChunk, ext: String = "mp4") -> URL {
@@ -372,15 +372,6 @@ final class PreExportCoordinator {
         activeSessionBox = sessionBox
 
         workerTask = Task.detached(priority: .utility) { [weak self] in
-            let sourceAsset = await AVURLAsset.editingAsset(for: sourceURL)
-            defer { withExtendedLifetime(sourceAsset) {} }
-            let needsDecoder = !(await sourceAsset.supportsEditing)
-            let preloadedVideoTrack = try? await sourceAsset.loadTracks(withMediaType: .video).first
-            let preloadedAudioTrack = try? await sourceAsset.loadTracks(withMediaType: .audio).first
-            let preferredTransform = preloadedVideoTrack != nil
-                ? (try? await preloadedVideoTrack?.load(.preferredTransform))
-                : nil
-
             for chunk in candidates {
                 if Task.isCancelled || sessionBox.isCancelled { break }
                 if InteractionGate.shared.isActive { break }
@@ -397,10 +388,7 @@ final class PreExportCoordinator {
                         chunk: chunk,
                         outputURL: outURL,
                         sessionBox: sessionBox,
-                        needsDecoder: needsDecoder,
-                        preloadedVideoTrack: preloadedVideoTrack,
-                        preloadedAudioTrack: preloadedAudioTrack,
-                        preferredTransform: preferredTransform,
+                        needsDecoder: true,
                         progressHandler: { _ in }
                     )
                     if let file = ExportFileStamp(result.outputURL) {

@@ -52,6 +52,87 @@ struct ExportTimeline: Sendable {
         return Self(duration: end, video: video, audio: audio)
     }
 
+    // Edit lists can hide pre-roll without removing it. Only copy complete GOPs.
+    // Keep the user's cuts fixed when the sync sample is missing or unknown.
+    static func canCopyVideo(source: URL, track: AVAssetTrack, ranges: [CMTimeRange]) async -> Bool {
+        guard let bounds = try? await track.load(.timeRange) else { return false }
+        let edges = Set(ranges.flatMap { [$0.start, $0.end] }
+            .filter { $0 > bounds.start && $0 < bounds.end }.map(\.seconds)).sorted()
+        guard !edges.isEmpty else { return true }
+        guard source.isFileURL, !Task.isCancelled else { return false }
+        return SCVideoCutsAreSync(source.path, edges, Int32(edges.count))
+    }
+
+    // Check decoded pictures as well as container metadata. Before replacing a
+    // source, compare low-resolution luminance at corresponding source/output times.
+    func validatePictures(_ url: URL, comparing source: AVAsset?, decodedSource: URL? = nil,
+                          clips: [ClipSegment]) async throws {
+        guard !video.isEmpty else { throw Self.invalid }
+        func generator(_ asset: AVAsset) -> AVAssetImageGenerator {
+            let g = AVAssetImageGenerator(asset: asset)
+            g.appliesPreferredTrackTransform = true
+            g.maximumSize = CGSize(width: 128, height: 128)
+            g.requestedTimeToleranceBefore = .zero
+            g.requestedTimeToleranceAfter = .zero
+            return g
+        }
+        let output = generator(AVURLAsset(url: url))
+        let original = source.map(generator)
+        let decoder = decodedSource.flatMap { VideoDecoder($0) }
+        if decodedSource != nil && decoder == nil { throw Self.invalid }
+        if let decoder, decoder.info.isPQ || decoder.info.isHLG {
+            guard let result = VideoDecoder(url), result.info.isPQ == decoder.info.isPQ,
+                  result.info.isHLG == decoder.info.isHLG else { throw Self.invalid }
+        }
+        var positions = [Double]()
+        for range in video {
+            let margin = min(0.12, range.duration.seconds / 2)
+            positions += [range.start.seconds + margin, range.start.seconds + range.duration.seconds / 2,
+                          range.end.seconds - margin]
+        }
+        let count = min(24, positions.count)
+        for i in 0..<count {
+            try Task.checkCancellation()
+            let seconds = positions[i * (positions.count - 1) / max(1, count - 1)]
+            let time = CMTime(seconds: seconds, preferredTimescale: 60_000)
+            let picture = try await output.image(at: time).image
+            guard original != nil || decoder != nil else { continue }
+            var offset = CMTime.zero
+            for clip in clips {
+                let range = Self.range(start: clip.srcStart, duration: clip.duration)
+                if time < offset + range.duration {
+                    let reference: CGImage
+                    if let original {
+                        reference = try await original.image(at: range.start + (time - offset)).image
+                    } else if let decoder {
+                        // Core Graphics and the decoder map HDR to SDR differently.
+                        // The transfer check above protects HDR without comparing unlike images.
+                        if decoder.info.isPQ || decoder.info.isHLG { break }
+                        let sourceTime = clip.srcStart + (time - offset).seconds
+                        guard let frame = decoder.image(at: sourceTime, maxSize: 128) else { throw Self.invalid }
+                        reference = frame
+                    } else { throw Self.invalid }
+                    let actual = try Self.luma(picture)
+                    let expected = try Self.luma(reference)
+                    let error = zip(actual, expected).reduce(0) { $0 + abs(Int($1.0) - Int($1.1)) }
+                    guard error <= 48 * actual.count else { throw Self.invalid }
+                    break
+                }
+                offset = offset + range.duration
+            }
+        }
+    }
+
+    private static func luma(_ image: CGImage) throws -> [UInt8] {
+        guard let context = CGContext(data: nil, width: 16, height: 16, bitsPerComponent: 8,
+                                      bytesPerRow: 16, space: CGColorSpaceCreateDeviceGray(),
+                                      bitmapInfo: CGImageAlphaInfo.none.rawValue), let bytes = context.data
+        else { throw invalid }
+        context.interpolationQuality = .high
+        context.draw(image, in: CGRect(x: 0, y: 0, width: 16, height: 16))
+        return Array(UnsafeBufferPointer(start: bytes.assumingMemoryBound(to: UInt8.self), count: 256))
+    }
+
     private static var invalid: MediaEngineError {
         .exportFailed(L10n.t("export.error.validation_failed"))
     }

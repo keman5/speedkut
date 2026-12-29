@@ -576,7 +576,7 @@ final class ExportAndCacheTests: XCTestCase {
         try runFFmpeg([
             "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=6",
             "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=6",
-            "-c:v", "libx264", "-g", "30", "-pix_fmt", "yuv420p",
+            "-c:v", "libx264", "-g", "15", "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-shortest", srcVideo.path
         ])
 
@@ -839,19 +839,21 @@ extension ExportAndCacheTests {
         let folder = tempDir.appendingPathComponent("media", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let source = folder.appendingPathComponent("long.mp4")
-        try runFFmpeg([
-            "-f", "lavfi", "-i", "testsrc2=size=96x54:rate=25:duration=720",
-            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono", "-t", "720",
-            "-c:v", "libx264", "-preset", "ultrafast", "-g", "50", "-c:a", "aac", source.path
-        ])
-        let original = try Data(contentsOf: source)
-        try await store.selectFolder(folder)
-        let project = try XCTUnwrap(store.projects.first)
         let clips = (0..<9).map { i in
             let start = Double(i * 80) + 0.12
             return ClipSegment(id: ClipSegment.newID(), srcStart: start,
                                srcEnd: start + (i == 8 ? 78.24 : 78.36), markedDelete: false, tag: "")
         }
+        let syncTimes = clips.flatMap { [String($0.srcStart), String($0.srcEnd)] }.joined(separator: ",")
+        try runFFmpeg([
+            "-f", "lavfi", "-i", "testsrc2=size=96x54:rate=25:duration=720",
+            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono", "-t", "720",
+            "-c:v", "libx264", "-preset", "ultrafast", "-g", "50", "-force_key_frames", syncTimes,
+            "-c:a", "aac", source.path
+        ])
+        let original = try Data(contentsOf: source)
+        try await store.selectFolder(folder)
+        let project = try XCTUnwrap(store.projects.first)
         let manager = ExportManager(jobsRootDir: tempDir.appendingPathComponent("jobs"))
         manager.attachStore(store)
         _ = try XCTUnwrap(manager.enqueue(project: project, sourceURL: source, keptClips: clips,
@@ -902,6 +904,25 @@ extension ExportAndCacheTests {
         }
         XCTFail("The export worker did not finish")
         return try XCTUnwrap(manager.jobs.first)
+    }
+
+    func testSyncSampleBoundaries() async throws {
+        let (_, _, source, job) = try makeQueueFixture()
+        let asset = await AVURLAsset.editingAsset(for: source)
+        let tracks = try await asset.loadTracks(withMediaType: .video)
+        let track = try XCTUnwrap(tracks.first)
+        let aligned = await ExportTimeline.canCopyVideo(source: source, track: track, ranges: [.init(start: .zero, duration: CMTime(value: 1, timescale: 1))])
+        XCTAssertTrue(aligned)
+        let unaligned = await ExportTimeline.canCopyVideo(source: source, track: track, ranges: [.init(start: .zero, duration: CMTime(value: 1, timescale: 2))])
+        XCTAssertFalse(unaligned)
+        let clips = try XCTUnwrap(job.keptClips)
+        let dir = tempDir.appendingPathComponent("key")
+        let result = try await MediaEngine.exportDirectPassthrough(sourceURL: source, keptClips: clips, outputDir: dir,
+            sessionBox: ActiveExportSessionBox(), progressHandler: { _ in })
+        let output = try XCTUnwrap(result)
+        let timeline = try await ExportTimeline.native(asset: asset, clips: clips)
+        try await timeline.validate(output)
+        try await timeline.validatePictures(output, comparing: asset, clips: clips)
     }
 
     func testImmediatePauseAndResumeKeepsNewRequestAndRunsDirectly() async throws {
@@ -1363,5 +1384,124 @@ extension ExportAndCacheTests {
         try Data([1]).write(to: dir.appendingPathComponent("chunk_0.mp4"))
         let manager = try reopenQueue(with: record)
         XCTAssertEqual(manager.jobs.first?.completedChunkIndices, [])
+    }
+}
+
+@MainActor
+extension ExportAndCacheTests {
+    func testCorruptIndexPreservedAcrossRecoveryAndRestart() async throws {
+        let root = tempDir.appendingPathComponent("Documents/ClipFlow")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let index = root.appendingPathComponent("projects.json")
+        let damaged = Data("[{\"id\":".utf8)
+        try damaged.write(to: index)
+        let (store, project, source) = try await reviewSource(video: 2, audio: 2)
+        XCTAssertNotNil(store.indexWarning)
+        let clips = [reviewClip(0.5, 1.5)]
+        store.updateClips(projectID: project.id, clips: clips)
+        let next = makeIsolatedStore()
+        try await next.selectFolder(source.deletingLastPathComponent())
+        XCTAssertEqual(next.projects.first?.clips, clips)
+        XCTAssertEqual(try Data(contentsOf: index), damaged)
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("projects.unreadable.json")), damaged)
+        try damaged.write(to: root.appendingPathComponent("projects.recovery.json"))
+        let locked = makeIsolatedStore()
+        try await locked.selectFolder(source.deletingLastPathComponent())
+        XCTAssertTrue(locked.projects.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("projects.recovery.json")), damaged)
+    }
+
+    func testPrivateUUIDImportMigratesWithoutBookmarkOrFileMetadata() throws {
+        let root = tempDir.appendingPathComponent("Documents/ClipFlow")
+        let videos = root.appendingPathComponent("Videos")
+        try FileManager.default.createDirectory(at: videos, withIntermediateDirectories: true)
+        let id = UUID()
+        let name = id.uuidString + ".mp4"
+        try Data([7]).write(to: videos.appendingPathComponent(name))
+        let legacy = VideoProject(id: id, title: "old", videoFileName: name, duration: 4,
+                                  createdAt: Date(), updatedAt: Date(), clips: [reviewClip(1, 3)])
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let index = root.appendingPathComponent("projects.json")
+        try encoder.encode([legacy]).write(to: index)
+        for _ in 0..<2 {
+            _ = makeIsolatedStore()
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            let items = try decoder.decode([VideoProject].self, from: Data(contentsOf: index))
+            XCTAssertEqual(items.count, 1)
+            XCTAssertNotNil(items.first?.folderKey)
+            XCTAssertEqual(items.first?.id, id)
+            XCTAssertEqual(items.first?.clips, legacy.clips)
+        }
+    }
+
+    func testSameNameAndIdenticalBytesKeepIndependentEditsAfterMigration() async throws {
+        let (store, project, source) = try await reviewSource(video: 4, audio: 4)
+        let a = source.deletingLastPathComponent()
+        let b = tempDir.appendingPathComponent("media-2")
+        try FileManager.default.createDirectory(at: b, withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: source, to: b.appendingPathComponent(source.lastPathComponent))
+        var legacy = project
+        legacy.folderKey = nil
+        legacy.clips = [reviewClip(0, 1)]
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode([legacy]).write(to: store.rootDir.appendingPathComponent("projects.json"))
+        let migrated = makeIsolatedStore()
+        try await migrated.selectFolder(a)
+        XCTAssertEqual(migrated.projects.first?.clips, legacy.clips)
+        try await migrated.selectFolder(b)
+        let second = try XCTUnwrap(migrated.projects.first)
+        XCTAssertNotEqual(second.id, legacy.id)
+        let otherEdits = [reviewClip(2, 4)]
+        migrated.updateClips(projectID: second.id, clips: otherEdits)
+        let reopened = makeIsolatedStore()
+        try await reopened.selectFolder(a)
+        XCTAssertEqual(reopened.projects.first?.clips, legacy.clips)
+        try await reopened.selectFolder(b)
+        XCTAssertEqual(reopened.projects.first?.clips, otherEdits)
+        XCTAssertNil(reopened.originalForExport(sourceURL: source, projectID: legacy.id))
+    }
+
+    func testMidGOPCutReencodesWithoutMovingSelection() async throws {
+        let (store, project, url) = try await reviewSource(video: 4, audio: 4)
+        let clips = [reviewClip(0.37, 1.5), reviewClip(2.25, 3.74)]
+        let before = try Data(contentsOf: url)
+        let direct = try await MediaEngine.exportDirectPassthrough(sourceURL: url, keptClips: clips, outputDir: tempDir,
+            sessionBox: ActiveExportSessionBox(), progressHandler: { _ in })
+        XCTAssertNil(direct)
+        let (manager, _) = try reviewEnqueue(store, project, url, clips: clips, replace: false)
+        let result = try await waitForExport(manager)
+        XCTAssertEqual(result.status, .completed, result.errorMessage ?? "")
+        XCTAssertEqual(result.encodingMode, .reencode)
+        XCTAssertEqual(result.keptClips, clips)
+        let file = url.deletingLastPathComponent().appendingPathComponent(try XCTUnwrap(result.outputFileName))
+        let seconds = try await AVURLAsset(url: file).load(.duration).seconds
+        XCTAssertEqual(seconds, 2.62, accuracy: 0.07)
+        XCTAssertEqual(try Data(contentsOf: url), before)
+    }
+
+    func testBadCachedPassthroughReencodesEvenWithMatchingDurationAndTracks() async throws {
+        let (_, _, source, initial) = try makeQueueFixture()
+        var job = initial
+        job.status = .running
+        job.encodingMode = .passthrough
+        let dir = tempDir.appendingPathComponent("jobs").appendingPathComponent(job.id.uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let bad = dir.appendingPathComponent("stitched.mp4")
+        try runFFmpeg(["-f", "lavfi", "-i", "color=white:size=160x90:rate=30:duration=2",
+                       "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono", "-t", "2",
+                       "-c:v", "libx264", "-c:a", "aac", bad.path])
+        job.renderedFile = try XCTUnwrap(ExportFileStamp(bad))
+        let bytes = try Data(contentsOf: source)
+        let manager = try reopenQueue(with: job)
+        manager.resumeBackgroundPausedJobs()
+        let result = try await waitForExport(manager)
+        XCTAssertEqual(result.status, .completed, result.errorMessage ?? "")
+        XCTAssertEqual(result.forceReencode, true)
+        XCTAssertEqual(result.encodingMode, .reencode)
+        XCTAssertEqual(result.chunkModes, [0: .reencode, 1: .reencode])
+        XCTAssertEqual(try Data(contentsOf: source), bytes)
     }
 }

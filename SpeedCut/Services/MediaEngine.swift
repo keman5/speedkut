@@ -1,4 +1,5 @@
 import AVFoundation
+import Accelerate
 import CoreImage
 import Photos
 #if os(iOS)
@@ -405,7 +406,7 @@ actor MediaEngine {
     }
 
     nonisolated static func waveURL(in cacheDir: URL, fingerprint: String, bins: Int) -> URL {
-        cacheDir.appendingPathComponent("wave_\(fingerprint)_\(max(1, bins)).json")
+        cacheDir.appendingPathComponent("wave_\(fingerprint)_full2_\(max(1, bins)).json")
     }
 
     nonisolated static func proxyURL(in cacheDir: URL, fingerprint: String) -> URL {
@@ -457,7 +458,7 @@ actor MediaEngine {
             let name = url.lastPathComponent
             if name == PreExportCache.folderName { continue }
             if (name.hasPrefix("audio_") || name.hasPrefix("wave_") || name.hasPrefix("proxy_") || name.hasPrefix("tmp_"))
-                && !name.contains("_\(keepFingerprint)_") {
+                && (!name.contains("_\(keepFingerprint)_") || (name.hasPrefix("wave_") && !name.contains("_full2_"))) {
                 try? fm.removeItem(at: url)
             }
         }
@@ -514,36 +515,48 @@ actor MediaEngine {
         }
     }
 
-    /// 原生格式单遍流式写入 mmap PCM 缓冲区 + 同步计算波形（支持 hev1 虚拟资产，首 50ms 即可出声）
+    // Analyze only completed PCM. Peak magnitude over every sample keeps short
+    // speech audible in a bin even if most of that bin is silent.
+    nonisolated static func fullWaveform(context: PCMStreamContext, duration: Double,
+                                         bins: Int, cacheFile: URL?) -> [Float]? {
+        let valid = min(context.validSampleCount, context.mapped.samples.count)
+        guard duration.isFinite, duration > 0, bins > 0, valid > 1,
+              let base = context.mapped.samples.baseAddress else { return nil }
+        let count = min(context.mapped.samples.count, Int((duration * 48_000).rounded(.up)))
+        var peaks = [Float](repeating: 0, count: bins)
+        for bin in 0..<bins {
+            if Task.isCancelled { return nil }
+            let start = bin * count / bins
+            let end = min(valid, (bin + 1) * count / bins)
+            guard end > start else { continue }
+            vDSP_maxmgv(base.advanced(by: start), 1, &peaks[bin], vDSP_Length(end - start))
+        }
+        guard !Task.isCancelled else { return nil }
+        return finalizeWaveform(sumAbs: peaks, counts: Array(repeating: 1, count: bins),
+                                safeBins: bins, cacheFile: cacheFile)
+    }
+
     nonisolated static func streamNativePCMAndWaveform(
-        for url: URL,
-        duration: Double,
-        bins: Int,
-        context: PCMStreamContext,
-        waveFile: URL?,
-        readyMarkerURL: URL?,
-        fingerprint: String
+        for url: URL, duration: Double, bins: Int, context: PCMStreamContext,
+        waveFile: URL?, readyMarkerURL: URL?, fingerprint: String
     ) async -> (completed: Bool, waveform: [Float]) {
         let safeBins = max(1, bins)
-        let safeDuration = max(0.1, duration)
+        func decodedFallback() async -> (Bool, [Float]) {
+            let ok = await streamDecodedPCM(url: url, context: context,
+                readyMarkerURL: readyMarkerURL ?? context.mapped.fileURL.appendingPathExtension("ready"),
+                fingerprint: fingerprint)
+            guard ok, let wave = fullWaveform(context: context, duration: duration, bins: safeBins,
+                                               cacheFile: waveFile) else { return (false, []) }
+            return (true, wave)
+        }
         guard let mutableBuf = context.mapped.mutableSamples, let basePtr = mutableBuf.baseAddress else {
-            let fallback = await extractWaveform(for: url, duration: safeDuration, bins: safeBins, decodedInfo: nil, cacheFile: waveFile)
-            return (false, fallback)
+            return (false, [])
         }
         let maxSamples = mutableBuf.count
         let asset = await AVURLAsset.editingAsset(for: url)
         defer { withExtendedLifetime(asset) {} }
         guard let tracks = try? await asset.loadTracks(withMediaType: .audio), !tracks.isEmpty else {
-            let ok = await streamDecodedPCM(
-                url: url,
-                context: context,
-                readyMarkerURL: readyMarkerURL ?? context.mapped.fileURL.appendingPathExtension("ready"),
-                fingerprint: fingerprint
-            )
-            let wave = ok
-                ? (extractWaveformViaC(url: url, duration: safeDuration, bins: safeBins, cacheFile: waveFile) ?? Array(repeating: 0.3, count: safeBins))
-                : Array(repeating: 0.3, count: safeBins)
-            return (ok, wave)
+            return await decodedFallback()
         }
 
         let outputSettings: [String: Any] = [
@@ -556,42 +569,18 @@ actor MediaEngine {
             AVLinearPCMIsNonInterleaved: false,
         ]
 
-        guard let reader = try? AVAssetReader(asset: asset) else {
-            let ok = await streamDecodedPCM(
-                url: url,
-                context: context,
-                readyMarkerURL: readyMarkerURL ?? context.mapped.fileURL.appendingPathExtension("ready"),
-                fingerprint: fingerprint
-            )
-            let wave = await extractWaveform(for: url, duration: safeDuration, bins: safeBins, decodedInfo: nil, cacheFile: waveFile)
-            return (ok, wave)
-        }
-
+        guard let reader = try? AVAssetReader(asset: asset) else { return await decodedFallback() }
         let output = AVAssetReaderAudioMixOutput(audioTracks: tracks, audioSettings: outputSettings)
         output.alwaysCopiesSampleData = false
-        guard reader.canAdd(output) else {
-            let wave = await extractWaveform(for: url, duration: safeDuration, bins: safeBins, decodedInfo: nil, cacheFile: waveFile)
-            return (false, wave)
-        }
+        guard reader.canAdd(output) else { return await decodedFallback() }
         reader.add(output)
-        guard reader.startReading() else {
-            let ok = await streamDecodedPCM(
-                url: url,
-                context: context,
-                readyMarkerURL: readyMarkerURL ?? context.mapped.fileURL.appendingPathExtension("ready"),
-                fingerprint: fingerprint
-            )
-            let wave = await extractWaveform(for: url, duration: safeDuration, bins: safeBins, decodedInfo: nil, cacheFile: waveFile)
-            return (ok, wave)
-        }
+        guard reader.startReading() else { return await decodedFallback() }
 
         let targetSR = 48_000.0
         let maxGapSamples = 48_000 * 10
         let publishStep = 24_000 // ~0.5s
         var writtenSamples = 0
         var lastPublished = 0
-        var sumAbs = Array(repeating: Float(0), count: safeBins)
-        var counts = Array(repeating: Int(0), count: safeBins)
         var scratchBytes = [UInt8]()
 
         while reader.status == .reading {
@@ -655,27 +644,12 @@ actor MediaEngine {
                     guard let base = rawBuf.baseAddress else { return kCMBlockBufferBadPointerParameterErr }
                     return CMBlockBufferCopyDataBytes(block, atOffset: srcByteOffset, dataLength: copyBytes, destination: base)
                 }
-                guard copyStatus == kCMBlockBufferNoErr else { continue }
+                guard copyStatus == kCMBlockBufferNoErr else { reader.cancelReading(); return (false, []) }
                 scratchBytes.withUnsafeBytes { rawBuf in
                     if let src = rawBuf.baseAddress {
                         memcpy(dstPtr, src, copyBytes)
                     }
                 }
-            }
-
-            let baseSec = Double(writtenSamples) / targetSR
-            let invDur = 1.0 / safeDuration
-            let binsDouble = Double(safeBins)
-            let stride = sampleCount > 256 ? max(1, sampleCount / 64) : 1
-            var i = 0
-            while i < sampleCount {
-                let s = dstPtr[i]
-                let t = baseSec + Double(i) / targetSR
-                let ratio = min(0.9999, max(0.0, t * invDur))
-                let b = min(safeBins - 1, max(0, Int(ratio * binsDouble)))
-                sumAbs[b] += s.isFinite ? abs(s) : 0
-                counts[b] += 1
-                i += stride
             }
 
             writtenSamples += sampleCount
@@ -694,17 +668,11 @@ actor MediaEngine {
         }
 
         guard reader.status == .completed, writtenSamples >= 2 else {
-            let ok = await streamDecodedPCM(
-                url: url,
-                context: context,
-                readyMarkerURL: readyMarkerURL ?? context.mapped.fileURL.appendingPathExtension("ready"),
-                fingerprint: fingerprint
-            )
-            let wave = await extractWaveform(for: url, duration: safeDuration, bins: safeBins, decodedInfo: nil, cacheFile: waveFile)
-            return (ok, wave)
+            // Never rewrite a buffer already published to the playback thread.
+            return writtenSamples == 0 ? await decodedFallback() : (false, [])
         }
-
-        let normalized = Self.finalizeWaveform(sumAbs: sumAbs, counts: counts, safeBins: safeBins, cacheFile: waveFile)
+        guard let normalized = fullWaveform(context: context, duration: duration,
+                                            bins: safeBins, cacheFile: waveFile) else { return (false, []) }
         if let readyMarkerURL {
             try? Data(fingerprint.utf8).write(to: readyMarkerURL, options: [.atomic])
         }
@@ -951,7 +919,7 @@ actor MediaEngine {
                let uvPtr = CVPixelBufferGetBaseAddressOfPlane(pb, 1) {
                 let yStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0)
                 let uvStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1)
-                ok = decoder.readNV12(
+                ok = decoder.readBiPlanar(
                     at: sec,
                     yPlane: yPtr,
                     yStride: yStride,
@@ -1008,7 +976,7 @@ actor MediaEngine {
             guard decodedInfo.hasAudio else {
                 return Array(repeating: 0.3, count: safeBins)
             }
-            if let fastWave = extractWaveformViaC(url: url, duration: safeDuration, bins: safeBins, cacheFile: cacheFile) {
+            if let fastWave = extractWaveformViaC(url: url, duration: safeDuration, bins: safeBins) {
                 return fastWave
             }
             return Array(repeating: 0.3, count: safeBins)
@@ -1030,7 +998,7 @@ actor MediaEngine {
         let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
         guard let track = try? await asset.loadTracks(withMediaType: .audio).first else {
             // 若原生未能识别音轨，尝试 C 层兜底
-            if let fallback = extractWaveformViaC(url: url, duration: safeDuration, bins: safeBins, cacheFile: cacheFile) {
+            if let fallback = extractWaveformViaC(url: url, duration: safeDuration, bins: safeBins) {
                 return fallback
             }
             return Array(repeating: 0.3, count: safeBins)
@@ -1046,7 +1014,7 @@ actor MediaEngine {
         ]
 
         guard let reader = try? AVAssetReader(asset: asset) else {
-            return extractWaveformViaC(url: url, duration: safeDuration, bins: safeBins, cacheFile: cacheFile)
+            return extractWaveformViaC(url: url, duration: safeDuration, bins: safeBins)
                 ?? Array(repeating: 0.3, count: safeBins)
         }
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: outputSettings)
@@ -1056,7 +1024,7 @@ actor MediaEngine {
         }
         reader.add(output)
         guard reader.startReading() else {
-            return extractWaveformViaC(url: url, duration: safeDuration, bins: safeBins, cacheFile: cacheFile)
+            return extractWaveformViaC(url: url, duration: safeDuration, bins: safeBins)
                 ?? Array(repeating: 0.3, count: safeBins)
         }
 
@@ -1095,15 +1063,11 @@ actor MediaEngine {
 
     nonisolated static func waveformPreview(for url: URL, duration: Double, bins: Int) -> [Float]? {
         guard duration > 60, bins > 0, !Task.isCancelled else { return nil }
-        return extractWaveformViaC(url: url, duration: duration, bins: bins, cacheFile: nil)
+        return extractWaveformViaC(url: url, duration: duration, bins: bins)
     }
 
-    private nonisolated static func extractWaveformViaC(
-        url: URL,
-        duration: Double,
-        bins: Int,
-        cacheFile: URL?
-    ) -> [Float]? {
+    // Sparse samples are for immediate display only.
+    private nonisolated static func extractWaveformViaC(url: URL, duration: Double, bins: Int) -> [Float]? {
         guard url.isFileURL else { return nil }
         var out = Array(repeating: Float(0.3), count: bins)
         let ok = out.withUnsafeMutableBufferPointer { buf -> Bool in
@@ -1111,13 +1075,6 @@ actor MediaEngine {
             return SCExtractWaveform(url.path, duration, Int32(bins), base, { _ in Task.isCancelled }, nil)
         }
         guard ok, !Task.isCancelled else { return nil }
-        if let cacheFile, let encoded = try? JSONEncoder().encode(out) {
-            try? FileManager.default.createDirectory(
-                at: cacheFile.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
-            try? encoded.write(to: cacheFile, options: [.atomic])
-        }
         return out
     }
 
@@ -1577,7 +1534,10 @@ actor MediaEngine {
 
         let srcVideoTrack = try? await asset.loadTracks(withMediaType: .video).first
         let srcAudioTrack = try? await asset.loadTracks(withMediaType: .audio).first
-        guard srcVideoTrack != nil else { return nil }
+        guard let picture = srcVideoTrack, await ExportTimeline.canCopyVideo(
+            source: sourceURL, track: picture, ranges: keptClips.map { ExportTimeline.range(start: $0.srcStart, duration: $0.duration) }
+        ) else { return nil }
+
 
         let compVideo = srcVideoTrack != nil
             ? composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)
@@ -1723,6 +1683,7 @@ actor MediaEngine {
         outputURL: URL,
         sessionBox: ActiveExportSessionBox,
         needsDecoder: Bool? = nil,
+        forceReencode: Bool = false,
         preloadedVideoTrack: AVAssetTrack? = nil,
         preloadedAudioTrack: AVAssetTrack? = nil,
         preferredTransform: CGAffineTransform? = nil,
@@ -1802,7 +1763,10 @@ actor MediaEngine {
         try? fm.createDirectory(at: outputURL.deletingLastPathComponent(), withIntermediateDirectories: true)
 
         // 优先无损直出分片（秒级落盘且保留断点检查点），不支持或失败时自动回退重编码
-        let presets = [AVAssetExportPresetPassthrough, AVAssetExportPresetHighestQuality]
+        let safeCut = forceReencode ? false : await ExportTimeline.canCopyVideo(source: sourceURL, track: srcVideoTrack, ranges: [range])
+        let hdr = try await srcVideoTrack.load(.mediaCharacteristics).contains(.containsHDRVideo)
+        let encodingPreset = hdr ? AVAssetExportPresetHEVCHighestQuality : AVAssetExportPresetHighestQuality
+        let presets = !safeCut ? [encodingPreset] : [AVAssetExportPresetPassthrough, encodingPreset]
         var lastErrorMsg = L10n.t("error.unknown")
 
         for (presetIndex, preset) in presets.enumerated() {
@@ -2133,7 +2097,8 @@ actor MediaEngine {
         if !hasVideo, let compVideo { composition.removeTrack(compVideo) }
         if !hasAudio, let compAudio { composition.removeTrack(compAudio) }
 
-        let presets = [AVAssetExportPresetPassthrough, AVAssetExportPresetHighestQuality]
+        let hdr = try await compVideo?.load(.mediaCharacteristics).contains(.containsHDRVideo) == true
+        let presets = [AVAssetExportPresetPassthrough, hdr ? AVAssetExportPresetHEVCHighestQuality : AVAssetExportPresetHighestQuality]
         var lastErrorMsg = L10n.t("error.unknown")
 
         let preferMOV = chunkURLs.contains { $0.pathExtension.lowercased() == "mov" }

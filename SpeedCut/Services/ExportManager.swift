@@ -65,6 +65,7 @@ struct ExportJob: Identifiable, Codable, Equatable {
     var deliveryState: ExportDeliveryState? = nil
     var renderedFile: ExportFileStamp? = nil
     var preferCheckpoints: Bool? = nil
+    var forceReencode: Bool? = nil
     var chunkModes: [Int: ExportEncodingMode]? = nil
     var checkpoints: [Int: ExportCheckpoint]? = nil
     var deliveredOutputPath: String? = nil
@@ -484,6 +485,7 @@ final class ExportManager: ObservableObject {
             jobs[idx].chunkModes = nil
             jobs[idx].checkpoints = nil
             jobs[idx].preferCheckpoints = nil
+            jobs[idx].forceReencode = nil
             jobs[idx].encodingMode = .pending
             jobs[idx].usedPassthrough = nil
             jobs[idx].renderedFile = nil
@@ -1045,9 +1047,6 @@ final class ExportManager: ObservableObject {
         defer { sourceScopedHandle?.stop() }
 
         let keptClips = snapshot.keptClips ?? MediaEngine.reconstructClips(from: snapshot.chunks)
-        let checkpoints = validCheckpoints(for: snapshot)
-        let deliveredSourceURL: URL
-        let finalEncodingMode: ExportEncodingMode
         let sourceAsset = await AVURLAsset.editingAsset(for: sourceURL)
         defer { withExtendedLifetime(sourceAsset) {} }
         let supportsEditing = await sourceAsset.supportsEditing
@@ -1070,70 +1069,95 @@ final class ExportManager: ObservableObject {
         }
         guard isCurrentRun(jobID: jobID, runToken: runToken) else { return }
 
-        if let cached = renderedURL(for: snapshot) {
-            deliveredSourceURL = cached
-            finalEncodingMode = snapshot.resolvedEncodingMode
-        } else if supportsEditing, checkpoints.isEmpty, snapshot.preferCheckpoints != true,
-                  let direct = await tryDirectExport(snapshot, sourceURL: sourceURL, keptClips: keptClips,
-                                                     runToken: runToken, sessionBox: sessionBox) {
-            deliveredSourceURL = direct
-            finalEncodingMode = .passthrough
-        } else {
-            guard isCurrentRun(jobID: jobID, runToken: runToken),
-                  jobs.first(where: { $0.id == jobID })?.status == .running,
-                  let result = await renderCheckpoints(snapshot, sourceURL: sourceURL, sourceAsset: sourceAsset,
-                                                       needsDecoder: needsDecoder, validated: checkpoints,
-                                                       runToken: runToken, sessionBox: sessionBox) else { return }
-            (deliveredSourceURL, finalEncodingMode) = result
-        }
-        guard isCurrentRun(jobID: jobID, runToken: runToken) else { return }
-        updateJob(jobID, runToken: runToken) { job in
-            job.renderedFile = ExportFileStamp(deliveredSourceURL)
-            job.encodingMode = finalEncodingMode
-            job.progress = 0.96
-            if finalEncodingMode != .pending { job.usedPassthrough = finalEncodingMode == .passthrough }
-        }
-        saveManifest()
-
-        // 阶段 3：校验成品完整性
-        if !isCurrentRun(jobID: jobID, runToken: runToken) || cancelledJobIDs.contains(jobID) { return }
-        if userPausedJobIDs.contains(jobID) {
-            markPaused(jobID: jobID, runToken: runToken, reason: .user)
-            return
-        }
-        if shouldSuspendExport {
-            markPaused(jobID: jobID, runToken: runToken, reason: .background)
-            return
+        if supportsEditing, snapshot.forceReencode != true,
+           let track = try? await sourceAsset.loadTracks(withMediaType: .video).first,
+           !(await ExportTimeline.canCopyVideo(source: sourceURL, track: track, ranges: keptClips.map {
+               ExportTimeline.range(start: $0.srcStart, duration: $0.duration)
+           })) {
+            guard resetForEncoding(jobID, runToken: runToken) else { return }
         }
 
-        let verifyStage = L10n.t("export.stage.verifying")
-        updateJob(jobID, runToken: runToken) { job in
-            job.stageDetail = verifyStage
-            job.progress = max(job.progress, 0.96)
-        }
-        do {
-            try await timeline.validate(deliveredSourceURL)
+        while isCurrentRun(jobID: jobID, runToken: runToken),
+              let plan = jobs.first(where: { $0.id == jobID }), plan.status == .running {
+            let checkpoints = validCheckpoints(for: plan)
+            let rendered: URL
+            let mode: ExportEncodingMode
+            if let cached = renderedURL(for: plan) {
+                rendered = cached
+                mode = plan.resolvedEncodingMode
+            } else if supportsEditing, plan.forceReencode != true, checkpoints.isEmpty, plan.preferCheckpoints != true,
+                      let direct = await tryDirectExport(plan, sourceURL: sourceURL, keptClips: keptClips,
+                                                         runToken: runToken, sessionBox: sessionBox) {
+                rendered = direct
+                mode = .passthrough
+            } else {
+                guard isCurrentRun(jobID: jobID, runToken: runToken),
+                      jobs.first(where: { $0.id == jobID })?.status == .running,
+                      let result = await renderCheckpoints(plan, sourceURL: sourceURL, sourceAsset: sourceAsset,
+                                                           needsDecoder: needsDecoder, validated: checkpoints,
+                                                           runToken: runToken, sessionBox: sessionBox) else { return }
+                (rendered, mode) = result
+            }
+            guard isCurrentRun(jobID: jobID, runToken: runToken) else { return }
+            updateJob(jobID, runToken: runToken) { job in
+                job.renderedFile = ExportFileStamp(rendered)
+                job.encodingMode = mode
+                job.stageDetail = L10n.t("export.stage.verifying")
+                job.progress = 0.96
+                if mode != .pending { job.usedPassthrough = mode == .passthrough }
+            }
+            saveManifest()
+            if userPausedJobIDs.contains(jobID) || shouldSuspendExport {
+                markPaused(jobID: jobID, runToken: runToken, reason: userPausedJobIDs.contains(jobID) ? .user : .background)
+                return
+            }
+
+            do {
+                try await timeline.validate(rendered)
+                try await timeline.validatePictures(rendered,
+                    comparing: plan.deleteOriginalAfterExport && supportsEditing ? sourceAsset : nil,
+                    decodedSource: plan.deleteOriginalAfterExport && needsDecoder ? sourceURL : nil,
+                    clips: keptClips)
+            } catch {
+                if handleInterruptionOrPause(jobID: jobID, runToken: runToken, error: error) { return }
+                // A rejected render must never be served again, even after a restart.
+                guard resetForEncoding(jobID, runToken: runToken) else { return }
+                if plan.forceReencode != true && mode != .reencode { continue }
+                markFailed(jobID: jobID, runToken: runToken, message: error.localizedDescription)
+                return
+            }
+            guard isCurrentRun(jobID: jobID, runToken: runToken) else { return }
             updateJob(jobID, runToken: runToken) { job in
                 job.deliveryState = .verified
-                job.progress = max(job.progress, 0.97)
+                job.progress = 0.97
                 job.updatedAt = Date()
             }
             saveManifest()
-        } catch {
-            if handleInterruptionOrPause(jobID: jobID, runToken: runToken, error: error) {
-                return
-            }
-            updateJob(jobID, runToken: runToken) { job in
-                job.renderedFile = nil
-                job.deliveryState = .pending
-            }
-            markFailed(jobID: jobID, runToken: runToken, message: error.localizedDescription)
+            await deliver(plan, sourceURL: sourceURL, rendered: rendered, mode: mode, runToken: runToken)
+            didCompleteSuccessfully = jobs.first(where: { $0.id == jobID })?.status == .completed
             return
         }
+    }
 
-        await deliver(snapshot, sourceURL: sourceURL, rendered: deliveredSourceURL,
-                      mode: finalEncodingMode, runToken: runToken)
-        didCompleteSuccessfully = jobs.first(where: { $0.id == jobID })?.status == .completed
+    private func resetForEncoding(_ id: UUID, runToken: UInt64) -> Bool {
+        guard isCurrentRun(jobID: id, runToken: runToken) else { return false }
+        updateJob(id, runToken: runToken) { job in
+            job.forceReencode = true
+            job.renderedFile = nil
+            job.checkpoints = nil
+            job.completedChunkIndices = []
+            job.chunkModes = nil
+            job.encodingMode = .pending
+            job.usedPassthrough = nil
+            job.deliveryState = .pending
+            job.progress = 0
+        }
+        guard saveManifest() else {
+            markFailed(jobID: id, runToken: runToken, message: L10n.t("export.error.save_manifest"))
+            return false
+        }
+        cleanupJobDirectory(id)
+        return true
     }
 
     private func tryDirectExport(_ snapshot: ExportJob, sourceURL: URL, keptClips: [ClipSegment],
@@ -1189,7 +1213,7 @@ final class ExportManager: ObservableObject {
         var completedSet = Set(checkpoints.keys)
         var modes = (snapshot.chunkModes ?? [:]).filter { completedSet.contains($0.key) }
 
-        if snapshot.sourceIdentity?.hasFileIdentity == true, let cachePath = snapshot.cacheDirPath {
+        if needsDecoder, snapshot.forceReencode != true, snapshot.sourceIdentity?.hasFileIdentity == true, let cachePath = snapshot.cacheDirPath {
             let cacheURL = URL(fileURLWithPath: cachePath)
             let reused = await Task.detached(priority: .utility) {
                 let stamp = PreExportCache.sourceStamp(for: sourceURL)
@@ -1264,6 +1288,7 @@ final class ExportManager: ObservableObject {
                     outputURL: outChunkURL,
                     sessionBox: sessionBox,
                     needsDecoder: needsDecoder,
+                    forceReencode: snapshot.forceReencode == true,
                     preloadedVideoTrack: preloadedVideoTrack,
                     preloadedAudioTrack: preloadedAudioTrack,
                     preferredTransform: preferredTransform
@@ -1653,6 +1678,7 @@ final class ExportManager: ObservableObject {
         let directory = directoryForJob(job.id)
         var valid = [Int: ExportCheckpoint]()
         for chunk in job.chunks where completed.contains(chunk.index) {
+            if job.forceReencode == true && job.chunkModes?[chunk.index] != .reencode { continue }
             if let item = checkpoints[chunk.index], item.verifiedURL(for: chunk, in: directory) != nil {
                 valid[chunk.index] = item
             }
@@ -1661,6 +1687,7 @@ final class ExportManager: ObservableObject {
     }
 
     private func renderedURL(for job: ExportJob) -> URL? {
+        if job.forceReencode == true && job.resolvedEncodingMode != .reencode { return nil }
         guard job.sourceIdentity?.hasFileIdentity == true, let stamp = job.renderedFile, ["stitched.mp4", "stitched.mov"].contains(stamp.name) else { return nil }
         let url = directoryForJob(job.id).appendingPathComponent(stamp.name)
         return ExportFileStamp(url) == stamp ? url : nil

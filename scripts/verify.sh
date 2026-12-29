@@ -82,7 +82,7 @@ for entitlements in SpeedCut/SpeedCut.entitlements SpeedCut/macOS/SpeedCutMac.en
   fi
 done
 
-echo "=== [3/5] 后台运行 SpeedCutMacTests（含项目和回收站备份排除、外部视频保护、iCloud 设置同步、搓轨音调、未缓存试听、长 GOP 反滑预览、松手定位、音画同步、iOS 波形、低电量实时解码、跨页正反拖动像素对比、冷启动松手落帧） ==="
+echo "=== [3/5] 后台运行 SpeedCutMacTests（含短语音与完整波形、变声道、HDR、跨目录记录、损坏索引、关键帧与校验回退、项目和回收站备份排除、外部视频保护、iCloud 设置同步、搓轨音调、未缓存试听、长 GOP 反滑预览、松手定位、音画同步、iOS 波形、低电量实时解码、跨页正反拖动像素对比、冷启动松手落帧） ==="
 test_host_settings=(GENERATE_INFOPLIST_FILE=YES INFOPLIST_KEY_LSBackgroundOnly=YES)
 TEST_DD="$ROOT/Build/VerifyTests"
 xcodebuild -quiet -project SpeedCut.xcodeproj \

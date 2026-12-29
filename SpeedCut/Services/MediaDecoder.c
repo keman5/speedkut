@@ -58,6 +58,8 @@ struct SCDecoder {
     AVFrame *previous;
     struct SwsContext *scale;
     SwrContext *resample;
+    AVChannelLayout inputLayout;
+    int inputRate, inputFormat;
     double origin, position, fps;
     bool scrubOnly;
     bool draining;
@@ -76,6 +78,7 @@ void SCClose(SCDecoder *d) {
     if (!d) return;
     av_free(d->audio);
     swr_free(&d->resample);
+    av_channel_layout_uninit(&d->inputLayout);
     sws_freeContext(d->scale);
     av_packet_free(&d->packet);
     av_frame_free(&d->frame);
@@ -125,6 +128,8 @@ SCDecoder *SCOpen(const char *path, bool audio, SCMediaInfo *info) {
             .hasAudio = (sound >= 0),
             .rotation = rotation,
             .isHD = isHD,
+            .isPQ = v->codecpar->color_trc == AVCOL_TRC_SMPTE2084,
+            .isHLG = v->codecpar->color_trc == AVCOL_TRC_ARIB_STD_B67,
             .isFullRange = isFullRange
         };
     }
@@ -145,6 +150,11 @@ SCDecoder *SCOpen(const char *path, bool audio, SCMediaInfo *info) {
     d->codec->pkt_timebase = d->stream->time_base;
     d->codec->thread_count = audio ? 1 : 4;
     if (avcodec_open2(d->codec, codec, NULL) < 0) goto fail;
+    // Matroska can omit transfer metadata present in the HEVC sequence header.
+    if (info && !audio && d->codec->color_trc != AVCOL_TRC_UNSPECIFIED) {
+        info->isPQ = d->codec->color_trc == AVCOL_TRC_SMPTE2084;
+        info->isHLG = d->codec->color_trc == AVCOL_TRC_ARIB_STD_B67;
+    }
     d->position = -1;
     return d;
 fail:
@@ -154,6 +164,44 @@ fail:
 
 double SCVideoFrameTime(const SCDecoder *d) {
     return d->position;
+}
+
+// Inspect compressed packet PTS, not the keyframe index (which can be DTS
+// for reordered H.264/HEVC). No pictures need decoding for this check.
+bool SCVideoCutsAreSync(const char *path, const double *edges, int count) {
+    if (!path || !edges || count < 1) return false;
+    AVFormatContext *file = NULL;
+    AVPacket *packet = av_packet_alloc();
+    bool ok = false;
+    if (!packet || avformat_open_input(&file, path, NULL, NULL) < 0 ||
+        avformat_find_stream_info(file, NULL) < 0) goto done;
+    int video = av_find_best_stream(file, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
+    if (video < 0) goto done;
+    double tick = av_q2d(file->streams[video]->time_base);
+    double origin = file->start_time == AV_NOPTS_VALUE ? 0 : file->start_time / (double)AV_TIME_BASE;
+    if (!isfinite(tick) || tick <= 0) goto done;
+    for (int i = 0; i < count; ++i) {
+        double target = (edges[i] + origin) / tick;
+        if (!isfinite(target) || target < 0 || target >= (double)INT64_MAX) goto done;
+        int64_t pts = llround(target);
+        if (fabs(target - pts) > 0.0001 || av_seek_frame(file, video, pts, AVSEEK_FLAG_BACKWARD) < 0) goto done;
+        bool found = false;
+        while (av_read_frame(file, packet) >= 0) {
+            if (packet->stream_index == video) {
+                found = packet->pts == pts && (packet->flags & AV_PKT_FLAG_KEY) &&
+                        !(packet->flags & (AV_PKT_FLAG_CORRUPT | AV_PKT_FLAG_DISCARD));
+                av_packet_unref(packet);
+                break;
+            }
+            av_packet_unref(packet);
+        }
+        if (!found) goto done;
+    }
+    ok = true;
+done:
+    av_packet_free(&packet);
+    avformat_close_input(&file);
+    return ok;
 }
 
 double SCNextVideoKeyframe(const SCDecoder *d, double seconds) {
@@ -186,6 +234,7 @@ static bool seekTo(SCDecoder *d, double seconds) {
     avcodec_flush_buffers(d->codec);
     av_frame_unref(d->frame);
     swr_free(&d->resample);
+    av_channel_layout_uninit(&d->inputLayout);
     d->position = -1;
     d->audioFrames = 0;
     d->draining = false;
@@ -295,31 +344,60 @@ bool SCReadVideoFast(SCDecoder *d, double seconds, uint8_t *bgra, int width, int
     return readVideoBGRA(d, seconds, bgra, width, height, stride, SWS_FAST_BILINEAR);
 }
 
-bool SCReadVideoNV12(SCDecoder *d, double seconds, uint8_t *yPlane, int yStride, uint8_t *uvPlane, int uvStride, int width, int height) {
+bool SCReadVideoBiPlanar(SCDecoder *d, double seconds, bool hdr, uint8_t *yPlane, int yStride, uint8_t *uvPlane, int uvStride, int width, int height) {
     if (!d || !yPlane || !uvPlane || width < 1 || height < 1) return false;
+    if (yStride < (hdr ? 2 : 1) * width || uvStride < (hdr ? 2 : 1) * ((width + 1) & ~1)) return false;
     if (!advanceVideoTo(d, seconds)) return false;
     AVFrame *f = d->frame;
     d->scale = sws_getCachedContext(d->scale, f->width, f->height, f->format,
-                                    width, height, AV_PIX_FMT_NV12,
+                                    width, height, hdr ? AV_PIX_FMT_P010LE : AV_PIX_FMT_NV12,
                                     d->scrubOnly ? SWS_FAST_BILINEAR : SWS_BILINEAR, NULL, NULL, NULL);
     if (!d->scale) return false;
-    configureSwsColorspace(d->scale, f, false);
+    if (hdr) {
+        const int *bt2020 = sws_getCoefficients(SWS_CS_BT2020);
+        if (sws_setColorspaceDetails(d->scale, bt2020, f->color_range == AVCOL_RANGE_JPEG,
+                                     bt2020, 0, 0, 1 << 16, 1 << 16) < 0) return false;
+    } else {
+        configureSwsColorspace(d->scale, f, false);
+    }
     uint8_t *planes[] = {yPlane, uvPlane, NULL, NULL};
     int strides[] = {yStride, uvStride, 0, 0};
     return sws_scale(d->scale, (const uint8_t *const *)f->data, f->linesize,
                      0, f->height, planes, strides) == height;
 }
 
+// Each decoder has a fixed output format, but TS input can change midstream.
+static bool prepareResampler(SCDecoder *d, bool mono) {
+    const AVFrame *f = d->frame;
+    if (f->sample_rate <= 0 || !av_channel_layout_check(&f->ch_layout) ||
+        !f->extended_data || f->nb_samples <= 0) return false;
+    int planes = av_sample_fmt_is_planar(f->format) ? f->ch_layout.nb_channels : 1;
+    for (int i = 0; i < planes; ++i) if (!f->extended_data[i]) return false;
+    if (d->resample && d->inputRate == f->sample_rate && d->inputFormat == f->format &&
+        av_channel_layout_compare(&d->inputLayout, &f->ch_layout) == 0) return true;
+
+    swr_free(&d->resample);
+    av_channel_layout_uninit(&d->inputLayout);
+    if (av_channel_layout_copy(&d->inputLayout, &f->ch_layout) < 0) return false;
+    d->inputRate = f->sample_rate;
+    d->inputFormat = f->format;
+    AVChannelLayout output;
+    av_channel_layout_default(&output, mono ? 1 : 2);
+    int result = swr_alloc_set_opts2(&d->resample, &output, mono ? AV_SAMPLE_FMT_FLT : AV_SAMPLE_FMT_S16,
+                                     48000, &d->inputLayout, f->format, f->sample_rate, 0, NULL);
+    av_channel_layout_uninit(&output);
+    if (result < 0 || swr_init(d->resample) < 0) {
+        swr_free(&d->resample);
+        return false;
+    }
+    return true;
+}
+
 static int decodeAudio(SCDecoder *d) {
     int status = nextFrame(d);
     if (status < 0) return status;
     AVFrame *f = d->frame;
-    if (!d->resample) {
-        AVChannelLayout stereo = AV_CHANNEL_LAYOUT_STEREO;
-        if (swr_alloc_set_opts2(&d->resample, &stereo, AV_SAMPLE_FMT_S16, 48000,
-                                &f->ch_layout, f->format, f->sample_rate, 0, NULL) < 0 ||
-            swr_init(d->resample) < 0) return AVERROR_INVALIDDATA;
-    }
+    if (!prepareResampler(d, false)) return AVERROR_INVALIDDATA;
     int capacity = swr_get_out_samples(d->resample, f->nb_samples);
     if (capacity <= 0 || av_reallocp(&d->audio, (size_t)capacity * 4) < 0) return AVERROR(ENOMEM);
     int64_t start = llround(d->position * 48000);
@@ -556,28 +634,20 @@ bool SCExtractPCMIntoMappedBuffer(
     int64_t lastPublished = 0;
     float *tmp = NULL;
     int tmpCap = 0;
-    SwrContext *swr = NULL;
+    int status;
     int iter = 0;
     bool ok = true;
 
     seekTo(d, 0.0);
-    while (nextFrame(d) == 0) {
+    while ((status = nextFrame(d)) == 0) {
         if ((iter == 0 || (iter & 7) == 0) && shouldCancel && shouldCancel(ctx)) {
             ok = false;
             break;
         }
         iter++;
         AVFrame *f = d->frame;
-        if (!swr) {
-            AVChannelLayout mono = AV_CHANNEL_LAYOUT_MONO;
-            if (swr_alloc_set_opts2(&swr, &mono, AV_SAMPLE_FMT_FLT, (int)targetSR,
-                                    &f->ch_layout, f->format, f->sample_rate, 0, NULL) < 0 ||
-                swr_init(swr) < 0) {
-                ok = false;
-                break;
-            }
-        }
-
+        if (!prepareResampler(d, true)) { ok = false; break; }
+        SwrContext *swr = d->resample;
         int needed = swr_get_out_samples(swr, f->nb_samples);
         if (needed <= 0) continue;
         if (needed > tmpCap) {
@@ -631,6 +701,8 @@ bool SCExtractPCMIntoMappedBuffer(
         }
     }
 
+    if (status != AVERROR_EOF) ok = false;
+    SwrContext *swr = d->resample;
     if (ok && swr && cursor < maxSamples) {
         int tailCap = swr_get_out_samples(swr, 0);
         if (tailCap > 0) {
@@ -641,6 +713,7 @@ bool SCExtractPCMIntoMappedBuffer(
             if (tmp && tmpCap >= tailCap) {
                 uint8_t *outPlanes[1] = { (uint8_t *)tmp };
                 int converted = swr_convert(swr, outPlanes, tailCap, NULL, 0);
+                if (converted < 0) ok = false;
                 if (converted > 0) {
                     int64_t toCopy = (int64_t)converted;
                     if (cursor + toCopy > maxSamples) toCopy = maxSamples - cursor;
@@ -665,7 +738,6 @@ bool SCExtractPCMIntoMappedBuffer(
     }
 
     av_free(tmp);
-    swr_free(&swr);
     SCClose(d);
     return ok && cursor >= 2;
 }

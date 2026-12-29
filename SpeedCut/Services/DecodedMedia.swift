@@ -54,8 +54,9 @@ final class VideoDecoder {
                            Int32(width), Int32(height), Int32(stride))
     }
 
-    func readNV12(
+    func readBiPlanar(
         at seconds: Double,
+        hdr: Bool = false,
         yPlane: UnsafeMutableRawPointer,
         yStride: Int,
         uvPlane: UnsafeMutableRawPointer,
@@ -64,9 +65,9 @@ final class VideoDecoder {
         height: Int
     ) -> Bool {
         let time = max(0, min(seconds, info.duration - 1 / info.fps))
-        return SCReadVideoNV12(
+        return SCReadVideoBiPlanar(
             handle,
-            time,
+            time, hdr,
             yPlane.assumingMemoryBound(to: UInt8.self),
             Int32(yStride),
             uvPlane.assumingMemoryBound(to: UInt8.self),

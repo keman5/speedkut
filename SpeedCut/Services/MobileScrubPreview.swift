@@ -66,7 +66,7 @@ private struct ScrubPixels: Sendable {
         var data = Data(count: stride * height * 3 / 2)
         let ok = data.withUnsafeMutableBytes { bytes in
             guard let base = bytes.baseAddress else { return false }
-            return decoder.readNV12(at: time, yPlane: base, yStride: stride,
+            return decoder.readBiPlanar(at: time, yPlane: base, yStride: stride,
                                     uvPlane: base + stride * height, uvStride: stride,
                                     width: width, height: height)
         }

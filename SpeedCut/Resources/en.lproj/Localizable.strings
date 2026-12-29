@@ -282,3 +282,9 @@
 "export.error.save_manifest" = "Cannot save the task record. Check free space. The original is unchanged.";
 "export.error.already_queued" = "An export already exists for this video. Check your export tasks.";
 "export.warning.original_kept" = "Output saved. The original was not moved to Trash.";
+
+"list.index.recovery" = "Cannot read the project index. The original is preserved. New edits go to projects.recovery.json.";
+
+"list.index.locked" = "Neither the index nor the recovery file could be read. Editing is paused to protect existing records.";
+
+"list.index.write_failed" = "Could not save edits. Check storage and file permissions.";

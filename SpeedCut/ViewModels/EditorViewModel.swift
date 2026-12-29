@@ -89,6 +89,7 @@ final class EditorViewModel: ObservableObject {
     @Published var waveform: [Float] = []
     @Published var videoAspectRatio: CGFloat = 16.0 / 9.0
     @Published var isAnalyzingWave: Bool = false
+    @Published private(set) var canSmartMark = false
     let player = AVPlayer()
 
     // 剪辑状态
@@ -133,7 +134,7 @@ final class EditorViewModel: ObservableObject {
     @Published var exportError: String?
     @Published var exportedFileURL: URL?
     @Published private(set) var didDeleteOriginalOnExport: Bool = false
-    @Published var deleteOriginalAfterExport: Bool = (UserDefaults.standard.object(forKey: EditorViewModel.deleteOriginalPrefKey) as? Bool) ?? true {
+    @Published var deleteOriginalAfterExport: Bool = (UserDefaults.standard.object(forKey: EditorViewModel.deleteOriginalPrefKey) as? Bool) ?? false {
         didSet {
             UserDefaults.standard.set(deleteOriginalAfterExport, forKey: Self.deleteOriginalPrefKey)
         }
@@ -284,7 +285,7 @@ final class EditorViewModel: ObservableObject {
     private func loadMedia(decodedInfo: SCMediaInfo?) {
         let url = videoURL
         let duration = sourceDuration
-        let waveBins = min(2000, max(240, Int(duration * 6)))
+        let waveBins = min(120_000, max(240, Int(duration * 6)))
         let cache = cacheDir
 
         loadAspectTask?.cancel()
@@ -300,6 +301,7 @@ final class EditorViewModel: ObservableObject {
             }
         }
 
+        canSmartMark = false
         isAnalyzingWave = true
         loadWaveTask?.cancel()
         loadPCMTask?.cancel()
@@ -322,6 +324,7 @@ final class EditorViewModel: ObservableObject {
                 await MainActor.run { [weak self] in
                     guard let self, !self.isTornDown, !Task.isCancelled else { return }
                     self.waveform = cached.waveform
+                    self.canSmartMark = true
                     self.scrubMediaReady = self.scrubAudio.load(context: context)
                     self.isAnalyzingWave = false
                     self.schedulePreExport()
@@ -337,7 +340,6 @@ final class EditorViewModel: ObservableObject {
                 await MainActor.run { [weak self] in
                     guard let self, !self.isTornDown, !Task.isCancelled else { return }
                     self.waveform = cachedWave
-                    self.isAnalyzingWave = false
                 }
             } else if decodedInfo == nil,
                       let preview = MediaEngine.waveformPreview(for: url, duration: duration, bins: waveBins) {
@@ -361,14 +363,12 @@ final class EditorViewModel: ObservableObject {
                         duration: duration,
                         bins: waveBins,
                         decodedInfo: decodedInfo,
-                        cacheFile: waveFile
+                        cacheFile: nil
                     )
                     guard !Task.isCancelled else { return }
                     await MainActor.run { [weak self] in
                         guard let self, !self.isTornDown, !Task.isCancelled else { return }
                         self.waveform = wave
-                        self.isAnalyzingWave = false
-                        self.schedulePreExport()
                     }
                 }
 
@@ -380,7 +380,7 @@ final class EditorViewModel: ObservableObject {
                         guard let self, !self.isTornDown, !Task.isCancelled else { return false }
                         return self.scrubAudio.loadStreaming(context: context) != nil
                     }
-                    guard attached, !Task.isCancelled else { return }
+                    guard !Task.isCancelled else { return }
 
                     // 强持有 context 直到 C 写入线程彻底返回，杜绝 UAF
                     let ok = await MediaEngine.streamDecodedPCM(
@@ -389,10 +389,16 @@ final class EditorViewModel: ObservableObject {
                         readyMarkerURL: readyURL,
                         fingerprint: fp
                     )
+                    let full = ok ? MediaEngine.fullWaveform(context: context, duration: duration,
+                                                              bins: waveBins, cacheFile: waveFile) : nil
                     await MainActor.run { [weak self] in
                         guard let self, !self.isTornDown, !Task.isCancelled else { return }
-                        self.scrubMediaReady = ok
-                        if ok, let cache {
+                        if let full { self.waveform = full }
+                        self.canSmartMark = full != nil
+                        self.isAnalyzingWave = false
+                        self.schedulePreExport()
+                        self.scrubMediaReady = ok && attached
+                        if self.scrubMediaReady, let cache {
                             self.startBackgroundProxyGeneration(url: url, decodedInfo: decodedInfo, cacheDir: cache)
                         }
                     }
@@ -434,7 +440,8 @@ final class EditorViewModel: ObservableObject {
                 guard !Task.isCancelled else { return }
                 await MainActor.run { [weak self] in
                     guard let self, !self.isTornDown, !Task.isCancelled else { return }
-                    self.waveform = wave
+                    if !wave.isEmpty { self.waveform = wave }
+                    self.canSmartMark = completed
                     self.isAnalyzingWave = false
                     self.scrubMediaReady = completed && attached
                     self.schedulePreExport()
@@ -450,7 +457,7 @@ final class EditorViewModel: ObservableObject {
                     duration: duration,
                     bins: waveBins,
                     decodedInfo: nil,
-                    cacheFile: waveFile
+                    cacheFile: nil
                 )
                 guard !Task.isCancelled else { return }
                 await MainActor.run { [weak self] in
@@ -916,6 +923,7 @@ final class EditorViewModel: ObservableObject {
     }
 
     private func schedulePreExport() {
+        guard decodedPreview != nil else { return }
         preExport.schedule(
             sourceURL: videoURL,
             clips: clips,
@@ -1260,7 +1268,7 @@ final class EditorViewModel: ObservableObject {
         case right
     }
 
-    /// 一键区间标删：
+    /// 区间标删：
     /// - 首次点击：记录当前播放头位置为起点，滑动轨道时实时高亮待删区间
     /// - 再次点击：自动将 [起点, 终点] 区间切分并标记为待删（支持正反向滑动、跨多段切分、自动合并相邻连续待删段，且一步可撤销）
     func toggleRangeMark() {
@@ -1307,10 +1315,14 @@ final class EditorViewModel: ObservableObject {
             let leftDur = max(cStart, startTl) - cStart
             let rightDur = cEnd - min(cEnd, endTl)
 
-            let midStart = ((clip.srcStart + (leftDur < minSliver ? 0 : leftDur)) * 100).rounded() / 100
-            let midEnd = ((clip.srcEnd - (rightDur < minSliver ? 0 : rightDur)) * 100).rounded() / 100
+            let midStart = leftDur < minSliver ? clip.srcStart : clip.srcStart + leftDur
+            let midEnd = rightDur < minSliver ? clip.srcEnd : clip.srcEnd - rightDur
+            guard midEnd - midStart >= 0.1 else {
+                splitClips.append(clip)
+                continue
+            }
 
-            if midStart - clip.srcStart >= minSliver {
+            if midStart > clip.srcStart {
                 splitClips.append(ClipSegment(
                     id: clip.id,
                     srcStart: clip.srcStart,
@@ -1320,17 +1332,15 @@ final class EditorViewModel: ObservableObject {
                 ))
             }
 
-            if midEnd - midStart >= 0.1 {
-                splitClips.append(ClipSegment(
-                    id: ClipSegment.newID(),
-                    srcStart: midStart,
-                    srcEnd: midEnd,
-                    markedDelete: true,
-                    tag: ""
-                ))
-            }
+            splitClips.append(ClipSegment(
+                id: ClipSegment.newID(),
+                srcStart: midStart,
+                srcEnd: midEnd,
+                markedDelete: true,
+                tag: ""
+            ))
 
-            if clip.srcEnd - midEnd >= minSliver {
+            if midEnd < clip.srcEnd {
                 splitClips.append(ClipSegment(
                     id: ClipSegment.newID(),
                     srcStart: midEnd,
@@ -1533,8 +1543,30 @@ final class EditorViewModel: ObservableObject {
         toast(L10n.f(msgKey, idx + 1))
     }
 
+    nonisolated static func smartSegments(duration: Double, silence: [(Double, Double)]) -> [ClipSegment] {
+        var clips = [ClipSegment]()
+        var cursor = 0.0
+        func append(until end: Double, deleting: Bool) {
+            guard end > cursor else { return }
+            clips.append(ClipSegment(id: ClipSegment.newID(), srcStart: cursor, srcEnd: end,
+                                     markedDelete: deleting, tag: L10n.t(deleting ? "clip.tag.silence" : "clip.tag.keep")))
+            cursor = end
+        }
+        for (start, end) in silence {
+            // Keep 100 ms around speech, including fragments shorter than the
+            // timeline's minimum clip duration. Never advance past a skipped gap.
+            let left = start <= 0 ? 0 : start + 0.1
+            let right = end >= duration ? duration : end - 0.1
+            guard left >= cursor, right - left >= 0.4 else { continue }
+            append(until: left, deleting: false)
+            append(until: right, deleting: true)
+        }
+        append(until: duration, deleting: false)
+        return clips
+    }
+
     func smartMarkWaste() {
-        guard !isAnalyzingWave, !waveform.isEmpty else {
+        guard canSmartMark, !isAnalyzingWave, !waveform.isEmpty else {
             toast(L10n.t("toast.wave.analyzing"))
             return
         }
@@ -1545,22 +1577,12 @@ final class EditorViewModel: ObservableObject {
             return
         }
 
-        var newClips: [ClipSegment] = []
-        var cursor = 0.0
-        for (start, end) in silentRanges {
-            if start - cursor >= 0.4 {
-                newClips.append(ClipSegment(id: ClipSegment.newID(), srcStart: cursor, srcEnd: start, markedDelete: false, tag: L10n.t("clip.tag.keep")))
-            }
-            if end - start >= 0.4 {
-                newClips.append(ClipSegment(id: ClipSegment.newID(), srcStart: start, srcEnd: end, markedDelete: true, tag: L10n.t("clip.tag.silence")))
-            }
-            cursor = end
+        let newClips = Self.smartSegments(duration: duration, silence: silentRanges)
+        guard newClips.contains(where: { $0.markedDelete }),
+              newClips.contains(where: { !$0.markedDelete }) else {
+            toast(L10n.t("toast.smart.none"))
+            return
         }
-        if duration - cursor >= 0.4 {
-            newClips.append(ClipSegment(id: ClipSegment.newID(), srcStart: cursor, srcEnd: duration, markedDelete: false, tag: L10n.t("clip.tag.keep")))
-        }
-
-        guard !newClips.isEmpty else { return }
         markRangeAnchor = nil
         pushHistory()
         clips = newClips

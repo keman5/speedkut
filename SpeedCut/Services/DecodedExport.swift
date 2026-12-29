@@ -1,4 +1,5 @@
 import AVFoundation
+import VideoToolbox
 
 /// Encode only the selected ranges. Output chunks follow the same resume and stitching
 /// rules as native AVAssetExportSession chunks.
@@ -19,7 +20,14 @@ enum DecodedExport {
         let temporary = directory.appendingPathComponent(UUID().uuidString + ".mp4")
         defer { try? FileManager.default.removeItem(at: temporary) }
         let writer = try AVAssetWriter(url: temporary, fileType: .mp4)
-        let colorProps: [String: String] = info.isHD
+        // Keep HDR in its native transfer function through P010 and HEVC Main10.
+        // An unavailable HDR encoder must fail before an SDR-labelled file is delivered.
+        let hdr = info.isPQ || info.isHLG
+        let colorProps: [String: String] = hdr ? [
+            AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_2020,
+            AVVideoTransferFunctionKey: info.isPQ ? AVVideoTransferFunction_SMPTE_ST_2084_PQ : AVVideoTransferFunction_ITU_R_2100_HLG,
+            AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_2020,
+        ] : info.isHD
             ? [
                 AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
                 AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
@@ -30,15 +38,19 @@ enum DecodedExport {
                 AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
                 AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_601_4,
             ]
-        let video = AVAssetWriterInput(mediaType: .video, outputSettings: [
-            AVVideoCodecKey: AVVideoCodecType.h264,
+        var compression: [String: Any] = [
+            AVVideoAllowFrameReorderingKey: false,
+            AVVideoExpectedSourceFrameRateKey: Int(info.fps.rounded())
+        ]
+        if hdr { compression[AVVideoProfileLevelKey] = kVTProfileLevel_HEVC_Main10_AutoLevel }
+        let settings: [String: Any] = [
+            AVVideoCodecKey: hdr ? AVVideoCodecType.hevc : AVVideoCodecType.h264,
             AVVideoWidthKey: width, AVVideoHeightKey: height,
             AVVideoColorPropertiesKey: colorProps,
-            AVVideoCompressionPropertiesKey: [
-                AVVideoAllowFrameReorderingKey: false,
-                AVVideoExpectedSourceFrameRateKey: Int(info.fps.rounded())
-            ]
-        ])
+            AVVideoCompressionPropertiesKey: compression
+        ]
+        guard writer.canApply(outputSettings: settings, forMediaType: .video) else { throw invalid }
+        let video = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
         switch info.rotation {
         case 90:
             video.transform = CGAffineTransform(rotationAngle: .pi / 2)
@@ -49,9 +61,9 @@ enum DecodedExport {
         default:
             break
         }
-        // 直接使用 VideoToolbox 硬件编码器原生 NV12 + IOSurface，省去 CPU YUV→BGRA 与 GPU BGRA→NV12 双重转换
+        // 直接使用 VideoToolbox 硬件编码器原生 NV12/P010 + IOSurface，省去 CPU YUV→BGRA 与 GPU BGRA→NV12 双重转换
         let pixels = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: video, sourcePixelBufferAttributes: [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            kCVPixelBufferPixelFormatTypeKey as String: hdr ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
             kCVPixelBufferWidthKey as String: width,
             kCVPixelBufferHeightKey as String: height,
             kCVPixelBufferIOSurfacePropertiesKey as String: [:]
@@ -109,9 +121,9 @@ enum DecodedExport {
                     let ok: Bool
                     if let yBase = CVPixelBufferGetBaseAddressOfPlane(buffer, 0),
                        let uvBase = CVPixelBufferGetBaseAddressOfPlane(buffer, 1) {
-                        ok = decoder.readNV12(
+                        ok = decoder.readBiPlanar(
                             at: clip.srcStart + Double(sample) / 48000,
-                            yPlane: yBase,
+                            hdr: hdr, yPlane: yBase,
                             yStride: CVPixelBufferGetBytesPerRowOfPlane(buffer, 0),
                             uvPlane: uvBase,
                             uvStride: CVPixelBufferGetBytesPerRowOfPlane(buffer, 1),

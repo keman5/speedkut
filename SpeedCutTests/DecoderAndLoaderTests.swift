@@ -512,3 +512,98 @@ final class DecoderAndLoaderTests: XCTestCase {
         XCTAssertGreaterThan(written, 48_000 * 2)
     }
 }
+
+extension DecoderAndLoaderTests {
+    func testSmartMarkPreservesShortWordsAtBothEndsAndBetweenSilences() {
+        let clips = EditorViewModel.smartSegments(duration: 6, silence: [(0.03, 2), (2.07, 5.96)])
+        XCTAssertEqual(clips.map(\.markedDelete), [false, true, false, true, false])
+        XCTAssertEqual(clips.first?.srcStart, 0)
+        XCTAssertEqual(clips.last?.srcEnd, 6)
+        XCTAssertEqual(clips.reduce(0) { $0 + $1.duration }, 6, accuracy: 0.00001)
+        for (left, right) in zip(clips, clips.dropFirst()) { XCTAssertEqual(left.srcEnd, right.srcStart) }
+        for word in [0.01, 2.04, 5.98] {
+            XCTAssertTrue(clips.contains { !$0.markedDelete && $0.srcStart <= word && word < $0.srcEnd })
+        }
+    }
+
+    @MainActor
+    func testLongMKVPreviewCannotMarkSpeechUntilPCMCompletes() async throws {
+        let url = tempDir.appendingPathComponent("speech.mkv")
+        try runFFmpeg(["-f", "lavfi", "-i", "color=size=96x54:rate=10:duration=65",
+                       "-f", "lavfi", "-i", "sine=frequency=540:sample_rate=48000:duration=65",
+                       "-af", "volume='between(t,31.0,31.16)':eval=frame", "-c:a", "pcm_s16le",
+                       "-c:v", "libx264", "-preset", "ultrafast", url.path])
+        let cache = tempDir.appendingPathComponent("cache")
+        try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+        let fp = MediaEngine.sourceFingerprint(for: url)
+        let old = cache.appendingPathComponent("wave_\(fp)_390.json")
+        try JSONEncoder().encode([Float](repeating: 0.04, count: 390)).write(to: old)
+        XCTAssertNil(MediaEngine.loadCachedWaveform(cacheDir: cache, sourceURL: url, bins: 390))
+        let decoder = try XCTUnwrap(VideoDecoder(url))
+        let original = ClipSegment(id: "speech", srcStart: 0, srcEnd: 65, markedDelete: false, tag: "")
+        let project = VideoProject(id: UUID(), title: "speech", videoFileName: url.lastPathComponent,
+                                   duration: 65, createdAt: Date(), updatedAt: Date(), clips: [original])
+        InteractionGate.shared.markActive(duration: 0.7)
+        let vm = EditorViewModel(project: project, videoURL: url, source: EditorSource(asset: AVURLAsset(url: url),
+                                 decoder: decoder), cacheDir: cache, persist: { _ in })
+        defer { vm.teardown() }
+        for _ in 0..<100 where vm.waveform.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertFalse(vm.waveform.isEmpty)
+        XCTAssertFalse(vm.canSmartMark)
+        vm.smartMarkWaste()
+        XCTAssertEqual(vm.clips, [original])
+        for _ in 0..<300 where vm.isAnalyzingWave { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertTrue(vm.canSmartMark)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: old.path))
+        XCTAssertEqual(MediaEngine.loadCachedWaveform(cacheDir: cache, sourceURL: url, bins: 390), vm.waveform)
+        vm.smartMarkWaste()
+        XCTAssertTrue(vm.clips.contains(where: { $0.markedDelete }))
+        XCTAssertTrue(vm.clips.contains { !$0.markedDelete && $0.srcStart <= 31.0 && $0.srcEnd >= 31.16 })
+    }
+
+    func testChangingTransportAudioLayoutAndRate() throws {
+        let url = tempDir.appendingPathComponent("change.ts")
+        var data = Data()
+        for (index, rate) in [44100, 48000].enumerated() {
+            let part = tempDir.appendingPathComponent("part-\(index).ts")
+            try runFFmpeg(["-f", "lavfi", "-i", "color=size=160x90:rate=25:duration=2",
+                           "-f", "lavfi", "-i", "sine=frequency=460:sample_rate=\(rate):duration=2",
+                           "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac",
+                           "-ac", index == 0 ? "2" : "1", "-output_ts_offset", String(2 * index), part.path])
+            data.append(try Data(contentsOf: part))
+        }
+        try data.write(to: url)
+        var samples = [Float](repeating: 0, count: 5 * 48000)
+        var count: Int64 = 0
+        XCTAssertTrue(SCExtractPCMIntoMappedBuffer(url.path, &samples, 5 * 48000, nil, &count, nil, nil))
+        XCTAssertGreaterThan(count, 3 * 48000)
+        XCTAssertGreaterThan(samples[(3 * 48000)..<(3 * 48000 + 2000)].max() ?? 0, 0.01)
+        let handle = try XCTUnwrap(SCOpen(url.path, true, nil))
+        defer { SCClose(handle) }
+        var out = [UInt8](repeating: 0, count: 4 * 48000 * 4)
+        XCTAssertTrue(SCReadAudio(handle, 0, 4 * 48000, &out))
+        XCTAssertTrue(out.suffix(48000 * 4).contains { $0 != 0 })
+    }
+
+    func testDecodedExportKeepsPQAndHLGInMain10() async throws {
+        for transfer in ["smpte2084", "arib-std-b67"] {
+            let url = tempDir.appendingPathComponent(transfer + ".mkv")
+            try runFFmpeg(["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=1",
+                           "-pix_fmt", "yuv420p10le", "-c:v", "libx265", "-colorspace", "bt2020nc",
+                           "-x265-params", "colorprim=9:transfer=\(transfer == "smpte2084" ? 16 : 18):colormatrix=9:log-level=error", url.path])
+            let input = try XCTUnwrap(VideoDecoder(url))
+            XCTAssertTrue(input.info.isPQ || input.info.isHLG)
+            let output = tempDir.appendingPathComponent(transfer + ".mp4")
+            let clip = ClipSegment(id: "hdr", srcStart: 0, srcEnd: 1, markedDelete: false, tag: "")
+            try await DecodedExport.write(source: url, clips: [clip], output: output,
+                                          session: ActiveExportSessionBox(), progress: { _ in })
+            let decoder = try XCTUnwrap(VideoDecoder(output))
+            XCTAssertEqual(decoder.info.isPQ, transfer == "smpte2084")
+            XCTAssertEqual(decoder.info.isHLG, transfer == "arib-std-b67")
+            let tracks = try await AVURLAsset(url: output).loadTracks(withMediaType: .video)
+            let formats = try await XCTUnwrap(tracks.first).load(.formatDescriptions)
+            XCTAssertEqual(formats.first?.mediaSubType.rawValue, kCMVideoCodecType_HEVC)
+            XCTAssertNotNil(decoder.image(at: 0.5, maxSize: 160))
+        }
+    }
+}

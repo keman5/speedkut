@@ -282,3 +282,9 @@
 "export.error.save_manifest" = "无法保存任务记录，请检查可用空间。原片未替换。";
 "export.error.already_queued" = "这个视频已有导出任务，请先处理已有任务。";
 "export.warning.original_kept" = "成品已保存，原片未移入回收站。";
+
+"list.index.recovery" = "项目索引无法读取，原文件已保留。新编辑将另存到 projects.recovery.json。";
+
+"list.index.locked" = "项目索引和恢复文件都无法读取，已暂停编辑以保护记录。";
+
+"list.index.write_failed" = "编辑记录保存失败，请检查存储空间和文件权限。";

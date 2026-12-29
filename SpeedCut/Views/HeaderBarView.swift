@@ -58,6 +58,8 @@ struct HeaderBarView: View {
                     )
                     .clipShape(RoundedRectangle(cornerRadius: 7))
                 }
+                .disabled(!vm.canSmartMark)
+                .opacity(vm.canSmartMark ? 1 : 0.4)
                 .buttonStyle(.plain)
                 .fixedSize()
                 #if os(macOS)

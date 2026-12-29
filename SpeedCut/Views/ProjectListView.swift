@@ -188,6 +188,13 @@ struct ProjectListView: View {
             VStack(spacing: 0) {
                 headerBar
 
+                if let warning = store.indexWarning {
+                    Label(L10n.t(warning), systemImage: "exclamationmark.triangle")
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal)
+                }
+
                 if store.selectedFolderURL != nil && !store.projects.isEmpty {
                     filterBar
                 }
@@ -1771,7 +1778,7 @@ private struct SettingsView: View {
     @ObservedObject private var exportManager = ExportManager.shared
     @Binding var showTrashSheet: Bool
     @Binding var showExportTasksSheet: Bool
-    @AppStorage(PreferenceKey.deleteOriginal.rawValue) private var deleteOriginalAfterExport = true
+    @AppStorage(PreferenceKey.deleteOriginal.rawValue) private var deleteOriginalAfterExport = false
     #if os(iOS)
     @AppStorage(ExportManager.keepScreenAwakeKey) private var keepScreenAwake = true
     #endif
