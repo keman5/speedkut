@@ -275,3 +275,10 @@
 "export.error.missing_chunk" = "One or more exported chunks are missing or corrupted.";
 "export.error.validation_failed" = "Output verification failed. Original file was not replaced.";
 "export.error.backup_failed" = "Failed to back up the original video. Replacement aborted.";
+"export.tasks.action.relink" = "Locate Folder";
+"export.error.legacy_source" = "This older task cannot verify the source. Choose its folder to restart as a copy and keep the original.";
+"export.error.source_unavailable" = "Cannot read the video right now. Check its folder and permissions.";
+"export.error.delivery_uncertain" = "Saving was interrupted. Check the output before exporting again. This task has stopped to prevent duplicate writes.";
+"export.error.save_manifest" = "Cannot save the task record. Check free space. The original is unchanged.";
+"export.error.already_queued" = "An export already exists for this video. Check your export tasks.";
+"export.warning.original_kept" = "Output saved. The original was not moved to Trash.";

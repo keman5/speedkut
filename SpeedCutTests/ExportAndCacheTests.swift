@@ -329,6 +329,7 @@ final class ExportAndCacheTests: XCTestCase {
         XCTAssertTrue(bgBox.wasCancelledForBackground)
     }
 
+    @MainActor
     func testDeliverExportedFileDoesNotTrashOriginalWhenStagingFails() async throws {
         let folder = tempDir.appendingPathComponent("dest_fail", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -355,6 +356,7 @@ final class ExportAndCacheTests: XCTestCase {
         XCTAssertTrue(leftovers.isEmpty, "Leftover staging files: \(leftovers)")
     }
 
+    @MainActor
     func testDeliverExportedFileStagesBeforeBeforeWriteAndPreservesSource() async throws {
         let folder = tempDir.appendingPathComponent("dest_ok", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -451,6 +453,7 @@ final class ExportAndCacheTests: XCTestCase {
         XCTAssertFalse(MediaEngine.isMediaInterruptionError(nil))
     }
 
+    @MainActor
     func testDeliverExportedFileAtomicReplacementPreservesFileAndBackup() async throws {
         let folder = tempDir.appendingPathComponent("atomic_folder", isDirectory: true)
         let backupDir = tempDir.appendingPathComponent("atomic_backup", isDirectory: true)
@@ -493,6 +496,7 @@ final class ExportAndCacheTests: XCTestCase {
         XCTAssertEqual(events, ["backup", "commit"])
     }
 
+    @MainActor
     func testDeliverExportedFileDifferentExtensionWritesDestinationBeforeTrash() async throws {
         let folder = tempDir.appendingPathComponent("diff_ext_folder", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -536,8 +540,8 @@ final class ExportAndCacheTests: XCTestCase {
         let fakeVideo = folder.appendingPathComponent("sample.mp4")
         try Data("stub".utf8).write(to: fakeVideo)
 
-        let store = ProjectStore()
-        try? await store.selectFolder(folder)
+        let store = makeIsolatedStore()
+        try await store.selectFolder(folder)
         let resolved = store.ensureFolderAccess()
         XCTAssertNotNil(resolved)
         if let selected = store.selectedFolderURL {
@@ -668,11 +672,14 @@ final class ExportAndCacheTests: XCTestCase {
         )
 
         XCTAssertTrue(result.usedPassthrough)
-        let persistedBatches = try FileManager.default.contentsOfDirectory(atPath: workDir.path)
-            .filter { $0.hasPrefix("stitch_testplan_L0_B") }
-        XCTAssertFalse(persistedBatches.isEmpty, "Deterministic intermediate batch file should persist for resume")
+        let first = workDir.appendingPathComponent("stitch_testplan_L0_B0.mp4")
+        let second = workDir.appendingPathComponent("stitch_testplan_L0_B1.mp4")
+        let untouched = try second.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        XCTAssertNotNil(untouched)
 
-        // Second run must succeed and reuse persisted intermediate batch
+        // A playable but unrelated file must not be reused as the 24-second batch.
+        try FileManager.default.removeItem(at: first)
+        try FileManager.default.copyItem(at: baseVideo, to: first)
         let secondOut = workDir.appendingPathComponent("stitched_26_second.mp4")
         let secondResult = try await MediaEngine.stitchChunks(
             chunkURLs: chunkURLs,
@@ -683,10 +690,12 @@ final class ExportAndCacheTests: XCTestCase {
             progressHandler: { _ in }
         )
         XCTAssertTrue(secondResult.usedPassthrough)
+        XCTAssertEqual(try second.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate, untouched)
         let dur = try await AVURLAsset(url: secondResult.outputURL).load(.duration).seconds
         XCTAssertEqual(dur, 26.0, accuracy: 0.4)
     }
 
+    @MainActor
     func testDeliverExportedFileAbortsWhenBackupFails() async throws {
         let folder = tempDir.appendingPathComponent("backup_fail_folder", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -771,5 +780,248 @@ final class ExportAndCacheTests: XCTestCase {
         XCTAssertEqual(decoded.resolvedEncodingMode, .passthrough)
         XCTAssertNil(decoded.sourceIdentity)
         XCTAssertNil(decoded.deliveryState)
+    }
+}
+
+extension ExportAndCacheTests {
+    func testSourceIdentityRejectsReplacementWithSameSampledEnds() throws {
+        let url = tempDir.appendingPathComponent("same.mp4")
+        var bytes = Data(repeating: 0, count: 256 * 1024)
+        try bytes.write(to: url)
+        let identity = try XCTUnwrap(ExportSourceIdentity.capture(for: url))
+        bytes[bytes.count / 2] = 1
+        try bytes.write(to: url, options: .atomic)
+        XCTAssertFalse(identity.matches(url: url))
+    }
+
+    func testPreExportStampRejectsSameSizeReplacementWithSameDate() throws {
+        let url = tempDir.appendingPathComponent("clip.mp4")
+        try Data("first".utf8).write(to: url)
+        let date = try XCTUnwrap(url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+        let stamp = PreExportCache.sourceStamp(for: url)
+        try Data("other".utf8).write(to: url, options: .atomic)
+        try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
+        XCTAssertNotEqual(stamp, PreExportCache.sourceStamp(for: url))
+    }
+
+    func testValidationRejectsMissingHalfSecond() async throws {
+        let input = tempDir.appendingPathComponent("short.mp4")
+        try runFFmpeg(["-f", "lavfi", "-i", "testsrc2=size=160x90:rate=30:duration=2", "-c:v", "libx264", input.path])
+        do {
+            try await MediaEngine.validateExportedVideo(at: input, expectedDuration: 2.5, expectVideo: true, expectAudio: false)
+            XCTFail("A missing half second must block source replacement")
+        } catch MediaEngineError.exportFailed { }
+    }
+
+    func testReplacementCannotFallBackToNewFileWhenOriginalDisappears() async throws {
+        let original = tempDir.appendingPathComponent("source.mp4")
+        let stitched = tempDir.appendingPathComponent("stitched.mp4")
+        try Data("result".utf8).write(to: stitched)
+        do {
+            _ = try await MediaEngine.deliverExportedFile(
+                stitchedURL: stitched, baseFileName: "source", destination: .originalFolder(tempDir),
+                replacingOriginalURL: original, backupOriginal: { nil })
+            XCTFail("Unexpectedly delivered after losing the original")
+        } catch MediaEngineError.exportFailed { }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: original.path))
+    }
+}
+
+@MainActor
+extension ExportAndCacheTests {
+    private func makeIsolatedStore() -> ProjectStore {
+        ProjectStore(documentsDirectory: tempDir.appendingPathComponent("Documents"),
+                     cachesDirectory: tempDir.appendingPathComponent("Caches"))
+    }
+
+    func testNineClipDirectExportPreservesOriginalInTrash() async throws {
+        let store = makeIsolatedStore()
+        let folder = tempDir.appendingPathComponent("media", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let source = folder.appendingPathComponent("long.mp4")
+        try runFFmpeg([
+            "-f", "lavfi", "-i", "testsrc2=size=96x54:rate=25:duration=720",
+            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono", "-t", "720",
+            "-c:v", "libx264", "-preset", "ultrafast", "-g", "50", "-c:a", "aac", source.path
+        ])
+        let original = try Data(contentsOf: source)
+        try await store.selectFolder(folder)
+        let project = try XCTUnwrap(store.projects.first)
+        let clips = (0..<9).map { i in
+            let start = Double(i * 80) + 0.12
+            return ClipSegment(id: ClipSegment.newID(), srcStart: start,
+                               srcEnd: start + (i == 8 ? 78.24 : 78.36), markedDelete: false, tag: "")
+        }
+        let manager = ExportManager(jobsRootDir: tempDir.appendingPathComponent("jobs"))
+        manager.attachStore(store)
+        _ = try XCTUnwrap(manager.enqueue(project: project, sourceURL: source, keptClips: clips,
+                                          destination: .originalFolder(folder), deleteOriginalAfterExport: true))
+        let result = try await waitForExport(manager)
+        XCTAssertEqual(result.status, .completed, result.errorMessage ?? "")
+        XCTAssertEqual(result.encodingMode, .passthrough)
+        XCTAssertNil(result.chunkModes, "The direct path must not write separate chunks")
+        XCTAssertEqual(result.outputFileName, source.lastPathComponent)
+        XCTAssertEqual(store.trashedProjects.first?.id, project.id)
+        XCTAssertEqual(try Data(contentsOf: store.trashedVideoURL(for: project)), original)
+        try await MediaEngine.validateExportedVideo(at: source, expectedDuration: 705.12, expectVideo: true, expectAudio: true)
+    }
+
+    private func makeQueueFixture() throws -> (ExportManager, VideoProject, URL, ExportJob) {
+        let source = tempDir.appendingPathComponent("clip.mp4")
+        try runFFmpeg([
+            "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=30:duration=4",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=4",
+            "-c:v", "libx264", "-g", "30", "-c:a", "aac", "-shortest", source.path
+        ])
+        let clips = [0.0, 2.0].map {
+            ClipSegment(id: ClipSegment.newID(), srcStart: $0, srcEnd: $0 + 1, markedDelete: false, tag: "")
+        }
+        let project = VideoProject(id: UUID(), title: "clip", videoFileName: "clip.mp4",
+                                   duration: 4, createdAt: Date(), updatedAt: Date(), clips: clips)
+        let manager = ExportManager(jobsRootDir: tempDir.appendingPathComponent("jobs"))
+        let job = try XCTUnwrap(manager.enqueue(project: project, sourceURL: source, keptClips: clips,
+                                                destination: .originalFolder(tempDir), deleteOriginalAfterExport: true))
+        manager.pauseJob(job.id)
+        return (manager, project, source, job)
+    }
+
+    private func reopenQueue(with job: ExportJob) throws -> ExportManager {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let root = tempDir.appendingPathComponent("jobs")
+        try encoder.encode([job]).write(to: root.appendingPathComponent("jobs.json"))
+        return ExportManager(jobsRootDir: root)
+    }
+
+    private func waitForExport(_ manager: ExportManager) async throws -> ExportJob {
+        for _ in 0..<500 {
+            if let job = manager.jobs.first, job.status != .queued && job.status != .running { return job }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTFail("The export worker did not finish")
+        return try XCTUnwrap(manager.jobs.first)
+    }
+
+    func testImmediatePauseAndResumeKeepsNewRequestAndRunsDirectly() async throws {
+        let (manager, _, source, job) = try makeQueueFixture()
+        let before = try Data(contentsOf: source)
+        manager.resumeJob(job.id)
+        let finished = try await waitForExport(manager)
+        XCTAssertEqual(finished.status, .completed, finished.errorMessage ?? "")
+        XCTAssertEqual(finished.encodingMode, .passthrough)
+        XCTAssertTrue(finished.chunkModes?.isEmpty ?? true)
+        XCTAssertEqual(finished.completedChunkIndices, [0, 1])
+        XCTAssertEqual(try Data(contentsOf: source), before)
+        XCTAssertEqual(finished.outputFileName, "clip_v1.mp4")
+    }
+
+    func testExportClosesEditorOnceAndQueueFinishesAfterTeardown() async throws {
+        let (_, project, source, _) = try makeQueueFixture()
+        let manager = ExportManager(jobsRootDir: tempDir.appendingPathComponent("editor-jobs"))
+        var saved = 0
+        var closed = 0
+        let vm = EditorViewModel(project: project, videoURL: source,
+                                 source: EditorSource(asset: AVURLAsset(url: source), decoder: nil),
+                                 cacheDir: nil, persist: { _ in saved += 1 })
+        vm.showBatchModal = true
+        vm.startExport(to: .originalFolder(tempDir), manager: manager) {
+            XCTAssertEqual(manager.jobs.first?.status, .queued)
+            XCTAssertEqual(saved, 1)
+            XCTAssertNil(vm.player.currentItem)
+            closed += 1
+        }
+        vm.startExport(to: .originalFolder(tempDir), manager: manager) { closed += 1 }
+        vm.returnHome { closed += 1 }
+        XCTAssertEqual(closed, 1)
+        XCTAssertFalse(vm.showBatchModal)
+        XCTAssertEqual(manager.jobs.count, 1)
+        let finished = try await waitForExport(manager)
+        XCTAssertEqual(finished.status, .completed, finished.errorMessage ?? "")
+    }
+
+    func testRejectedExportLeavesEditorOpen() throws {
+        let (manager, project, source, _) = try makeQueueFixture()
+        let vm = EditorViewModel(project: project, videoURL: source,
+                                 source: EditorSource(asset: AVURLAsset(url: source), decoder: nil),
+                                 cacheDir: nil, persist: { _ in })
+        defer { vm.teardown() }
+        try FileManager.default.removeItem(at: source)
+        vm.startExport(to: .photos, manager: manager) { XCTFail("Rejected export closed the editor") }
+        vm.returnHome { XCTAssertNil(vm.player.currentItem) }
+    }
+
+    func testReloadedTaskRejectsDuplicateAndWrongFolder() async throws {
+        let (_, project, source, initial) = try makeQueueFixture()
+        var job = initial
+        job.status = .paused
+        job.pauseReason = .needsReauthorization
+        let manager = try reopenQueue(with: job)
+        let same = manager.enqueue(project: project, sourceURL: source, keptClips: project.clips,
+                                   destination: .originalFolder(tempDir), deleteOriginalAfterExport: true)
+        XCTAssertEqual(same?.id, job.id)
+        let other = tempDir.appendingPathComponent("unrelated")
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+        let wrong = other.appendingPathComponent("clip.mp4")
+        try Data("unrelated".utf8).write(to: wrong)
+        manager.relinkJob(job.id, to: other)
+        XCTAssertEqual(manager.jobs.first?.pauseReason, .needsReauthorization)
+        XCTAssertEqual(try Data(contentsOf: wrong), Data("unrelated".utf8))
+        manager.relinkJob(job.id, to: tempDir)
+        let finished = try await waitForExport(manager)
+        XCTAssertEqual(finished.status, .completed, finished.errorMessage ?? "")
+    }
+
+    func testLegacyJobRequiresFolderAndRestartsWithoutReplacingOriginal() async throws {
+        let (_, _, source, initial) = try makeQueueFixture()
+        var job = initial
+        job.status = .running
+        job.sourceIdentity = nil
+        job.sourceFolderBookmark = nil
+        let before = try Data(contentsOf: source)
+        let manager = try reopenQueue(with: job)
+        manager.resumeBackgroundPausedJobs()
+        let paused = try await waitForExport(manager)
+        XCTAssertEqual(paused.pauseReason, .needsReauthorization)
+        manager.relinkJob(job.id, to: tempDir)
+        let result = try await waitForExport(manager)
+        XCTAssertEqual(result.status, .completed)
+        XCTAssertFalse(result.deleteOriginalAfterExport)
+        XCTAssertEqual(try Data(contentsOf: source), before)
+    }
+
+    func testVerifiedOutputSurvivesRestartWithoutRenderingAgain() async throws {
+        let (_, _, source, initial) = try makeQueueFixture()
+        var job = initial
+        job.status = .running
+        job.deleteOriginalAfterExport = false
+        job.deliveryState = .verified
+        job.encodingMode = .passthrough
+        job.preferCheckpoints = true
+        let dir = tempDir.appendingPathComponent("jobs").appendingPathComponent(job.id.uuidString)
+        let output = try await MediaEngine.exportDirectPassthrough(
+            sourceURL: source, keptClips: try XCTUnwrap(job.keptClips), outputDir: dir,
+            sessionBox: ActiveExportSessionBox(), progressHandler: { _ in })
+        job.renderedFile = try XCTUnwrap(ExportFileStamp(XCTUnwrap(output)))
+        let bytes = try Data(contentsOf: XCTUnwrap(output))
+        let manager = try reopenQueue(with: job)
+        XCTAssertEqual(manager.jobs.first?.progress, 0.96)
+        manager.resumeBackgroundPausedJobs()
+        let result = try await waitForExport(manager)
+        XCTAssertEqual(result.status, .completed, result.errorMessage ?? "")
+        XCTAssertNil(result.chunkModes)
+        XCTAssertEqual(try Data(contentsOf: tempDir.appendingPathComponent("clip_v1.mp4")), bytes)
+    }
+
+    func testInterruptedDeliveryCannotReplayOrMarkOriginalAsCompleted() throws {
+        let (_, _, source, initial) = try makeQueueFixture()
+        var job = initial
+        job.status = .running
+        job.deliveryState = .delivering
+        job.deliveredOutputPath = source.path
+        let manager = try reopenQueue(with: job)
+        manager.resumeBackgroundPausedJobs()
+        manager.resumeJob(job.id)
+        XCTAssertEqual(manager.jobs.first?.status, .failed)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: source.path))
     }
 }

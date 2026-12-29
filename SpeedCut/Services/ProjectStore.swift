@@ -71,14 +71,14 @@ final class ProjectStore: ObservableObject {
         "webm", "ivf", "flv", "wmv", "asf", "ogv", "mpg", "mpeg", "vob"
     ]
 
-    init() {
+    init(documentsDirectory: URL? = nil, cachesDirectory: URL? = nil) {
         let defaults = UserDefaults.standard
         sortOrder = ProjectSort(
             field: defaults.string(forKey: Self.sortFieldKey).flatMap(ProjectSort.Field.init(rawValue:)) ?? .date,
             ascending: defaults.bool(forKey: Self.sortAscendingKey)
         )
-        let docs = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first!
-        let caches = fileManager.urls(for: .cachesDirectory, in: .userDomainMask).first!
+        let docs = documentsDirectory ?? fileManager.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let caches = cachesDirectory ?? fileManager.urls(for: .cachesDirectory, in: .userDomainMask).first!
         rootDir = docs.appendingPathComponent("ClipFlow", isDirectory: true)
         coversDir = rootDir.appendingPathComponent("Covers", isDirectory: true)
         // 大体积可重建缓存迁至 Library/Caches 并显式排除 iCloud 备份
@@ -661,101 +661,78 @@ final class ProjectStore: ObservableObject {
         moveToTrash(id)
     }
 
-    /// 对指定的已验证原视频 URL 备份到回收站目录（优先硬链接，回退拷贝），不删除原文件、不修改索引。
+    /// 仅允许处理仍属于当前目录和当前项目的文件。冷启动扫描可能还未完成。
+    func originalForExport(sourceURL: URL, projectID: UUID) -> VideoProject? {
+        guard let project = projects.first(where: { $0.id == projectID }) ?? savedProjectsByFile[sourceURL.lastPathComponent],
+              project.id == projectID,
+              videoURL(for: project).standardizedFileURL == sourceURL.standardizedFileURL else { return nil }
+        return project
+    }
+
     func backupOriginalToTrash(sourceURL: URL, projectID: UUID) -> URL? {
+        guard let project = originalForExport(sourceURL: sourceURL, projectID: projectID) else { return nil }
         ensureDirectories()
-        guard fileManager.fileExists(atPath: sourceURL.path) else { return nil }
-        let dstURL = trashDir.appendingPathComponent("\(projectID.uuidString)_\(sourceURL.lastPathComponent)")
-        try? fileManager.removeItem(at: dstURL)
+        let dstURL = trashedVideoURL(for: project)
+        // An interrupted earlier replacement might have left the only copy here.
+        guard !fileManager.fileExists(atPath: dstURL.path),
+              let size = try? sourceURL.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 0 else { return nil }
         do {
             do {
                 try fileManager.linkItem(at: sourceURL, to: dstURL)
             } catch {
                 try fileManager.copyItem(at: sourceURL, to: dstURL)
             }
-            let size = (try? fileManager.attributesOfItem(atPath: dstURL.path)[.size] as? NSNumber)?.int64Value ?? 0
-            guard size > 0 else {
+            guard (try? dstURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) == size else {
                 try? fileManager.removeItem(at: dstURL)
                 return nil
             }
             return dstURL
         } catch {
-            try? fileManager.removeItem(at: dstURL)
             return nil
         }
     }
 
-    /// 仅将原视频备份到回收站目录（优先硬链接，回退拷贝），不删除原文件夹中的原文件、不修改索引。
-    func backupOriginalToTrash(_ id: UUID) -> URL? {
-        guard let project = projects.first(where: { $0.id == id }) else { return nil }
-        return backupOriginalToTrash(sourceURL: videoURL(for: project), projectID: project.id)
-    }
-
-    /// 使用已验证的原视频 URL 移入回收站，避免切换目录后误移其他同名文件。
-    func moveToTrash(sourceURL: URL, projectID: UUID) {
-        guard let idx = projects.firstIndex(where: { $0.id == projectID }) else { return }
+    @discardableResult
+    func moveToTrash(sourceURL: URL, projectID: UUID) -> Bool {
+        guard let project = originalForExport(sourceURL: sourceURL, projectID: projectID) else { return false }
         ensureDirectories()
-
-        var project = projects.remove(at: idx)
-        savedProjectsByFile.removeValue(forKey: project.videoFileName)
-
-        let dstURL = trashedVideoURL(for: project)
-        if fileManager.fileExists(atPath: sourceURL.path) {
-            if fileManager.fileExists(atPath: dstURL.path) {
-                try? fileManager.removeItem(at: dstURL)
-            }
-            try? fileManager.moveItem(at: sourceURL, to: dstURL)
+        do {
+            try fileManager.moveItem(at: sourceURL, to: trashedVideoURL(for: project))
+        } catch {
+            return false
         }
-        try? fileManager.removeItem(at: projectCacheDir(for: project))
+        commitTrashedOriginal(project, sourceURL: sourceURL)
+        return true
+    }
 
+    func commitTrashedOriginal(_ original: VideoProject, sourceURL: URL) {
+        var project = original
+        if videoURL(for: original).standardizedFileURL == sourceURL.standardizedFileURL {
+            projects.removeAll { $0.id == original.id && $0.videoFileName == original.videoFileName }
+            if savedProjectsByFile[original.videoFileName]?.id == original.id {
+                savedProjectsByFile.removeValue(forKey: original.videoFileName)
+            }
+            try? fileManager.removeItem(at: projectCacheDir(for: original))
+            saveIndex()
+        }
         project.deletedAt = Date()
         trashedProjects.insert(project, at: 0)
-        trashedProjects.sort { ($0.deletedAt ?? .distantPast) > ($1.deletedAt ?? .distantPast) }
-        saveIndex()
         saveTrashIndex()
     }
 
-    /// 在目标文件已被原子替换成功后，提交回收站元数据并清理原项目缓存（不碰磁盘上的新文件）。
-    func commitTrashedOriginal(_ id: UUID) {
-        guard let idx = projects.firstIndex(where: { $0.id == id }) else { return }
-        var project = projects.remove(at: idx)
-        savedProjectsByFile.removeValue(forKey: project.videoFileName)
-        try? fileManager.removeItem(at: projectCacheDir(for: project))
-
-        project.deletedAt = Date()
-        trashedProjects.insert(project, at: 0)
-        trashedProjects.sort { ($0.deletedAt ?? .distantPast) > ($1.deletedAt ?? .distantPast) }
-        saveIndex()
-        saveTrashIndex()
-    }
-
-    /// 若原子替换失败，清理临时回收站备份（原文件夹中的原文件完好无损）。
     func abortTrashedOriginalBackup(_ backupURL: URL) {
         try? fileManager.removeItem(at: backupURL)
     }
 
     func moveToTrash(_ id: UUID) {
-        guard let idx = projects.firstIndex(where: { $0.id == id }) else { return }
-        ensureDirectories()
-
-        var project = projects.remove(at: idx)
-        savedProjectsByFile.removeValue(forKey: project.videoFileName)
-
-        let srcURL = videoURL(for: project)
-        let dstURL = trashedVideoURL(for: project)
-        if fileManager.fileExists(atPath: srcURL.path) {
-            if fileManager.fileExists(atPath: dstURL.path) {
-                try? fileManager.removeItem(at: dstURL)
-            }
-            try? fileManager.moveItem(at: srcURL, to: dstURL)
+        guard let project = projects.first(where: { $0.id == id }) else { return }
+        let source = videoURL(for: project)
+        if !fileManager.fileExists(atPath: source.path) {
+            // Preserve the existing ability to remove a missing entry from the list.
+            commitTrashedOriginal(project, sourceURL: source)
+            return
         }
-        try? fileManager.removeItem(at: projectCacheDir(for: project))
-
-        project.deletedAt = Date()
-        trashedProjects.insert(project, at: 0)
-        trashedProjects.sort { ($0.deletedAt ?? .distantPast) > ($1.deletedAt ?? .distantPast) }
-        saveIndex()
-        saveTrashIndex()
+        moveToTrash(sourceURL: source, projectID: id)
     }
 
     @discardableResult

@@ -275,3 +275,10 @@
 "export.error.missing_chunk" = "部分导出分片已丢失或损坏，无法安全拼接";
 "export.error.validation_failed" = "导出成品校验未通过，未替换原视频";
 "export.error.backup_failed" = "备份原视频失败，已中止替换以保护原文件";
+"export.tasks.action.relink" = "选择原目录";
+"export.error.legacy_source" = "旧任务缺少原片信息。选择原目录后将重新导出副本，保留原片。";
+"export.error.source_unavailable" = "暂时无法读取原视频，请检查原目录和访问权限。";
+"export.error.delivery_uncertain" = "保存时发生中断，请先检查成品。为避免重复覆盖，已停止此任务。";
+"export.error.save_manifest" = "无法保存任务记录，请检查可用空间。原片未替换。";
+"export.error.already_queued" = "这个视频已有导出任务，请先处理已有任务。";
+"export.warning.original_kept" = "成品已保存，原片未移入回收站。";

@@ -126,11 +126,7 @@ private struct EditorContentView: View {
                         vm: vm,
                         isLandscape: isLandscape,
                         title: vm.title,
-                        onBack: {
-                            vm.restorePortraitOrientation()
-                            vm.teardown()
-                            onClose()
-                        },
+                        onBack: { vm.returnHome(onClose: onClose) },
                         onOpenShortcuts: {
                             vm.pause()
                             showShortcutSettings = true
@@ -151,6 +147,7 @@ private struct EditorContentView: View {
                         TrackToolbarView(
                             vm: vm,
                             isLandscape: isLandscape,
+                            onCloseEditor: onClose,
                             onOpenExportTasks: {
                                 showExportTasks = true
                             }
@@ -434,7 +431,7 @@ private struct EditorContentView: View {
         case .exportVideo:
             if vm.keptCount > 0 {
                 if let folder = vm.sourceFolderURL {
-                    vm.exportKeptDirect(to: .originalFolder(folder))
+                    vm.startExport(to: .originalFolder(folder), onCloseEditor: onClose)
                 } else {
                     vm.pause()
                     vm.showBatchModal = true

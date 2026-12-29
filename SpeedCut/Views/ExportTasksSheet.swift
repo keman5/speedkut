@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// 首页顶部栏与编辑器顶部栏复用的导出任务入口按钮（带环形进度与任务角标）
 struct ExportProgressEntryButton: View {
@@ -120,6 +121,8 @@ struct ExportProgressEntryButton: View {
 struct ExportTasksSheet: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var manager: ExportManager
+    @State private var relinkID: UUID?
+    @State private var chooseFolder = false
 
     private var hasCompleted: Bool {
         manager.jobs.contains { $0.status == .completed }
@@ -235,6 +238,12 @@ struct ExportTasksSheet: View {
         .frame(minWidth: 520, minHeight: 420)
         #endif
         .preferredColorScheme(.dark)
+        .fileImporter(isPresented: $chooseFolder, allowedContentTypes: [.folder]) { result in
+            if let id = relinkID, case .success(let url) = result {
+                manager.relinkJob(id, to: url)
+            }
+            relinkID = nil
+        }
     }
 
     private var emptyState: some View {
@@ -331,7 +340,7 @@ struct ExportTasksSheet: View {
 
             // 副标题信息 + 控制按钮
             HStack(spacing: 8) {
-                if let err = job.errorMessage, job.status == .failed || (job.status == .paused && job.pauseReason == .needsReauthorization) {
+                if let err = job.errorMessage {
                     Text(err)
                         .font(.system(size: 10.5))
                         .foregroundStyle(job.status == .failed ? ClipFlowTheme.iosRed : ClipFlowTheme.iosAmber)
@@ -360,7 +369,9 @@ struct ExportTasksSheet: View {
 
                 Spacer(minLength: 4)
 
-                actionButtons(for: job)
+                if !(job.status == .running && job.deliveryState == .delivering) {
+                    actionButtons(for: job)
+                }
             }
         }
         .padding(12)
@@ -405,12 +416,20 @@ struct ExportTasksSheet: View {
                 }
 
             case .paused, .failed:
-                smallActionBtn(
-                    title: L10n.t("export.tasks.action.resume"),
-                    systemImage: "play.fill",
-                    tint: ClipFlowTheme.iosBlue
-                ) {
-                    manager.resumeJob(job.id)
+                if job.deliveryState != .delivering {
+                    let relink = job.pauseReason == .needsReauthorization
+                    smallActionBtn(
+                        title: L10n.t(relink ? "export.tasks.action.relink" : "export.tasks.action.resume"),
+                        systemImage: relink ? "folder" : "play.fill",
+                        tint: ClipFlowTheme.iosBlue
+                    ) {
+                        if relink {
+                            relinkID = job.id
+                            chooseFolder = true
+                        } else {
+                            manager.resumeJob(job.id)
+                        }
+                    }
                 }
                 smallIconBtn(systemImage: "xmark", tint: ClipFlowTheme.iosRed) {
                     withAnimation(.easeOut(duration: 0.18)) {

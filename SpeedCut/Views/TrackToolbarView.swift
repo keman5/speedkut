@@ -3,6 +3,7 @@ import SwiftUI
 struct TrackToolbarView: View {
     @ObservedObject var vm: EditorViewModel
     let isLandscape: Bool
+    let onCloseEditor: () -> Void
     var onOpenExportTasks: (() -> Void)? = nil
     @ObservedObject private var exportManager = ExportManager.shared
     #if os(macOS)
@@ -120,13 +121,13 @@ struct TrackToolbarView: View {
         return Menu {
             if let folder = vm.sourceFolderURL {
                 Button {
-                    vm.exportKeptDirect(to: .originalFolder(folder))
+                    vm.startExport(to: .originalFolder(folder), onCloseEditor: onCloseEditor)
                 } label: {
                     Label(L10n.t("export.dest.folder"), systemImage: "folder.badge.plus")
                 }
             }
             Button {
-                vm.exportKeptDirect(to: .photos)
+                vm.startExport(to: .photos, onCloseEditor: onCloseEditor)
             } label: {
                 Label(L10n.t("export.dest.photos"), systemImage: "photo.on.rectangle")
             }

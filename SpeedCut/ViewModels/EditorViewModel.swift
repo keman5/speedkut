@@ -1613,14 +1613,6 @@ final class EditorViewModel: ObservableObject {
         toast(L10n.t("toast.reset_cuts.done"))
     }
 
-    func exportKeptDirect(to destination: ExportDestination) {
-        guard keptCount > 0 else {
-            toast(L10n.t("toast.keep_at_least_one"))
-            return
-        }
-        startExport(to: destination)
-    }
-
     func executeBatchDelete() {
         let delClips = clips.filter { $0.markedDelete }
         let keptClips = clips.filter { !$0.markedDelete }
@@ -1666,36 +1658,53 @@ final class EditorViewModel: ObservableObject {
 
     // MARK: - 后台分片断点导出流程（不阻塞剪辑）
 
-    func startExport(to destination: ExportDestination) {
+    func returnHome(onClose: () -> Void) {
+        guard !isTornDown else { return }
+        restorePortraitOrientation()
+        teardown()
+        onClose()
+    }
+
+    func startExport(to destination: ExportDestination, manager: ExportManager? = nil, onCloseEditor: () -> Void) {
+        guard !isTornDown else { return }
         let kept = clips.filter { !$0.markedDelete }
         guard !kept.isEmpty else {
             toast(L10n.t("toast.keep_at_least_one"))
             return
         }
 
-        flushPersist()
-        ExportManager.shared.enqueue(
+        let manager = manager ?? .shared
+        let previous = manager.jobs.map(\.id)
+        guard let queued = manager.enqueue(
             project: project,
             sourceURL: videoURL,
             keptClips: kept,
             destination: destination,
             deleteOriginalAfterExport: deleteOriginalAfterExport
-        )
+        ) else {
+            haptics.notifyWarning()
+            toast(L10n.t("export.error.source_unavailable"))
+            return
+        }
+        if previous.contains(queued.id) {
+            haptics.notifyWarning()
+            toast(L10n.t("export.error.already_queued"))
+            return
+        }
         showBatchModal = false
         haptics.notifySuccess()
-        toast(L10n.t("export.toast.queued"))
+        // The queue owns the job. The same exit as Back persists edits and releases playback.
+        returnHome(onClose: onCloseEditor)
     }
 
-    func finishExportAndClose(onCloseEditor: (() -> Void)? = nil) {
+    func finishExportAndClose(onCloseEditor: () -> Void) {
         exportTask?.cancel()
         let wasError = exportError != nil
         let deletedOriginal = didDeleteOriginalOnExport
         isExporting = false
         showBatchModal = false
         if !wasError && deletedOriginal {
-            restorePortraitOrientation()
-            teardown()
-            onCloseEditor?()
+            returnHome(onClose: onCloseEditor)
         } else if !wasError {
             toast(L10n.t(lastExportedToFolder ? "export.toast.done_folder" : "export.toast.done"))
         }
