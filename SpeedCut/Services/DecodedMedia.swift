@@ -24,6 +24,9 @@ extension AVURLAsset {
 
 /// Each consumer has its own demuxer so waveform scanning cannot move the preview or export cursor.
 final class VideoDecoder {
+    static let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
+    static let displayP3 = CGColorSpace(name: CGColorSpace.displayP3)!
+    var colorSpace: CGColorSpace { info.isDisplayP3 ? Self.displayP3 : Self.sRGB }
     let info: SCMediaInfo
     private let handle: OpaquePointer
 
@@ -91,7 +94,7 @@ final class VideoDecoder {
         let height = max(1, Int(CGFloat(info.height) * scale))
         let flags = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
         guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
-                                      bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: flags),
+                                      bytesPerRow: 0, space: colorSpace, bitmapInfo: flags),
               let bytes = context.data,
               read(at: seconds, into: bytes, width: width, height: height, stride: context.bytesPerRow, fast: fast),
               let raw = context.makeImage()
@@ -113,7 +116,7 @@ final class VideoDecoder {
             height: dstH,
             bitsPerComponent: 8,
             bytesPerRow: 0,
-            space: CGColorSpaceCreateDeviceRGB(),
+            space: image.colorSpace ?? Self.sRGB,
             bitmapInfo: flags
         ) else { return image }
         switch deg {

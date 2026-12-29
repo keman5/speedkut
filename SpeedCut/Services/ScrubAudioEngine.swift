@@ -5,6 +5,18 @@ import Foundation
 // MARK: - mmap 只读 / 流式可写 Float32 PCM 文件映射（10 分钟单声道 48kHz ≈ 115MB 虚拟映射，极低常驻内存）
 
 final class MappedPCMFile: @unchecked Sendable {
+    private static let publicationLock = NSLock()
+
+    func publishReady(at url: URL, fingerprint: String) {
+        Self.publicationLock.lock()
+        defer { Self.publicationLock.unlock() }
+        var mapped = stat()
+        var current = stat()
+        guard fstat(fd, &mapped) == 0, lstat(fileURL.path, &current) == 0,
+              mapped.st_dev == current.st_dev, mapped.st_ino == current.st_ino else { return }
+        try? Data(fingerprint.utf8).write(to: url, options: .atomic)
+    }
+
     private let fd: Int32
     private let mappedPtr: UnsafeMutableRawPointer
     private let byteLength: Int
@@ -26,7 +38,7 @@ final class MappedPCMFile: @unchecked Sendable {
         let byteLen = Int(st.st_size)
         let floatSize = MemoryLayout<Float>.size
         let sampleCount = byteLen / floatSize
-        guard sampleCount >= 2 else {
+        guard sampleCount >= 2, sampleCount <= Int.max / MemoryLayout<Float>.size else {
             close(fd)
             return nil
         }
@@ -49,16 +61,18 @@ final class MappedPCMFile: @unchecked Sendable {
 
     /// 创建可实时边解边写的共享内存映射 PCM 文件（先清理旧 `.ready` 标记，`ftruncate` 保证未写区域为零静音）
     init?(createAt url: URL, sampleCount: Int, readyMarkerURL: URL? = nil) {
-        guard sampleCount >= 2 else { return nil }
+        guard sampleCount >= 2, sampleCount <= Int.max / MemoryLayout<Float>.size else { return nil }
         let fm = FileManager.default
         try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
 
-        if let readyMarkerURL {
-            try? fm.removeItem(at: readyMarkerURL)
-        }
+        Self.publicationLock.lock()
+        defer { Self.publicationLock.unlock() }
+        if let readyMarkerURL, unlink(readyMarkerURL.path) != 0 && errno != ENOENT { return nil }
 
         let path = url.path
-        let fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0o644)
+        // A cancelled decoder can still hold the old mapping. Never truncate its inode.
+        guard unlink(path) == 0 || errno == ENOENT else { return nil }
+        let fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0o644)
         guard fd >= 0 else { return nil }
 
         let floatSize = MemoryLayout<Float>.size
@@ -415,7 +429,8 @@ final class ScrubAudioEngine {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, !self.isTornDown, self.isReady else { return }
+                guard let self, !self.isTornDown, self.isReady || self.previewNode != nil else { return }
+                self.detachPreview()
                 self.engineNeedsReconnect = true
                 self.refreshCachedLatency()
                 self.ensureRunning()
@@ -610,7 +625,8 @@ final class ScrubAudioEngine {
                     self.engine.connect(node, to: self.engine.mainMixerNode, format: buffer.format)
                     self.previewNode = node
                 }
-                guard let node = self.previewNode,
+                guard let node = self.previewNode, node.engine === self.engine,
+                      !self.engine.outputConnectionPoints(for: node, outputBus: 0).isEmpty,
                       self.engine.isRunning || self.startAudioSessionAndEngine() else { return }
                 if !node.isPlaying { node.play() }
                 self.previewStart = (max(0, target - 0.030), CACurrentMediaTime(),
@@ -621,6 +637,7 @@ final class ScrubAudioEngine {
     }
 
     private func cancelPreview() {
+        if previewNode?.isPlaying == true { previewNode?.stop() }
         previewStart = nil
         pendingPreview = nil
         previewTask?.cancel()
@@ -703,6 +720,7 @@ final class ScrubAudioEngine {
     private func ensureRunning() {
         guard !isTornDown, isReady, let node = sourceNode else { return }
         if engineNeedsReconnect {
+            detachPreview()
             guard let format = AVAudioFormat(standardFormatWithSampleRate: Self.sampleRate, channels: 1) else {
                 isReady = false
                 return
@@ -746,13 +764,16 @@ final class ScrubAudioEngine {
         }
     }
 
-    private func stopEngineAndDetachNode() {
+    private func detachPreview() {
         cancelPreview()
         if let previewNode {
-            previewNode.stop()
             engine.detach(previewNode)
             self.previewNode = nil
         }
+    }
+
+    private func stopEngineAndDetachNode() {
+        detachPreview()
         if let state = renderState {
             SCAtomicStoreU64(&state.shared.pointee.mode, ScrubAudioRenderState.modePaused)
         }

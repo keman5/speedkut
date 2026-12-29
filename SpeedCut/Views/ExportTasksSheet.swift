@@ -240,7 +240,7 @@ struct ExportTasksSheet: View {
         .preferredColorScheme(.dark)
         .fileImporter(isPresented: $chooseFolder, allowedContentTypes: [.folder]) { result in
             if let id = relinkID, case .success(let url) = result {
-                manager.relinkJob(id, to: url)
+                Task { await manager.relinkJob(id, to: url) }
             }
             relinkID = nil
         }
@@ -482,6 +482,7 @@ struct ExportTasksSheet: View {
                 .clipShape(Circle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(L10n.t(systemImage == "trash" ? "common.delete" : "common.cancel"))
     }
 
     private func statusColor(for status: ExportJobStatus) -> Color {

@@ -72,3 +72,17 @@ final class SettingsSyncTests: XCTestCase {
         XCTAssertEqual(cloud.writes, 1)
     }
 }
+
+extension SettingsSyncTests {
+    func testShortcutValidationIncludesImplicitDefaults() throws {
+        func accepted(_ keys: [String: String]) throws -> Bool {
+            let data = try JSONEncoder().encode(keys.mapValues { ShortcutKey(code: $0) })
+            return PreferenceKey.shortcuts.validated(data) != nil
+        }
+        for code in ["", "\n", "Z", "play", "z", "tab"] {
+            XCTAssertFalse(try accepted(["cut": code]))
+        }
+        XCTAssertFalse(try accepted(["cut": "s", "undo": "s"]))
+        XCTAssertTrue(try accepted(["cut": "z", "undo": "x"]))
+    }
+}

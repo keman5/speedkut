@@ -414,3 +414,28 @@ final class TimelineAndPlaybackTests: XCTestCase {
         }
     }
 }
+
+extension TimelineAndPlaybackTests {
+    func testFailedRangeKeepsAnchorAndEditEndsPlaybackAndTrim() throws {
+        let vm = try makeViewModel(clips: [])
+        defer {
+            vm.teardown()
+            try? FileManager.default.removeItem(at: vm.videoURL.deletingLastPathComponent())
+        }
+        vm.currentTime = 0.05
+        vm.toggleRangeMark()
+        vm.currentTime = 1
+        vm.toggleRangeMark()
+        XCTAssertEqual(vm.markRangeAnchor, 0.05)
+        vm.cancelRangeMark()
+        vm.isPlaying = true
+        vm.splitAtPlayhead()
+        XCTAssertFalse(vm.isPlaying)
+        vm.beginTrimBoundary()
+        vm.toggleTimelineFit()
+        XCTAssertFalse(vm.isTrimmingBoundary)
+        vm.isPlaying = true
+        vm.mergeAdjacentClips(at: 0)
+        XCTAssertFalse(vm.isPlaying)
+    }
+}

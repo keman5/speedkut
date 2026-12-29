@@ -143,7 +143,7 @@ private struct EditorContentView: View {
 
                     // 底部 100% 全宽一体化轨道（操作条位于最底部，方便单手大拇指操作）
                     VStack(spacing: 0) {
-                        TimelineTrackView(vm: vm, clock: vm.clock)
+                        TimelineTrackView(vm: vm, clock: vm.clock, blocked: vm.showBatchModal || showExportTasks || showShortcutSettings)
                         TrackToolbarView(
                             vm: vm,
                             isLandscape: isLandscape,
@@ -315,10 +315,11 @@ private struct EditorContentView: View {
             return false
         }
 
+        guard !vm.showBatchModal, !showExportTasks, !showShortcutSettings else { return false }
         // 保留 ⌘Z / ⇧⌘Z 桌面撤销重做习惯
         let mods = key.modifierFlags.intersection([.command, .shift, .alternate, .control])
         if mods == [.shift], key.keyCode == .keyboardDeleteOrBackspace || key.keyCode == .keyboardDeleteForward {
-            if !vm.showBatchModal && !showExportTasks { vm.deleteImmediately() }
+            vm.deleteImmediately()
             return true
         }
         if mods == [.command], key.keyCode == .keyboardZ {
@@ -356,14 +357,15 @@ private struct EditorContentView: View {
             return false
         }
 
+        guard !vm.showBatchModal, !showExportTasks, !showShortcutSettings else { return false }
         // 保留 ⌘Z / ⇧⌘Z 桌面撤销重做习惯（兼容中文输入法物理 keyCode == 6）
         let mods = event.modifierFlags.intersection([.command, .shift, .option, .control])
         if mods == [.command], event.keyCode == 29 {
-            if !event.isARepeat && !vm.showBatchModal && !showExportTasks { vm.toggleTimelineFit() }
+            if !event.isARepeat { vm.toggleTimelineFit() }
             return true
         }
         if mods == [.shift], event.keyCode == 51 || event.keyCode == 117 {
-            if !event.isARepeat && !vm.showBatchModal && !showExportTasks { vm.deleteImmediately() }
+            if !event.isARepeat { vm.deleteImmediately() }
             return true
         }
         let isZKey = event.keyCode == 6 || event.charactersIgnoringModifiers?.lowercased() == "z"
@@ -437,7 +439,7 @@ private struct EditorContentView: View {
         case .exportVideo:
             if vm.keptCount > 0 {
                 if let folder = vm.sourceFolderURL {
-                    vm.startExport(to: .originalFolder(folder), onCloseEditor: onClose)
+                    Task { await vm.startExport(to: .originalFolder(folder), onCloseEditor: onClose) }
                 } else {
                     vm.pause()
                     vm.showBatchModal = true

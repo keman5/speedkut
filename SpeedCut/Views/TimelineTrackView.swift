@@ -21,7 +21,7 @@ enum TimelineWaveform {
         guard limit > visible.minX else { return path }
         var x = clipX + floor((visible.minX - clipX) / step) * step
         var points: [CGPoint] = []
-        points.reserveCapacity(Int(visible.width / step) + 2)
+        points.reserveCapacity(Int((limit - visible.minX) / step) + 2)
         while x < limit {
             let right = min(x + step, limit)
             let first = max(0, Int(floor(origin + (x - clipX) * binsPerPoint)))
@@ -99,7 +99,11 @@ struct TimelineTrackView: View {
     @ObservedObject var clock: PlayheadClock
     @ObservedObject private var preview: WaveformPreview
 
-    init(vm: EditorViewModel, clock: PlayheadClock) {
+    let blocked: Bool
+    @GestureState private var draggingBoundary = false
+
+    init(vm: EditorViewModel, clock: PlayheadClock, blocked: Bool = false) {
+        self.blocked = blocked
         self.vm = vm
         self.clock = clock
         self.preview = vm.wavePreview
@@ -193,32 +197,34 @@ struct TimelineTrackView: View {
                     isHoveringTrack = hovering
                     updateTrackCursor()
                 }
-                .overlay(
-                    MacTrackScrollMonitor(
-                        onScroll: { deltaX, deltaY, isZoom in
-                            if isZoom {
-                                vm.pause()
-                                vm.cancelInertia()
-                                let factor = exp(deltaY * 0.015)
-                                vm.setZoom(vm.zoom * factor, showHud: true)
-                            } else {
-                                let rawDelta = abs(deltaX) > abs(deltaY) ? deltaX : -deltaY
-                                guard abs(rawDelta) > 0.1 else { return }
-                                vm.scrubStep(
-                                    deltaDx: rawDelta,
-                                    dt: 1.0 / 60.0,
-                                    fingerPtsPerSec: rawDelta * 60.0,
-                                    trackW: max(1, Double(trackW)),
-                                    total: total
-                                )
+                .overlay {
+                    if !blocked {
+                        MacTrackScrollMonitor(
+                            onScroll: { deltaX, deltaY, isZoom in
+                                if isZoom {
+                                    vm.pause()
+                                    vm.cancelInertia()
+                                    let factor = exp(deltaY * 0.015)
+                                    vm.setZoom(vm.zoom * factor, showHud: true)
+                                } else {
+                                    let rawDelta = abs(deltaX) > abs(deltaY) ? deltaX : -deltaY
+                                    guard abs(rawDelta) > 0.1 else { return }
+                                    vm.scrubStep(
+                                        deltaDx: rawDelta,
+                                        dt: 1.0 / 60.0,
+                                        fingerPtsPerSec: rawDelta * 60.0,
+                                        trackW: max(1, Double(trackW)),
+                                        total: total
+                                    )
+                                }
+                            },
+                            onScrollEnded: {
+                                vm.brakeAndSettle()
                             }
-                        },
-                        onScrollEnded: {
-                            vm.brakeAndSettle()
-                        }
-                    )
-                    .allowsHitTesting(false)
-                )
+                        )
+                        .allowsHitTesting(false)
+                    }
+                }
                 #endif
 
                 // In overview, handles can overlap entire short clips. Keep
@@ -297,6 +303,16 @@ struct TimelineTrackView: View {
                 }
             }
             .clipped()
+            .onChange(of: draggingBoundary) { _, dragging in
+                if !dragging { finishTrim() }
+            }
+            .onChange(of: vm.isTrimmingBoundary) { _, active in
+                if !active { activeBoundaryIndex = nil }
+            }
+            .onChange(of: blocked) { _, open in
+                if open { finishTrim() }
+            }
+            .onDisappear { finishTrim() }
             .task(id: loadingWave) {
                 // Avoid flashing a spinner over the playhead for fast segment reads.
                 showWaveProgress = false
@@ -680,6 +696,11 @@ struct TimelineTrackView: View {
         }
     }
 
+    private func finishTrim() {
+        activeBoundaryIndex = nil
+        vm.endTrimBoundary()
+    }
+
     private func splitHandle(index: Int, trackW: Double, total: Double, trackH: CGFloat) -> some View {
         let isDragging = activeBoundaryIndex == index
 
@@ -725,7 +746,10 @@ struct TimelineTrackView: View {
         #endif
         .highPriorityGesture(
             DragGesture(minimumDistance: 2, coordinateSpace: .global)
+                .updating($draggingBoundary) { _, active, _ in active = true }
                 .onChanged { value in
+                    guard !blocked, !isPinching, !vm.fitsTimeline, index >= 0, index < vm.clips.count - 1,
+                          trackW > 0 else { finishTrim(); return }
                     if activeBoundaryIndex != index {
                         vm.pause()
                         vm.cancelInertia()
@@ -737,8 +761,7 @@ struct TimelineTrackView: View {
                     vm.trimBoundary(at: index, to: boundaryStartSrc + deltaSec)
                 }
                 .onEnded { _ in
-                    activeBoundaryIndex = nil
-                    vm.endTrimBoundary()
+                    finishTrim()
                     vm.toast(L10n.t("timeline.toast.trimmed"))
                 }
         )
@@ -888,7 +911,7 @@ struct TimelineTrackView: View {
                 .shadow(color: .black.opacity(0.55), radius: 6, x: isLeft ? 2 : -2, y: 1)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(isLeft ? "跳到待删区域开始位置" : "跳到待删区域结束位置")
+        .accessibilityLabel(L10n.t(isLeft ? "timeline.jump.start" : "timeline.jump.end"))
     }
 
     private func handleTrackTouchDown(now: CFAbsoluteTime, initialDx: CGFloat = 0) {

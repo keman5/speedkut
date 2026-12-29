@@ -17,6 +17,7 @@ IFS=. read -r major minor patch <<< "$version"
 version="$major.$minor.$((patch + 1))"
 number=$((number + 1))
 
+if command -v go >/dev/null; then go clean -cache; fi
 rm -rf "$build_dir"
 mkdir -p "$build_dir"
 bash "$root/scripts/codecs/build.sh" macosx "$(uname -m)"
@@ -43,6 +44,20 @@ xcodebuild -quiet -exportArchive -allowProvisioningUpdates \
   -exportPath "$build_dir/Export" -exportOptionsPlist "$options"
 
 codesign --verify --deep --strict "$app"
+# Verify both the signed KVS identifier and the profile authorizing it before replacement.
+codesign -d --entitlements :- "$app" > "$build_dir/signed.plist" 2>/dev/null
+security cms -D -i "$app/Contents/embedded.provisionprofile" > "$build_dir/profile.plist"
+python3 - "$build_dir" <<'PYTHON'
+import pathlib, plistlib, sys
+root = pathlib.Path(sys.argv[1])
+signed = plistlib.loads((root / "signed.plist").read_bytes())
+profile = plistlib.loads((root / "profile.plist").read_bytes())
+key = "com.apple.developer.ubiquity-kvstore-identifier"
+prefix = profile["ApplicationIdentifierPrefix"][0] + "."
+expected = prefix + "com.speedcut.clipflow"
+if signed.get(key) != expected or profile["Entitlements"].get(key) not in (expected, prefix + "*"):
+    sys.exit("iCloud KVS entitlement or provisioning profile mismatch")
+PYTHON
 built_plist="$app/Contents/Info.plist"
 [[ "$(plutil -extract CFBundleIdentifier raw "$built_plist")" == com.speedcut.clipflow.mac ]]
 [[ "$(plutil -extract CFBundleShortVersionString raw "$built_plist")" == "$version" ]]

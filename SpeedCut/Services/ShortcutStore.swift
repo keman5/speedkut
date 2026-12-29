@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 #if os(macOS)
 import AppKit
 #elseif os(iOS)
@@ -86,6 +87,12 @@ struct ShortcutKey: Codable, Equatable, Hashable {
     static let returnKey = ShortcutKey(code: "return")
     static let deleteKey = ShortcutKey(code: "delete")
     static let tabKey = ShortcutKey(code: "tab")
+
+    var isValidBinding: Bool {
+        if [Self.space, .leftArrow, .rightArrow, .upArrow, .downArrow, .returnKey, .deleteKey, .tabKey].contains(self) { return true }
+        guard code.utf8.count == 1, let byte = code.utf8.first else { return false }
+        return (33...126).contains(byte) && !(65...90).contains(byte)
+    }
 
     var displayLabel: String {
         switch code {
@@ -219,8 +226,13 @@ final class ShortcutStore: ObservableObject {
 
     @Published private(set) var bindings: [ShortcutAction: ShortcutKey] = [:]
 
+    private var preferenceObserver: AnyCancellable?
+
     private init() {
         load()
+        preferenceObserver = SettingsSync.shared.applied.sink { [weak self] keys in
+            if keys.contains(.shortcuts) { self?.load() }
+        }
     }
 
     func key(for action: ShortcutAction) -> ShortcutKey {
@@ -240,6 +252,7 @@ final class ShortcutStore: ObservableObject {
     /// 返回被互换的冲突操作（若有）。
     @discardableResult
     func setKey(_ newKey: ShortcutKey, for action: ShortcutAction) -> ShortcutAction? {
+        guard newKey.isValidBinding else { return nil }
         let oldKey = key(for: action)
         if oldKey == newKey {
             return nil
@@ -287,7 +300,9 @@ final class ShortcutStore: ObservableObject {
         for (action, key) in bindings {
             rawMap[action.rawValue] = key
         }
-        if let data = try? JSONEncoder().encode(rawMap) {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        if let data = try? encoder.encode(rawMap) {
             UserDefaults.standard.set(data, forKey: Self.storageKey)
         }
     }

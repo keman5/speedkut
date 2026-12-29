@@ -108,13 +108,6 @@ struct RootTabView: View {
             ExportManager.shared.attachStore(store)
         }
         .onReceive(SettingsSync.shared.applied) { keys in
-            if keys.contains(.language),
-               let raw = UserDefaults.standard.string(forKey: PreferenceKey.language.rawValue),
-               let language = AppLanguage(rawValue: raw) {
-                languageManager.language = language
-            }
-            if keys.contains(.shortcuts) { ShortcutStore.shared.load() }
-            if keys.contains(.keepAwake) { ExportManager.shared.syncRuntimeState() }
             if !keys.isDisjoint(with: [.sortField, .sortAscending]) {
                 store.sortOrder = ProjectStore.savedSortOrder()
             }

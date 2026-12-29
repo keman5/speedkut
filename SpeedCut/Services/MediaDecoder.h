@@ -39,6 +39,7 @@ typedef struct {
     int rotation;     // Display rotation in degrees: 0, 90, 180, or 270
     bool isHD;        // True if display dimensions are HD (>= 1280 or >= 720)
     bool isPQ, isHLG;
+    bool uses709Matrix, isDisplayP3, isSRGB, has709Primaries;
     bool isFullRange; // True if source pixel range is JPEG/full
 } SCMediaInfo;
 

@@ -299,3 +299,5 @@
 "list.index.locked" = "项目索引和恢复文件都无法读取，已暂停编辑以保护记录。";
 
 "list.index.write_failed" = "编辑记录保存失败，请检查存储空间和文件权限。";
+"timeline.jump.start" = "跳到待删区域开始位置";
+"timeline.jump.end" = "跳到待删区域结束位置";

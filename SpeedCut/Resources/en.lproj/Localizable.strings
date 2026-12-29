@@ -299,3 +299,5 @@
 "list.index.locked" = "Neither the index nor the recovery file could be read. Editing is paused to protect existing records.";
 
 "list.index.write_failed" = "Could not save edits. Check storage and file permissions.";
+"timeline.jump.start" = "Jump to start of marked range";
+"timeline.jump.end" = "Jump to end of marked range";

@@ -82,6 +82,7 @@ struct ExportTimeline: Sendable {
     struct RenderPart {
         let range: CMTimeRange
         let copy: Bool
+        var targetStart: CMTime = .zero
     }
 
     /// MP4 can round a re-encoded edge down when writing its track timebase.
@@ -112,15 +113,24 @@ struct ExportTimeline: Sendable {
                 let point = cursor.presentationTimeStamp - offset
                 let distance = (point - time).seconds * Double(direction)
                 if cursor.currentSampleSyncInfo.sampleIsFullSync.boolValue,
-                   distance == 0 || distance >= 0.05 { return point }
+                   distance == 0 || distance >= 0.1 { return point }
                 if Task.isCancelled || cursor.stepInPresentationOrder(byCount: direction) == 0 { break }
             }
             return nil
         }
         var parts = [RenderPart]()
+        var cursor = CMTime.zero
         for clip in clips {
-            let range = range(start: clip.srcStart, duration: clip.duration)
-            guard range.start >= bounds.start, range.end <= bounds.end, !Task.isCancelled else { return nil }
+            let selection = range(start: clip.srcStart, duration: clip.duration)
+            let range = CMTimeRangeGetIntersection(selection, otherRange: bounds)
+            guard range.duration > .zero, !Task.isCancelled else { return nil }
+            let first = parts.count
+            defer {
+                for index in first..<parts.count {
+                    parts[index].targetStart = cursor + (parts[index].range.start - selection.start)
+                }
+                cursor = cursor + selection.duration
+            }
             guard let start = inward(range.start, direction: 1),
                   let end = inward(range.end, direction: -1), end > start else {
                 // Leave long unseekable spans to the resumable checkpoint path.
@@ -147,7 +157,7 @@ struct ExportTimeline: Sendable {
     // Check decoded pictures as well as container metadata. Before replacing a
     // source, compare low-resolution luminance at corresponding source/output times.
     func validatePictures(_ url: URL, comparing source: AVAsset?, decodedSource: URL? = nil,
-                          clips: [ClipSegment]) async throws {
+                          clips: [ClipSegment], session: ActiveExportSessionBox? = nil) async throws {
         guard !video.isEmpty else { throw Self.invalid }
         func generator(_ asset: AVAsset) -> AVAssetImageGenerator {
             let g = AVAssetImageGenerator(asset: asset)
@@ -174,6 +184,7 @@ struct ExportTimeline: Sendable {
         let count = min(24, positions.count)
         for i in 0..<count {
             try Task.checkCancellation()
+            if session?.isCancelled == true { throw MediaEngineError.exportCancelled }
             let seconds = positions[i * (positions.count - 1) / max(1, count - 1)]
             let time = CMTime(seconds: seconds, preferredTimescale: 60_000)
             let picture = try await output.image(at: time).image

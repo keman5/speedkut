@@ -410,7 +410,7 @@ actor MediaEngine {
     }
 
     nonisolated static func proxyURL(in cacheDir: URL, fingerprint: String) -> URL {
-        cacheDir.appendingPathComponent("proxy_\(fingerprint)_720p_allintra.mp4")
+        cacheDir.appendingPathComponent("proxy_\(fingerprint)_720p_allintra_v2.mp4")
     }
 
     nonisolated static func loadCachedPCMAndWaveform(
@@ -512,7 +512,7 @@ actor MediaEngine {
             }
 
             if ok && !Task.isCancelled {
-                try? Data(fingerprint.utf8).write(to: readyMarkerURL, options: [.atomic])
+                context.mapped.publishReady(at: readyMarkerURL, fingerprint: fingerprint)
                 return true
             }
             return false
@@ -632,6 +632,7 @@ actor MediaEngine {
         let publishStep = 24_000 // ~0.5s
         var writtenSamples = 0
         var lastPublished = 0
+        defer { if reader.status == .reading { reader.cancelReading() } }
         var scratchBytes = [UInt8]()
 
         while reader.status == .reading {
@@ -653,15 +654,14 @@ actor MediaEngine {
             var srcByteOffset = 0
             var validIncoming = incomingCount
             let ptsSec = pts.seconds
-            if ptsSec.isFinite && ptsSec < 0 {
-                let startSample = Int((ptsSec * targetSR).rounded())
+            guard let startSample = Int(exactly: (ptsSec * targetSR).rounded()) else { return (false, []) }
+            if ptsSec < 0 {
                 let endSample = startSample + incomingCount
                 if endSample <= 0 { continue }
                 let skip = -startSample
                 srcByteOffset = skip * MemoryLayout<Float>.size
                 validIncoming = incomingCount - skip
             } else if ptsSec.isFinite && ptsSec > 0 {
-                let startSample = Int((ptsSec * targetSR).rounded())
                 if startSample > writtenSamples + 240 {
                     let gap = min(maxGapSamples, startSample - writtenSamples)
                     writtenSamples = min(maxSamples, writtenSamples + gap)
@@ -704,6 +704,7 @@ actor MediaEngine {
             }
 
             writtenSamples += sampleCount
+            if writtenSamples == maxSamples { break }
             if (writtenSamples - lastPublished) >= publishStep {
                 context.updateValidSampleCount(writtenSamples)
                 lastPublished = writtenSamples
@@ -718,14 +719,14 @@ actor MediaEngine {
             context.updateValidSampleCount(writtenSamples)
         }
 
-        guard reader.status == .completed, writtenSamples >= 2 else {
+        guard reader.status == .completed || writtenSamples == maxSamples, writtenSamples >= 2 else {
             // Never rewrite a buffer already published to the playback thread.
             return writtenSamples == 0 ? await decodedFallback() : (false, [])
         }
         guard let normalized = fullWaveform(context: context, duration: duration,
                                             bins: safeBins, cacheFile: waveFile) else { return (false, []) }
         if let readyMarkerURL {
-            try? Data(fingerprint.utf8).write(to: readyMarkerURL, options: [.atomic])
+            context.mapped.publishReady(at: readyMarkerURL, fingerprint: fingerprint)
         }
         return (true, normalized)
     }
@@ -870,7 +871,7 @@ actor MediaEngine {
             if cancelled { break }
             guard let sb = readerOutput.copyNextSampleBuffer() else { break }
             let pts = CMSampleBufferGetPresentationTimeStamp(sb)
-            guard pts.isNumeric, let pb = CMSampleBufferGetImageBuffer(sb) else { continue }
+            guard pts.isNumeric, let pb = CMSampleBufferGetImageBuffer(sb) else { cancelled = true; break }
             if !adaptor.append(pb, withPresentationTime: pts) {
                 cancelled = true
                 break
@@ -878,7 +879,7 @@ actor MediaEngine {
             frameCount += 1
         }
 
-        if cancelled || frameCount == 0 {
+        if cancelled || reader.status != .completed || frameCount == 0 {
             reader.cancelReading()
             writer.cancelWriting()
             return false
@@ -961,7 +962,7 @@ actor MediaEngine {
             } else {
                 CVPixelBufferCreate(nil, targetW, targetH, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, nil, &maybePB)
             }
-            guard let pb = maybePB else { continue }
+            guard let pb = maybePB else { cancelled = true; break }
 
             let sec = Double(idx) / fps
             CVPixelBufferLockBaseAddress(pb, [])
@@ -984,7 +985,7 @@ actor MediaEngine {
             }
             CVPixelBufferUnlockBaseAddress(pb, [])
 
-            if !ok { break }
+            if !ok { cancelled = true; break }
             let pts = CMTime(seconds: sec, preferredTimescale: 600)
             if !adaptor.append(pb, withPresentationTime: pts) {
                 cancelled = true
@@ -1374,6 +1375,7 @@ actor MediaEngine {
         var cursor = CMTime.zero
         for (index, part) in parts.enumerated() {
             guard !sessionBox.isCancelled, !Task.isCancelled else { throw MediaEngineError.exportCancelled }
+            cursor = part.targetStart
             let range = part.range
             if part.copy {
                 try video.insertTimeRange(range, of: track, at: cursor)
@@ -1399,7 +1401,6 @@ actor MediaEngine {
                 }
                 completed += 1
             }
-            cursor = cursor + range.duration
         }
         if let sound = try await asset.loadTracks(withMediaType: .audio).first {
             guard let audio = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
@@ -1688,11 +1689,12 @@ actor MediaEngine {
         sessionBox: ActiveExportSessionBox,
         decodedSource: Bool = false,
         batchCachePrefix: String? = nil,
+        plannedDurations: [CMTime]? = nil,
         stageProgressHandler: (@Sendable (Int, Int, Double) -> Void)? = nil,
         progressHandler: @escaping @Sendable (Double) -> Void
     ) async throws -> (outputURL: URL, usedPassthrough: Bool) {
         _ = decodedSource
-        guard !chunkURLs.isEmpty else {
+        guard !chunkURLs.isEmpty, plannedDurations == nil || plannedDurations?.count == chunkURLs.count else {
             throw MediaEngineError.noKeptClips
         }
         if sessionBox.isCancelled || Task.isCancelled {
@@ -1727,7 +1729,7 @@ actor MediaEngine {
         let maxBatchSize = stitchBatchSize
         if chunkURLs.count <= maxBatchSize {
             let res = try await stitchBatchWithComposition(
-                chunkURLs: chunkURLs,
+                chunkURLs: chunkURLs, durations: plannedDurations,
                 outputURL: outputURL,
                 sessionBox: sessionBox
             ) { p in
@@ -1761,7 +1763,9 @@ actor MediaEngine {
         let safeTotalWork = Double(max(1, totalBytes))
         let plannedTotalBatches = totalBatches
 
-        var currentLevel = zip(chunkURLs, inputs).map { (url: $0, weight: $1.size, stamp: $1) }
+        var currentLevel = inputs.enumerated().map { index, stamp in
+            (url: chunkURLs[index], weight: stamp.size, stamp: stamp, duration: plannedDurations?[index] ?? CMTime.zero)
+        }
         var tempBatches: [URL] = []
         defer {
             if batchCachePrefix == nil {
@@ -1777,7 +1781,7 @@ actor MediaEngine {
         var allPassthrough = true
 
         while currentLevel.count > maxBatchSize {
-            var nextLevel: [(url: URL, weight: Int, stamp: ExportFileStamp)] = []
+            var nextLevel: [(url: URL, weight: Int, stamp: ExportFileStamp, duration: CMTime)] = []
             var start = 0
             var batchIndex = 0
             while start < currentLevel.count {
@@ -1816,7 +1820,7 @@ actor MediaEngine {
                 } else {
                     let batchOut = base.appendingPathExtension("mp4")
                     let batchResult = try await stitchBatchWithComposition(
-                        chunkURLs: slice.map(\.url),
+                        chunkURLs: slice.map(\.url), durations: plannedDurations == nil ? nil : slice.map(\.duration),
                         outputURL: batchOut,
                         sessionBox: sessionBox
                     ) { p in
@@ -1844,7 +1848,7 @@ actor MediaEngine {
                 stageProgressHandler?(batchNumber, totalBatches, doneProg)
                 progressHandler(doneProg)
 
-                nextLevel.append((actualBatchOut, sliceWeight, outputStamp))
+                nextLevel.append((actualBatchOut, sliceWeight, outputStamp, slice.reduce(CMTime.zero) { $0 + $1.duration }))
                 batchIndex += 1
                 start = end
             }
@@ -1857,7 +1861,7 @@ actor MediaEngine {
         let spanProg = finalWeight / safeTotalWork
         let finalBatchNumber = totalBatches
         let finalResult = try await stitchBatchWithComposition(
-            chunkURLs: currentLevel.map(\.url),
+            chunkURLs: currentLevel.map(\.url), durations: plannedDurations == nil ? nil : currentLevel.map(\.duration),
             outputURL: outputURL,
             sessionBox: sessionBox
         ) { p in
@@ -1873,7 +1877,7 @@ actor MediaEngine {
 
     @discardableResult
     nonisolated private static func stitchBatchWithComposition(
-        chunkURLs: [URL],
+        chunkURLs: [URL], durations: [CMTime]?,
         outputURL: URL,
         sessionBox: ActiveExportSessionBox,
         progressHandler: @escaping @Sendable (Double) -> Void
@@ -1888,7 +1892,7 @@ actor MediaEngine {
         var hasVideo = false
         var hasAudio = false
 
-        for url in chunkURLs {
+        for (index, url) in chunkURLs.enumerated() {
             if sessionBox.isCancelled || Task.isCancelled {
                 throw MediaEngineError.exportCancelled
             }
@@ -1899,7 +1903,11 @@ actor MediaEngine {
                 throw MediaEngineError.exportFailed(L10n.t("export.error.missing_chunk"))
             }
 
-            let chunkDur = try await asset.load(.duration)
+            // Advance on the edit clock, not AAC padding. Preserve real audio tails in the plan.
+            let chunkDur: CMTime
+            if let durations { chunkDur = durations[index] }
+            else if index + 1 < chunkURLs.count, let vTrack { chunkDur = try await vTrack.load(.timeRange).end }
+            else { chunkDur = try await asset.load(.duration) }
             guard chunkDur.seconds > 0.01 else {
                 throw MediaEngineError.exportFailed(L10n.t("export.error.missing_chunk"))
             }

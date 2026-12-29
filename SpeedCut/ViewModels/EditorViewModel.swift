@@ -1,6 +1,7 @@
 import AVFoundation
 import QuartzCore
 import SwiftUI
+import Combine
 #if os(iOS)
 import UIKit
 #elseif os(macOS)
@@ -130,7 +131,7 @@ final class EditorViewModel: ObservableObject {
             }
         }
     }
-    @Published private var isTrimmingBoundary = false
+    @Published private(set) var isTrimmingBoundary = false
     // A single selection can span several discontinuous source intervals.
     @Published private(set) var selectedDeleteIDs: Set<String> = []
 
@@ -270,6 +271,10 @@ final class EditorViewModel: ObservableObject {
         setupDisplayLink()
         if let first = clips.first, first.srcStart > 0 { seekExactNow() }
         loadMedia(decodedInfo: source.decoder?.info)
+        preferenceObserver = SettingsSync.shared.applied.sink { [weak self] keys in
+            guard let self, !self.isTornDown, keys.contains(.deleteOriginal) else { return }
+            self.deleteOriginalAfterExport = UserDefaults.standard.bool(forKey: Self.deleteOriginalPrefKey)
+        }
     }
 
     deinit {
@@ -498,6 +503,7 @@ final class EditorViewModel: ObservableObject {
     }
 
     func teardown() {
+        endTrimBoundary()
         guard !isTornDown else { return }
         isTornDown = true
         wavePreview.finish()
@@ -553,6 +559,7 @@ final class EditorViewModel: ObservableObject {
 
     #if os(macOS)
     func toggleTimelineFit() {
+        endTrimBoundary()
         cancelInertia()
         showZoomHud = false
         fitsTimeline.toggle()
@@ -637,6 +644,7 @@ final class EditorViewModel: ObservableObject {
     }
 
     func undo() {
+        endTrimBoundary()
         guard let snap = undoStack.popLast() else { return }
         pause()
         cancelInertia()
@@ -651,6 +659,7 @@ final class EditorViewModel: ObservableObject {
     }
 
     func redo() {
+        endTrimBoundary()
         guard let snap = redoStack.popLast() else { return }
         pause()
         cancelInertia()
@@ -1261,7 +1270,6 @@ final class EditorViewModel: ObservableObject {
     /// - 再次点击：自动将 [起点, 终点] 区间切分并标记为待删（支持正反向滑动、跨多段切分、自动合并相邻连续待删段，且一步可撤销）
     func toggleRangeMark() {
         if let anchor = markRangeAnchor {
-            markRangeAnchor = nil
             let startTl = max(0, min(anchor, currentTime))
             let endTl = min(totalDuration, max(anchor, currentTime))
             guard endTl - startTl >= 0.15 else {
@@ -1352,6 +1360,9 @@ final class EditorViewModel: ObservableObject {
             toast(L10n.t("toast.range.too_short"))
             return
         }
+        endTrimBoundary()
+        pause()
+        markRangeAnchor = nil
         pushHistory()
         clips = splitClips
         selectedDeleteIDs = selected
@@ -1362,6 +1373,8 @@ final class EditorViewModel: ObservableObject {
     }
 
     func splitAtPlayhead(markSide: MarkSide? = nil) {
+        endTrimBoundary()
+        pause()
         markRangeAnchor = nil
         guard let res = currentResolution else { return }
         if res.localOffset < 0.4 || res.duration - res.localOffset < 0.4 {
@@ -1405,6 +1418,8 @@ final class EditorViewModel: ObservableObject {
     }
 
     func mergeAdjacentClips(at index: Int) {
+        endTrimBoundary()
+        pause()
         guard index >= 0 && index < clips.count - 1,
               abs(clips[index].srcEnd - clips[index + 1].srcStart) < 0.000001 else { return }
         markRangeAnchor = nil
@@ -1442,6 +1457,7 @@ final class EditorViewModel: ObservableObject {
     }
 
     func endTrimBoundary() {
+        guard isTrimmingBoundary else { return }
         isTrimmingBoundary = false
         schedulePersist()
         schedulePreExport()
@@ -1481,6 +1497,8 @@ final class EditorViewModel: ObservableObject {
     }
 
     private func toggleMarkWithAnchorSplit(anchor: Double, targetTime: Double) {
+        endTrimBoundary()
+        pause()
         markRangeAnchor = nil
         let minSliver = 0.15
         guard let anchorRes = resolve(timelineTime: anchor) else {
@@ -1741,6 +1759,7 @@ final class EditorViewModel: ObservableObject {
     }
 
     private func applyDeletion(keeping kept: [ClipSegment], playhead: Double, batchCount: Int? = nil) {
+        endTrimBoundary()
         guard !kept.isEmpty else {
             toast(L10n.t("toast.keep_at_least_one"))
             haptics.notifyWarning()
@@ -1793,8 +1812,15 @@ final class EditorViewModel: ObservableObject {
         onClose()
     }
 
-    func startExport(to destination: ExportDestination, manager: ExportManager? = nil, onCloseEditor: () -> Void) {
-        guard !isTornDown else { return }
+    private var preferenceObserver: AnyCancellable?
+    private var preparingExport = false
+
+    func startExport(to destination: ExportDestination, manager: ExportManager? = nil, onCloseEditor: () -> Void) async {
+        guard !isTornDown, !preparingExport else { return }
+        preparingExport = true
+        defer { preparingExport = false }
+        let snapshot = clips
+        let replace = deleteOriginalAfterExport
         let kept = clips.filter { !$0.markedDelete }
         guard !kept.isEmpty else {
             toast(L10n.t("toast.keep_at_least_one"))
@@ -1803,13 +1829,15 @@ final class EditorViewModel: ObservableObject {
 
         let manager = manager ?? .shared
         let previous = manager.jobs.map(\.id)
-        guard let queued = manager.enqueue(
+        guard let queued = await manager.enqueue(
             project: project,
             sourceURL: videoURL,
             keptClips: kept,
             destination: destination,
-            deleteOriginalAfterExport: deleteOriginalAfterExport
+            deleteOriginalAfterExport: replace,
+            stillCurrent: { !self.isTornDown && self.clips == snapshot && self.deleteOriginalAfterExport == replace }
         ) else {
+            guard !isTornDown else { return }
             haptics.notifyWarning()
             toast(L10n.t("export.error.source_unavailable"))
             return

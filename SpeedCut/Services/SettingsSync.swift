@@ -26,8 +26,10 @@ enum PreferenceKey: String, CaseIterable {
         case .shortcuts:
             guard let data = value as? Data, data.count < 16384,
                   let map = try? JSONDecoder().decode([String: ShortcutKey].self, from: data),
-                  map.allSatisfy({ ShortcutAction(rawValue: $0.key) != nil && $0.value.code.count <= 32 })
+                  map.allSatisfy({ ShortcutAction(rawValue: $0.key) != nil && $0.value.isValidBinding })
             else { return nil }
+            let keys = ShortcutAction.allCases.map { map[$0.rawValue] ?? $0.defaultKey }
+            guard Set(keys).count == keys.count else { return nil }
         }
         return value
     }
@@ -91,8 +93,8 @@ final class SettingsSync {
 
     func pushChanges() {
         for key in PreferenceKey.allCases {
-            guard let value = key.validated(local.object(forKey: key.rawValue)),
-                  lastSeen[key] != value else { continue }
+            guard let raw = local.object(forKey: key.rawValue) as? NSObject, raw != lastSeen[key],
+                  let value = key.validated(raw) else { continue }
             lastSeen[key] = value
             cloud.set(value, forKey: key.rawValue)
         }

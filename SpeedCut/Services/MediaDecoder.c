@@ -89,6 +89,11 @@ void SCClose(SCDecoder *d) {
     av_free(d);
 }
 
+static bool fullRange(int format, enum AVColorRange range) {
+    return range == AVCOL_RANGE_JPEG || format == AV_PIX_FMT_YUVJ420P || format == AV_PIX_FMT_YUVJ422P ||
+           format == AV_PIX_FMT_YUVJ444P || format == AV_PIX_FMT_YUVJ440P || format == AV_PIX_FMT_YUVJ411P;
+}
+
 SCDecoder *SCOpen(const char *path, bool audio, SCMediaInfo *info) {
     SCDecoder *d = av_mallocz(sizeof(*d));
     if (!d) return NULL;
@@ -119,7 +124,10 @@ SCDecoder *SCOpen(const char *path, bool audio, SCMediaInfo *info) {
         !isfinite(duration) || duration <= 0 || duration > (double)(INT64_MAX / 192000)) goto fail;
     int rotation = parseStreamRotation(v);
     bool isHD = width >= 1280 || height >= 720;
-    bool isFullRange = (v->codecpar->color_range == AVCOL_RANGE_JPEG);
+    bool isFullRange = fullRange(v->codecpar->format, v->codecpar->color_range);
+    int matrix = v->codecpar->color_space;
+    bool uses709 = matrix == AVCOL_SPC_BT709 ||
+        (matrix != AVCOL_SPC_BT470BG && matrix != AVCOL_SPC_SMPTE170M && matrix != AVCOL_SPC_SMPTE240M && isHD);
     if (info) {
         *info = (SCMediaInfo){
             .duration = duration,
@@ -129,6 +137,11 @@ SCDecoder *SCOpen(const char *path, bool audio, SCMediaInfo *info) {
             .hasAudio = (sound >= 0),
             .rotation = rotation,
             .isHD = isHD,
+            .uses709Matrix = uses709,
+            .isDisplayP3 = v->codecpar->color_primaries == AVCOL_PRI_SMPTE432,
+            .isSRGB = v->codecpar->color_trc == AVCOL_TRC_IEC61966_2_1,
+            .has709Primaries = v->codecpar->color_primaries == AVCOL_PRI_BT709 ||
+                               (v->codecpar->color_primaries == AVCOL_PRI_UNSPECIFIED && uses709),
             .isPQ = v->codecpar->color_trc == AVCOL_TRC_SMPTE2084,
             .isHLG = v->codecpar->color_trc == AVCOL_TRC_ARIB_STD_B67,
             .isFullRange = isFullRange
@@ -164,7 +177,7 @@ fail:
 }
 
 double SCVideoFrameTime(const SCDecoder *d) {
-    return d->position;
+    return d ? d->position : NAN;
 }
 
 // Inspect compressed packet PTS, not the keyframe index (which can be DTS
@@ -206,14 +219,18 @@ done:
 }
 
 double SCNextVideoKeyframe(const SCDecoder *d, double seconds) {
+    if (!d || !d->stream || !isfinite(seconds)) return NAN;
     const double tick = av_q2d(d->stream->time_base);
-    int64_t timestamp = (int64_t)ceil((seconds + d->origin) / tick);
+    double target = ceil((seconds + d->origin) / tick);
+    if (!(tick > 0) || !isfinite(tick) || !isfinite(target) || fabs(target) >= 0x1p63) return NAN;
+    int64_t timestamp = (int64_t)target;
     const AVIndexEntry *entry = avformat_index_get_entry_from_timestamp(d->stream, timestamp, 0);
     return entry ? entry->timestamp * tick - d->origin : NAN;
 }
 
 // Only the independent preview handle can skip deblocking and non-reference pictures.
 void SCConfigureScrubDecoder(SCDecoder *d) {
+    if (!d || !d->codec) return;
     d->scrubOnly = true;
     d->codec->skip_loop_filter = AVDISCARD_ALL;
     if (d->codec->width >= 1280 && d->fps >= 24) {
@@ -223,11 +240,15 @@ void SCConfigureScrubDecoder(SCDecoder *d) {
 
 static bool seekTo(SCDecoder *d, double seconds) {
     // MPEG-TS seeks by packet timestamps, which can land after the required SPS/PPS.
+    if (!d || !d->stream || !d->file || !isfinite(seconds)) return false;
     bool transport = isTransportFormat(d);
     if (transport) {
         seconds = fmax(0, seconds - 5);
     }
-    int64_t pts = (int64_t)floor((seconds + d->origin) / av_q2d(d->stream->time_base));
+    double tick = av_q2d(d->stream->time_base);
+    double target = floor((seconds + d->origin) / tick);
+    if (!(tick > 0) || !isfinite(tick) || !isfinite(target) || fabs(target) >= 0x1p63) return false;
+    int64_t pts = (int64_t)target;
     int result = transport && seconds == 0
         ? av_seek_frame(d->file, -1, 0, AVSEEK_FLAG_BYTE)
         : av_seek_frame(d->file, d->stream->index, pts, AVSEEK_FLAG_BACKWARD);
@@ -313,9 +334,8 @@ static void configureSwsColorspace(struct SwsContext *scale, const AVFrame *f, b
             break;
     }
     const int *srcCoeffs = sws_getCoefficients(cs);
-    int dstCs = (f->width >= 1280 || f->height >= 720) ? SWS_CS_ITU709 : SWS_CS_ITU601;
-    const int *dstCoeffs = sws_getCoefficients(dstCs);
-    int srcRange = (f->color_range == AVCOL_RANGE_JPEG) ? 1 : 0;
+    const int *dstCoeffs = srcCoeffs;
+    int srcRange = fullRange(f->format, f->color_range) ? 1 : 0;
     int dstRange = dstFullRange ? 1 : 0;
     sws_setColorspaceDetails(scale, srcCoeffs, srcRange, dstCoeffs, dstRange, 0, 1 << 16, 1 << 16);
 }
@@ -324,7 +344,8 @@ static void configureSwsColorspace(struct SwsContext *scale, const AVFrame *f, b
 // for a low-resolution preview and reuse the decoder's forward position.
 static bool readVideoBGRA(SCDecoder *d, double seconds, uint8_t *bgra, int width, int height,
                           int stride, int scaleFlags) {
-    if (!d || !bgra || width < 1 || height < 1) return false;
+    if (!d || !bgra || !isfinite(seconds) || width < 1 || height < 1 ||
+        stride < (int64_t)width * 4 || (int64_t)stride * height > INT_MAX) return false;
     if (!advanceVideoTo(d, seconds)) return false;
     AVFrame *f = d->frame;
     d->scale = sws_getCachedContext(d->scale, f->width, f->height, f->format,
@@ -347,7 +368,9 @@ bool SCReadVideoFast(SCDecoder *d, double seconds, uint8_t *bgra, int width, int
 
 bool SCReadVideoBiPlanar(SCDecoder *d, double seconds, bool hdr, uint8_t *yPlane, int yStride, uint8_t *uvPlane, int uvStride, int width, int height) {
     if (!d || !yPlane || !uvPlane || width < 1 || height < 1) return false;
-    if (yStride < (hdr ? 2 : 1) * width || uvStride < (hdr ? 2 : 1) * ((width + 1) & ~1)) return false;
+    int64_t row = (hdr ? 2LL : 1LL) * width;
+    if (!isfinite(seconds) || (width & 1) || (height & 1) || yStride < row || uvStride < row ||
+        (int64_t)yStride * height > INT_MAX || (int64_t)uvStride * height > INT_MAX) return false;
     if (!advanceVideoTo(d, seconds)) return false;
     AVFrame *f = d->frame;
     d->scale = sws_getCachedContext(d->scale, f->width, f->height, f->format,
@@ -400,14 +423,18 @@ static int decodeAudio(SCDecoder *d) {
     AVFrame *f = d->frame;
     if (!prepareResampler(d, d->monoOutput)) return AVERROR_INVALIDDATA;
     int capacity = swr_get_out_samples(d->resample, f->nb_samples);
+    int previous = d->audioFrames;
+    d->audioFrames = 0;
+    if (!isfinite(d->position) || fabs(d->position * 48000) >= 0x1p61) return AVERROR_INVALIDDATA;
     if (capacity <= 0 || av_reallocp(&d->audio, (size_t)capacity * 4) < 0) return AVERROR(ENOMEM);
     int64_t start = llround(d->position * 48000);
-    int64_t expected = d->audioStart + d->audioFrames;
+    int64_t expected = d->audioStart + previous;
     // Matroska timecodes can be rounded to milliseconds. Keep PCM contiguous across packets.
-    d->audioStart = d->audioFrames && llabs(start - expected) < 240 ? expected : start;
-    d->audioFrames = swr_convert(d->resample, &d->audio, capacity,
+    d->audioStart = previous && llabs(start - expected) < 240 ? expected : start;
+    int converted = swr_convert(d->resample, &d->audio, capacity,
                                  (const uint8_t **)f->extended_data, f->nb_samples);
-    return d->audioFrames;
+    if (converted >= 0) d->audioFrames = converted;
+    return converted;
 }
 
 // Stereo Int16 and mono Float32 both occupy four bytes per frame.
@@ -519,6 +546,7 @@ static bool extractAudio(
         if (converted < 0) { ok = false; break; }
         if (converted == 0) continue;
 
+        if (!isfinite(d->position) || fabs(d->position * targetSR) >= 0x1p61) { ok = false; break; }
         int srcOffset = 0;
         int validOut = converted;
 
@@ -537,11 +565,11 @@ static bool extractAudio(
             if (ptsSample > cursor + 240) {
                 int64_t gap = ptsSample - cursor;
                 if (gap > maxGapSamples) gap = maxGapSamples;
-                cursor += gap;
+                cursor += FFMIN(gap, maxSamples - cursor);
             }
         }
         if (cursor >= maxSamples) {
-            if (peaks) status = AVERROR_EOF; // Audio can outlast the video timeline.
+            status = AVERROR_EOF; // Audio can outlast the video timeline.
             break;
         }
 
@@ -550,6 +578,7 @@ static bool extractAudio(
         if (toCopy > 0) {
             storeAudio(outMono48k, peaks, bins, maxSamples, cursor, tmp + srcOffset, toCopy);
             cursor += toCopy;
+            if (cursor == maxSamples) { status = AVERROR_EOF; break; }
             if (validSamplesAtomic && (cursor - lastPublished) >= publishStep) {
                 if (shouldCancel && shouldCancel(ctx)) {
                     ok = false;
@@ -661,6 +690,9 @@ fail:
 }
 
 int SCReadPacket(SCPacketReader *r, SCMediaPacket *out) {
+    if (!out) return -1;
+    *out = (SCMediaPacket){0};
+    if (!r || !r->packet || !r->file) return -1;
     AVPacket *p = r->packet;
     for (;;) {
         av_packet_unref(p);

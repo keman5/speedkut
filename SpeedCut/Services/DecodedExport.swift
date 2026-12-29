@@ -17,27 +17,23 @@ enum DecodedExport {
         let height = (Int(info.height) + 1) & ~1
         let directory = output.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let temporary = directory.appendingPathComponent(UUID().uuidString + ".mp4")
+        let temporary = directory.appendingPathComponent("tmp_" + UUID().uuidString + ".mp4")
         defer { try? FileManager.default.removeItem(at: temporary) }
         let writer = try AVAssetWriter(url: temporary, fileType: .mp4)
         // Keep HDR in its native transfer function through P010 and HEVC Main10.
         // An unavailable HDR encoder must fail before an SDR-labelled file is delivered.
         let hdr = info.isPQ || info.isHLG
+        let primaries = info.isDisplayP3 ? AVVideoColorPrimaries_P3_D65 :
+            (info.has709Primaries ? AVVideoColorPrimaries_ITU_R_709_2 : AVVideoColorPrimaries_SMPTE_C)
         let colorProps: [String: String] = hdr ? [
             AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_2020,
             AVVideoTransferFunctionKey: info.isPQ ? AVVideoTransferFunction_SMPTE_ST_2084_PQ : AVVideoTransferFunction_ITU_R_2100_HLG,
             AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_2020,
-        ] : info.isHD
-            ? [
-                AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
-                AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
-                AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2,
-            ]
-            : [
-                AVVideoColorPrimariesKey: AVVideoColorPrimaries_SMPTE_C,
-                AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
-                AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_601_4,
-            ]
+        ] : [
+            AVVideoColorPrimariesKey: primaries,
+            AVVideoTransferFunctionKey: info.isSRGB ? kCVImageBufferTransferFunction_sRGB as String : AVVideoTransferFunction_ITU_R_709_2,
+            AVVideoYCbCrMatrixKey: info.uses709Matrix ? AVVideoYCbCrMatrix_ITU_R_709_2 : AVVideoYCbCrMatrix_ITU_R_601_4,
+        ]
         var compression: [String: Any] = [
             AVVideoAllowFrameReorderingKey: false,
             AVVideoExpectedSourceFrameRateKey: Int(info.fps.rounded())
@@ -87,7 +83,7 @@ enum DecodedExport {
         var cursor: Int64 = 0
         var lastWrite = ContinuousClock.now
         for (index, clip) in clips.enumerated() {
-            let count = Int64((clip.duration * 48000).rounded())
+            let count = Int64((clip.duration * 48000).rounded(videoOnly ? .up : .toNearestOrAwayFromZero))
             let first = Int64((clip.srcStart * 48000).rounded())
             var sample: Int64 = 0
             var frame = 0

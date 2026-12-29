@@ -136,7 +136,14 @@ enum PacketMovie {
                         input = .invalid
                     }
                     let output = CMTimeRange(start: cursor, duration: overlap.duration)
-                    mappings.append(CMTimeMapping(source: input, target: output))
+                    if let last = mappings.last, input.isValid, last.source.isValid,
+                       last.source.end == input.start, last.target.end == output.start {
+                        mappings[mappings.count - 1] = CMTimeMapping(
+                            source: CMTimeRange(start: last.source.start, end: input.end),
+                            target: CMTimeRange(start: last.target.start, end: output.end))
+                    } else {
+                        mappings.append(CMTimeMapping(source: input, target: output))
+                    }
                     position = overlap.end
                     cursor = output.end
                 }
@@ -176,12 +183,17 @@ enum PacketMovie {
                     editStart = mediaTime + (span.source.start - reader.start)
                 }
                 let limit = span.source.start + (min(time, span.target.end) - span.target.start)
-                while !reader.eof && reader.start < limit {
+                guard let start = editStart else { throw Failure.edit }
+                while !reader.eof && reader.start < limit && mediaTime < start + span.target.duration {
+                    guard !session.isCancelled else { throw MediaEngineError.exportCancelled }
                     let length = reader.duration
-                    try reader.append(to: track, at: mediaTime, length: length)
+                    // The next edit may start in the very same AAC packet.
+                    let straddlesCut = reader.end > span.source.end
+                    try reader.append(to: track, at: mediaTime, length: length, advancePacket: !straddlesCut)
                     mediaTime = mediaTime + length
+                    if straddlesCut { break }
                 }
-                guard time >= span.target.end, let start = editStart else { return }
+                guard time >= span.target.end else { return }
                 let media = CMTimeRange(start: start, duration: span.target.duration)
                 guard media.end <= mediaTime, track.insertMediaTimeRange(media, into: span.target)
                 else { throw Failure.edit }
@@ -212,13 +224,36 @@ enum PacketMovie {
         guard let picture = movie.addMutableTrack(withMediaType: .video, copySettingsFrom: nil, options: nil)
         else { throw Failure.unsupported }
         picture.mediaDataStorage = movie.defaultMediaDataStorage
-        picture.timescale = movie.timescale
+        guard !original.eof else { throw Failure.unsupported }
+        // A source-only clock can round user edits (e.g. 4.95 s on a 15360 Hz track).
+        // Preserve both source packet boundaries and the encoded edge clock.
+        var a = Int64(original.packet.timescale)
+        var b: Int64 = 48000
+        while b != 0 { (a, b) = (b, a % b) }
+        guard let clock = Int32(exactly: Int64(original.packet.timescale) / a * 48000) else { throw Failure.unsupported }
+        picture.timescale = clock
         picture.preferredTransform = try await video.load(.preferredTransform)
         var sound: AudioWriter?
         if let audio = try await asset.loadTracks(withMediaType: .audio).first {
             sound = try await AudioWriter(source: source, audio: audio, movie: movie, ranges: ranges)
         }
         let edges = parts.filter { !$0.copy }
+        let bounds = try await video.load(.timeRange)
+        let selections = ranges.map { CMTimeRangeGetIntersection($0, otherRange: bounds) }
+        var next = 0
+        for range in selections {
+            guard range.duration > .zero else { throw Failure.unsupported }
+            var position = range.start
+            while position < range.end {
+                guard next < parts.count, parts[next].range.start == position,
+                      parts[next].range.end <= range.end, parts[next].range.duration > .zero,
+                      parts[next].copy || parts[next].range.duration.seconds >= 0.1 - 1e-8
+                else { throw Failure.unsupported }
+                position = parts[next].range.end
+                next += 1
+            }
+        }
+        guard next == parts.count else { throw Failure.unsupported }
         var encoded = [Int: Reader]()
         for (index, part) in parts.enumerated() where !part.copy {
             let range = part.range
@@ -242,12 +277,12 @@ enum PacketMovie {
         var cursor = CMTime.zero
         var index = 0
         var lastProgress = -1.0
-        for range in ranges {
-            let destination = CMTimeRange(start: cursor, duration: range.duration)
+        var presentation = CMTime.zero
+        for (selection, range) in zip(ranges, selections) {
+            let destination = CMTimeRange(start: presentation + (range.start - selection.start), duration: range.duration)
+            let media = CMTimeRange(start: cursor, duration: range.duration)
             var position = range.start
             while position < range.end {
-                guard index < parts.count, parts[index].range.start == position,
-                      parts[index].range.end <= range.end else { throw Failure.unsupported }
                 let part = parts[index]
                 let input = encoded[index] ?? original
                 let start = part.copy ? position : CMTime.zero
@@ -259,7 +294,7 @@ enum PacketMovie {
                     guard !session.isCancelled else { throw MediaEngineError.exportCancelled }
                     let time = cursor + (input.start - start)
                     let length = min(input.end, limit) - input.start
-                    try sound?.write(until: time + length, session: session)
+                    try sound?.write(until: part.targetStart + (input.start - start) + length, session: session)
                     covered = input.end
                     try input.append(to: picture, at: time, length: length)
                     if time.seconds - lastProgress >= max(0.25, total / 500) {
@@ -273,7 +308,12 @@ enum PacketMovie {
                 position = part.range.end
                 index += 1
             }
-            guard picture.insertMediaTimeRange(destination, into: destination) else { throw Failure.edit }
+            if destination.start > picture.timeRange.end {
+                picture.insertEmptyTimeRange(CMTimeRange(start: picture.timeRange.end, end: destination.start))
+            }
+            guard picture.insertMediaTimeRange(media, into: destination) else { throw Failure.edit }
+            presentation = presentation + selection.duration
+            try sound?.write(until: presentation, session: session)
         }
         if let sound, sound.index != sound.spans.count { throw Failure.edit }
         guard index == parts.count, !session.isCancelled else { throw Failure.unsupported }

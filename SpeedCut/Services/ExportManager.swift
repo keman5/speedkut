@@ -1,5 +1,6 @@
 import AVFoundation
 import CryptoKit
+import Combine
 import Foundation
 import SwiftUI
 #if os(iOS)
@@ -66,7 +67,7 @@ struct ExportJob: Identifiable, Codable, Equatable {
     var renderedFile: ExportFileStamp? = nil
     var preferCheckpoints: Bool? = nil
     var forceReencode: Bool? = nil
-    static let currentMixedRevision = 4
+    static let currentMixedRevision = 5
     var mixedExportRevision: Int? = nil
     var chunkModes: [Int: ExportEncodingMode]? = nil
     var checkpoints: [Int: ExportCheckpoint]? = nil
@@ -190,7 +191,8 @@ final class ExportManager: ObservableObject {
     private weak var store: ProjectStore?
     private let fileManager = FileManager.default
     private let jobsRootDir: URL
-    private let manifestURL: URL
+    private var manifestURL: URL
+    private var manifestLocked = false
 
     private var workerTask: Task<Void, Never>?
     private var activeJobID: UUID?
@@ -253,12 +255,17 @@ final class ExportManager: ObservableObject {
         return d
     }()
 
+    private var preferenceObserver: AnyCancellable?
+
     private convenience init() {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
         self.init(jobsRootDir: docs
             .appendingPathComponent("ClipFlow", isDirectory: true)
             .appendingPathComponent("ExportJobs", isDirectory: true))
         setupLifecycleObservers()
+        preferenceObserver = SettingsSync.shared.applied.sink { [weak self] keys in
+            if keys.contains(.keepAwake) { self?.syncRuntimeState() }
+        }
     }
 
     init(jobsRootDir: URL) {
@@ -385,18 +392,37 @@ final class ExportManager: ObservableObject {
 
     // MARK: - 入队与任务控制
 
+    private static func readSource(_ candidate: URL) async -> (url: URL, identity: ExportSourceIdentity?, error: NSError?) {
+        await Task.detached(priority: .utility) {
+            if let current = ExportSourceIdentity.capture(for: candidate) {
+                return (candidate, current, nil)
+            }
+            var coordError: NSError?
+            var innerURL = candidate
+            var identity: ExportSourceIdentity?
+            NSFileCoordinator(filePresenter: nil).coordinate(
+                readingItemAt: candidate, options: .withoutChanges, error: &coordError
+            ) { url in
+                innerURL = url
+                identity = ExportSourceIdentity.capture(for: url)
+            }
+            return (innerURL, identity, coordError)
+        }.value
+    }
+
     @discardableResult
     func enqueue(
         project: VideoProject,
         sourceURL: URL,
         keptClips: [ClipSegment],
         destination: ExportDestination,
-        deleteOriginalAfterExport: Bool
-    ) -> ExportJob? {
+        deleteOriginalAfterExport: Bool,
+        stillCurrent: () -> Bool = { true }
+    ) async -> ExportJob? {
         let chunks = MediaEngine.buildChunks(from: keptClips)
         guard !chunks.isEmpty else { return nil }
 
-        guard let sourceIdentity = ExportSourceIdentity.capture(for: sourceURL) else { return nil }
+        guard let sourceIdentity = await Self.readSource(sourceURL).identity, !Task.isCancelled, stillCurrent() else { return nil }
 
         // 同一原片只允许一个可替换原片的未完成任务，避免双任务互毁原片或旧分片混剪成品
         if deleteOriginalAfterExport,
@@ -481,7 +507,7 @@ final class ExportManager: ObservableObject {
 
     /// Reauthorize this job only. A legacy job has no trusted input fingerprint:
     /// restart it without old fragments and never remove the selected file.
-    func relinkJob(_ id: UUID, to folder: URL) {
+    func relinkJob(_ id: UUID, to folder: URL) async {
         guard let idx = jobs.firstIndex(where: { $0.id == id }),
               jobs[idx].status == .paused, jobs[idx].pauseReason == .needsReauthorization else { return }
         let job = jobs[idx]
@@ -489,7 +515,9 @@ final class ExportManager: ObservableObject {
         defer { if access { folder.stopAccessingSecurityScopedResource() } }
         let name = URL(fileURLWithPath: job.sourceFilePath).lastPathComponent
         let candidate = folder.appendingPathComponent(name)
-        guard let current = ExportSourceIdentity.capture(for: candidate),
+        let identity = await Self.readSource(candidate).identity
+        guard !Task.isCancelled, let idx = jobs.firstIndex(where: { $0 == job }) else { return }
+        guard let current = identity,
               let bookmark = try? folder.bookmarkData(options: Self.bookmarkCreationOptions,
                                                        includingResourceValuesForKeys: nil, relativeTo: nil) else {
             jobs[idx].errorMessage = L10n.t("export.error.source_unavailable")
@@ -894,21 +922,7 @@ final class ExportManager: ObservableObject {
             let candidate = resolved.url
             // File providers can report readable before bytes are available. Read the
             // samples off the main thread and retry transient failures under coordination.
-            let coordOutcome: (url: URL, identity: ExportSourceIdentity?, error: NSError?) = await Task.detached(priority: .utility) {
-                if let current = ExportSourceIdentity.capture(for: candidate) {
-                    return (candidate, current, nil)
-                }
-                var coordError: NSError?
-                var innerURL = candidate
-                var identity: ExportSourceIdentity?
-                NSFileCoordinator(filePresenter: nil).coordinate(
-                    readingItemAt: candidate, options: .withoutChanges, error: &coordError
-                ) { url in
-                    innerURL = url
-                    identity = ExportSourceIdentity.capture(for: url)
-                }
-                return (innerURL, identity, coordError)
-            }.value
+            let coordOutcome = await Self.readSource(candidate)
 
             guard isCurrentRun(jobID: snapshot.id, runToken: runToken), !shouldSuspendExport else {
                 resolved.scopedFolder?.stop()
@@ -1150,10 +1164,11 @@ final class ExportManager: ObservableObject {
                 try await timeline.validatePictures(rendered,
                     comparing: (plan.deleteOriginalAfterExport || mode == .mixed) && supportsEditing ? sourceAsset : nil,
                     decodedSource: plan.deleteOriginalAfterExport && needsDecoder ? sourceURL : nil,
-                    clips: keptClips)
+                    clips: keptClips, session: sessionBox)
             } catch {
                 if handleInterruptionOrPause(jobID: jobID, runToken: runToken, error: error) { return }
                 // A rejected render must never be served again, even after a restart.
+                try? fileManager.removeItem(at: rendered)
                 let rejectedRetry = retryMixed && mode == .mixed
                 guard resetForEncoding(jobID, runToken: runToken, keepCheckpoints: rejectedRetry) else { return }
                 if rejectedRetry || (plan.forceReencode != true && mode != .reencode) { continue }
@@ -1274,7 +1289,7 @@ final class ExportManager: ObservableObject {
             for (index, item) in reused {
                 checkpoints[index] = item
                 completedSet.insert(index)
-                modes[index] = .pending
+                modes[index] = .reencode
             }
         }
 
@@ -1407,7 +1422,7 @@ final class ExportManager: ObservableObject {
             markFailed(jobID: jobID, runToken: runToken, message: L10n.t("export.error.missing_chunk"))
             return nil
         }
-        let batchPrefix = "stitch_\(Self.planFingerprint(for: snapshot))"
+        let batchPrefix = "stitch_v2_\(Self.planFingerprint(for: snapshot))"
         do {
             let stitchResult = try await MediaEngine.stitchChunks(
                 chunkURLs: resolvedChunkURLs,
@@ -1415,6 +1430,7 @@ final class ExportManager: ObservableObject {
                 sessionBox: sessionBox,
                 decodedSource: needsDecoder,
                 batchCachePrefix: batchPrefix,
+                plannedDurations: snapshot.chunks.map { ExportTimeline.range(start: $0.srcStart, duration: $0.duration).duration },
                 stageProgressHandler: { [weak self] batchIdx, totalBatches, stitchProg in
                     Task { @MainActor [weak self] in
                         guard let self, self.isCurrentRun(jobID: jobID, runToken: runToken) else { return }
@@ -1759,9 +1775,30 @@ final class ExportManager: ObservableObject {
     }
 
     private func loadManifest() {
-        guard let data = try? Data(contentsOf: manifestURL),
-              var decoded = try? decoder.decode([ExportJob].self, from: data) else {
-            jobs = []
+        var decoded: [ExportJob]
+        do {
+            decoded = try decoder.decode([ExportJob].self, from: Data(contentsOf: manifestURL))
+            let live = Set(decoded.map(\.id))
+            let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
+            let directories = try? fileManager.contentsOfDirectory(at: jobsRootDir, includingPropertiesForKeys: Array(keys))
+            for directory in directories ?? [] {
+                guard let id = UUID(uuidString: directory.lastPathComponent), !live.contains(id),
+                      let values = try? directory.resourceValues(forKeys: keys),
+                      values.isDirectory == true, values.isSymbolicLink == false else { continue }
+                try? fileManager.removeItem(at: directory)
+            }
+        } catch CocoaError.fileReadNoSuchFile {
+            return
+        } catch is DecodingError {
+            // Keep the original and all its checkpoints available for manual recovery.
+            try? fileManager.copyItem(at: manifestURL, to: jobsRootDir.appendingPathComponent("jobs.unreadable.json"))
+            manifestURL = jobsRootDir.appendingPathComponent("jobs.recovery.json")
+            do {
+                decoded = try decoder.decode([ExportJob].self, from: Data(contentsOf: manifestURL))
+            } catch CocoaError.fileReadNoSuchFile { return }
+            catch { manifestLocked = true; return }
+        } catch {
+            manifestLocked = true
             return
         }
 
@@ -1823,6 +1860,7 @@ final class ExportManager: ObservableObject {
 
     @discardableResult
     private func saveManifest() -> Bool {
+        guard !manifestLocked else { return false }
         do {
             try fileManager.createDirectory(at: jobsRootDir, withIntermediateDirectories: true)
             try encoder.encode(jobs).write(to: manifestURL, options: [.atomic])

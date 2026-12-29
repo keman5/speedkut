@@ -154,7 +154,7 @@ enum MediaCacheManager {
         let size: Int64
     }
 
-    static func pruneExpired(in cacheRootDir: URL) {
+    static func pruneExpired(in cacheRootDir: URL, quota: Int64 = maxGlobalBytes) {
         let fm = FileManager.default
         guard let projectDirs = try? fm.contentsOfDirectory(
             at: cacheRootDir,
@@ -187,16 +187,24 @@ enum MediaCacheManager {
                            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
                            options: [.skipsHiddenFiles]
                        ) {
+                        var groups = [URL: [URL]]()
                         for file in sub {
-                            let fv = try? file.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
-                            let mod = fv?.contentModificationDate ?? .distantPast
-                            let size = Int64(fv?.fileSize ?? 0)
-                            let name = file.lastPathComponent
-                            let age = now.timeIntervalSince(mod)
-                            if (name.hasPrefix("tmp_") && age > activeTempGraceSeconds) || (!name.hasPrefix("tmp_") && age > maxPreExportAgeSeconds) {
-                                try? fm.removeItem(at: file)
+                            if file.lastPathComponent.hasPrefix("tmp_") {
+                                if let date = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+                                   now.timeIntervalSince(date) > activeTempGraceSeconds { try? fm.removeItem(at: file) }
+                                continue
+                            }
+                            let key = file.pathExtension == "receipt" ? file.deletingPathExtension() : file
+                            groups[key, default: []].append(file)
+                        }
+                        for files in groups.values {
+                            let values = files.compactMap { try? $0.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]) }
+                            guard values.count == files.count, let date = values.compactMap(\.contentModificationDate).max() else { continue }
+                            let size = values.reduce(Int64(0)) { $0 + Int64($1.fileSize ?? 0) }
+                            if now.timeIntervalSince(date) > maxPreExportAgeSeconds {
+                                removeFiles(files)
                             } else {
-                                entries.append(CacheEntry(urls: [file], modDate: mod, size: size))
+                                entries.append(CacheEntry(urls: files, modDate: date, size: size))
                                 totalBytes += size
                             }
                         }
@@ -241,10 +249,10 @@ enum MediaCacheManager {
             }
         }
 
-        if totalBytes > maxGlobalBytes {
+        if totalBytes > quota {
             let sorted = entries.sorted { $0.modDate < $1.modDate }
             for entry in sorted {
-                if totalBytes <= maxGlobalBytes { break }
+                if totalBytes <= quota { break }
                 removeFiles(entry.urls)
                 totalBytes -= entry.size
             }
@@ -404,8 +412,8 @@ final class PreExportCoordinator {
                 guard let self else { return }
                 if self.activeSessionBox === sessionBox {
                     self.activeSessionBox = nil
+                    self.workerTask = nil
                 }
-                self.workerTask = nil
             }
         }
     }

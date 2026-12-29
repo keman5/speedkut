@@ -256,6 +256,7 @@ final class DecoderAndLoaderTests: XCTestCase {
         for index in 0...140 {
             let t = 0.8 + Double(min(index, 140 - index)) * 0.1
             preview.show(t, in: clip, asset: asset) { _ in XCTFail("Cache miss") }
+            XCTAssertLessThanOrEqual(preview.cachedBytes, MobileScrubPreview.byteLimit)
             XCTAssertEqual(try XCTUnwrap(preview.displayedTime), t, accuracy: 0.001)
             let pixels = try renderedPixels(container)
             XCTAssertNotEqual(pixels, previous)
@@ -809,6 +810,95 @@ extension DecoderAndLoaderTests {
             let formats = try await XCTUnwrap(tracks.first).load(.formatDescriptions)
             XCTAssertEqual(formats.first?.mediaSubType.rawValue, kCMVideoCodecType_HEVC)
             XCTAssertNotNil(decoder.image(at: 0.5, maxSize: 160))
+        }
+    }
+}
+
+extension DecoderAndLoaderTests {
+    func testMappedPCMReplacementAndCappedExtraction() async throws {
+        let video = tempDir.appendingPathComponent("long-audio.mp4")
+        try runFFmpeg(["-f", "lavfi", "-i", "testsrc2=size=160x90:duration=1",
+                       "-f", "lavfi", "-i", "sine=sample_rate=48000:duration=2",
+                       "-c:v", "libx264", "-c:a", "aac", video.path])
+        let url = tempDir.appendingPathComponent("sample.pcm")
+        let old = try XCTUnwrap(MappedPCMFile(createAt: url, sampleCount: 96000))
+        for native in [true, false] {
+            let file = try XCTUnwrap(MappedPCMFile(createAt: url, sampleCount: 24000))
+            let stale = url.appendingPathExtension("stale")
+            old.publishReady(at: stale, fingerprint: "old")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: stale.path))
+            old.mutableSamples?[95000] = 0.25
+            XCTAssertEqual(old.samples[95000], 0.25)
+            let context = try XCTUnwrap(PCMStreamContext(mapped: file, initialValidSamples: 0))
+            let ready = url.appendingPathExtension("ready")
+            if native {
+                let result = await MediaEngine.streamNativePCMAndWaveform(for: video, duration: 0.5,
+                    bins: 100, context: context, waveFile: nil, readyMarkerURL: ready, fingerprint: "native")
+                XCTAssertTrue(result.completed)
+                XCTAssertEqual(result.waveform.count, 100)
+            } else {
+                let ok = await MediaEngine.streamDecodedPCM(url: video, context: context,
+                    readyMarkerURL: ready, fingerprint: "decoder")
+                XCTAssertTrue(ok)
+            }
+            XCTAssertEqual(context.validSampleCount, 24000)
+            XCTAssertEqual(try Data(contentsOf: ready), Data((native ? "native" : "decoder").utf8))
+        }
+    }
+
+    func testDecoderChecksInvalidRequestsAndHonorsSDMatrixOnHDVideo() throws {
+        let input = tempDir.appendingPathComponent("601.mp4")
+        try runFFmpeg(["-f", "lavfi", "-i", "color=red:size=1280x720:rate=5:duration=1",
+                       "-c:v", "libx264", "-colorspace", "smpte170m", "-color_range", "pc", input.path])
+        var info = SCMediaInfo()
+        let handle = try XCTUnwrap(SCOpen(input.path, false, &info))
+        defer { SCClose(handle) }
+        XCTAssertTrue(info.isHD)
+        XCTAssertFalse(info.uses709Matrix)
+        XCTAssertTrue(info.isFullRange)
+        XCTAssertTrue(SCNextVideoKeyframe(handle, .nan).isNaN)
+        var packet = SCMediaPacket()
+        packet.size = 100
+        XCTAssertEqual(SCReadPacket(nil, &packet), -1)
+        XCTAssertEqual(packet.size, 0)
+        var data = [UInt8](repeating: 0, count: 128)
+        XCTAssertFalse(SCReadVideo(handle, 0, &data, 4, 4, 8))
+        XCTAssertFalse(SCReadVideo(handle, .infinity, &data, 4, 4, 16))
+        var uv = data
+        XCTAssertFalse(SCReadVideoBiPlanar(handle, 0, false, &data, 8, &uv, 8, 3, 4))
+    }
+}
+
+extension DecoderAndLoaderTests {
+    @MainActor
+    func testPortraitHEVCPreviewResumesAfterInterruptionWithinBudget() async throws {
+        let base = tempDir.appendingPathComponent("landscape.mp4")
+        try runFFmpeg(["-f", "lavfi", "-i", "testsrc2=size=384x216:rate=30:duration=7",
+                       "-c:v", "libx265", "-preset", "ultrafast", "-x265-params", "log-level=error",
+                       "-tag:v", "hvc1", base.path])
+        for angle in ["90", "270"] {
+            let file = tempDir.appendingPathComponent(angle + ".mp4")
+            try runFFmpeg(["-display_rotation", angle, "-i", base.path, "-c", "copy", file.path])
+            let asset = AVURLAsset(url: file)
+            let clip = ClipSegment(id: angle, srcStart: 0, srcEnd: 7, markedDelete: false, tag: "")
+            let preview = MobileScrubPreview(backgroundAllowed: { true })
+            preview.prepare(at: 0, asset: asset)
+            for _ in 0..<300 where !preview.hasCachedFrame(at: 0.25, in: clip) {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertTrue(preview.hasCachedFrame(at: 0.25, in: clip))
+            preview.endScrub()
+            preview.prepare(at: 1, asset: asset)
+            for _ in 0..<500 where !preview.hasCachedFrame(at: 6.4, in: clip) {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertTrue(preview.hasCachedFrame(at: 6.4, in: clip))
+            preview.show(4, in: clip, asset: asset) { _ in XCTFail("Expected cached frame") }
+            let image = try XCTUnwrap(preview.layer.contents) as! CGImage
+            XCTAssertLessThan(image.width, image.height)
+            XCTAssertLessThanOrEqual(preview.cachedBytes, MobileScrubPreview.byteLimit)
+            preview.reset()
+            XCTAssertEqual(preview.cachedBytes, 0)
         }
     }
 }

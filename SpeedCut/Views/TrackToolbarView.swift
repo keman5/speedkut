@@ -5,7 +5,6 @@ struct TrackToolbarView: View {
     let isLandscape: Bool
     let onCloseEditor: () -> Void
     var onOpenExportTasks: (() -> Void)? = nil
-    @ObservedObject private var exportManager = ExportManager.shared
     #if os(macOS)
     @ObservedObject private var shortcutStore = ShortcutStore.shared
     #endif
@@ -157,13 +156,7 @@ struct TrackToolbarView: View {
 
     @ViewBuilder
     private var exportProgressButton: some View {
-        if let onOpenExportTasks, !exportManager.jobs.isEmpty {
-            ExportProgressEntryButton(
-                manager: exportManager,
-                compact: true,
-                action: onOpenExportTasks
-            )
-        }
+        if let onOpenExportTasks { ToolbarExportProgress(action: onOpenExportTasks) }
     }
 
     private func exportButton(compact: Bool) -> some View {
@@ -171,13 +164,13 @@ struct TrackToolbarView: View {
         return Menu {
             if let folder = vm.sourceFolderURL {
                 Button {
-                    vm.startExport(to: .originalFolder(folder), onCloseEditor: onCloseEditor)
+                    Task { await vm.startExport(to: .originalFolder(folder), onCloseEditor: onCloseEditor) }
                 } label: {
                     Label(L10n.t("export.dest.folder"), systemImage: "folder.badge.plus")
                 }
             }
             Button {
-                vm.startExport(to: .photos, onCloseEditor: onCloseEditor)
+                Task { await vm.startExport(to: .photos, onCloseEditor: onCloseEditor) }
             } label: {
                 Label(L10n.t("export.dest.photos"), systemImage: "photo.on.rectangle")
             }
@@ -223,4 +216,16 @@ struct TrackToolbarView: View {
             .clipShape(RoundedRectangle(cornerRadius: 4))
     }
     #endif
+}
+
+
+private struct ToolbarExportProgress: View {
+    @ObservedObject private var manager = ExportManager.shared
+    let action: () -> Void
+
+    var body: some View {
+        if !manager.jobs.isEmpty {
+            ExportProgressEntryButton(manager: manager, compact: true, action: action)
+        }
+    }
 }

@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 import SwiftUI
 
 enum AppLanguage: String, CaseIterable, Identifiable {
@@ -92,7 +93,13 @@ final class LanguageManager: ObservableObject {
         return L10n.locale
     }
 
+    private var preferenceObserver: AnyCancellable?
+
     private init() {
         self.language = L10n.currentLanguage
+        preferenceObserver = SettingsSync.shared.applied.sink { [weak self] keys in
+            if keys.contains(.language), let raw = UserDefaults.standard.string(forKey: L10n.storageKey),
+               let language = AppLanguage(rawValue: raw) { self?.language = language }
+        }
     }
 }

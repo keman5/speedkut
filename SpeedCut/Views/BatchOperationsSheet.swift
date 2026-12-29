@@ -318,13 +318,13 @@ struct BatchOperationsSheet: View {
         Menu {
             if let folder = vm.sourceFolderURL {
                 Button {
-                    vm.startExport(to: .originalFolder(folder), onCloseEditor: onCloseEditor)
+                    Task { await vm.startExport(to: .originalFolder(folder), onCloseEditor: onCloseEditor) }
                 } label: {
                     Label(L10n.t("export.dest.folder"), systemImage: "folder.badge.plus")
                 }
             }
             Button {
-                vm.startExport(to: .photos, onCloseEditor: onCloseEditor)
+                Task { await vm.startExport(to: .photos, onCloseEditor: onCloseEditor) }
             } label: {
                 Label(L10n.t("export.dest.photos"), systemImage: "photo.on.rectangle")
             }

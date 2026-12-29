@@ -274,11 +274,29 @@ final class ProjectStore: ObservableObject {
         Self.isLocalDirectory(rootDir) && Self.isLocalDirectory(trashDir)
     }
 
+    private var trashRecoveryURL: URL?
+    private var trashIndexLocked = false
+
     private func loadTrashIndex() {
         guard hasLocalTrashDirectory else { return }
-        let data = try? Data(contentsOf: trashIndexURL)
-        if data != nil { Self.setBackupExclusion(true, for: trashIndexURL) }
-        let records = data.flatMap { try? decoder.decode([VideoProject].self, from: $0) } ?? []
+        var records = [VideoProject]()
+        do {
+            records = try decoder.decode([VideoProject].self, from: Data(contentsOf: trashIndexURL))
+            Self.setBackupExclusion(true, for: trashIndexURL)
+        } catch CocoaError.fileReadNoSuchFile {
+            // Legacy backups may predate the index.
+        } catch is DecodingError {
+            let backup = rootDir.appendingPathComponent("trash.unreadable.json")
+            try? fileManager.copyItem(at: trashIndexURL, to: backup)
+            let recovery = rootDir.appendingPathComponent("trash.recovery.json")
+            trashRecoveryURL = recovery
+            indexWarning = "list.index.recovery"
+            do {
+                records = try decoder.decode([VideoProject].self, from: Data(contentsOf: recovery))
+            } catch CocoaError.fileReadNoSuchFile {
+            } catch { trashIndexLocked = true }
+        } catch { trashIndexLocked = true }
+        if trashIndexLocked { indexWarning = "list.index.locked"; return }
         // A pending entry is durable before copying starts. Only the completed copy
         // has the final name, so a restart never exposes an interrupted partial copy.
         var recovered = records.compactMap { record -> VideoProject? in
@@ -319,9 +337,10 @@ final class ProjectStore: ObservableObject {
 
     @discardableResult
     private func saveTrashIndex() -> Bool {
+        guard !trashIndexLocked else { return false }
         do {
             let data = try encoder.encode(trashedProjects + Array(pendingTrash.values))
-            try writeLocalData(data, to: trashIndexURL)
+            try writeLocalData(data, to: trashRecoveryURL ?? trashIndexURL)
             return true
         } catch {
             return false
@@ -642,7 +661,7 @@ final class ProjectStore: ObservableObject {
         // 优先 3：回收站中同名原项目的剪辑记录（导出后删除原文件，原项目保存在回收站）
         let projectBase = project.originalBaseName ?? videoFile.deletingPathExtension().lastPathComponent
         if let trashed = trashedProjects.first(where: {
-            ($0.videoFileName == project.videoFileName || $0.originalBaseName == projectBase)
+            $0.folderKey == project.folderKey && ($0.videoFileName == project.videoFileName || $0.originalBaseName == projectBase)
                 && $0.hasEditedSpans
         }) {
             let trashedKept = trashed.clips.filter { !$0.markedDelete }
@@ -741,6 +760,13 @@ final class ProjectStore: ObservableObject {
         saveIndex()
     }
 
+    private func invalidateScan() {
+        guard isScanning else { return }
+        scanGeneration &+= 1
+        isScanning = false
+        scanMessage = nil
+    }
+
     func rename(_ id: UUID, to title: String) {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
@@ -762,6 +788,7 @@ final class ProjectStore: ObservableObject {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
+        guard pendingTrash[id] == nil, !sanitizedBase.hasPrefix(".") else { return }
         if let folderURL = selectedFolderURL,
            !sanitizedBase.isEmpty,
            fileManager.fileExists(atPath: oldVideoURL.path) {
@@ -791,6 +818,7 @@ final class ProjectStore: ObservableObject {
                         )
                     }
 
+                    invalidateScan()
                     savedProjectsByFile.removeValue(forKey: ProjectKey(oldProject))
                     projects[idx].videoFileName = targetVideoURL.lastPathComponent
                     projects[idx].originalBaseName = targetVideoURL.deletingPathExtension().lastPathComponent
@@ -839,6 +867,7 @@ final class ProjectStore: ObservableObject {
     func toggleCompleted(_ id: UUID) {
         guard let idx = projects.firstIndex(where: { $0.id == id }) else { return }
         projects[idx].isCompleted = !projects[idx].completed
+        projects[idx].updatedAt = Date()
         let updated = projects[idx]
         saveIndex()
         if updated.completed {
@@ -930,6 +959,7 @@ final class ProjectStore: ObservableObject {
     }
 
     private func removeOriginalFromIndex(_ original: VideoProject, sourceURL: URL) {
+        invalidateScan()
         guard original.folderKey == folderKey(sourceURL.deletingLastPathComponent()) else { return }
         projects.removeAll { $0.id == original.id && $0.videoFileName == original.videoFileName }
         if savedProjectsByFile[ProjectKey(original)]?.id == original.id {
@@ -1019,7 +1049,10 @@ final class ProjectStore: ObservableObject {
             project.coverFileName = nil
         }
         project.videoFileName = targetURL.lastPathComponent
-        project.fileSize = try? targetURL.resourceValues(forKeys: [.fileSizeKey]).fileSize
+        invalidateScan()
+        let metadata = try? targetURL.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+        project.fileSize = metadata?.fileSize
+        project.sourceModifiedAt = metadata?.contentModificationDate
         project.deletedAt = nil
         project.updatedAt = Date()
 
