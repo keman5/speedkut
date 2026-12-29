@@ -1464,6 +1464,47 @@ extension ExportAndCacheTests {
         XCTAssertNil(reopened.originalForExport(sourceURL: source, projectID: legacy.id))
     }
 
+    func testSmartRenderPreservesPortraitHEVC() async throws {
+        let base = tempDir.appendingPathComponent("base.mp4")
+        let url = tempDir.appendingPathComponent("portrait.mp4")
+        try runFFmpeg(["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=12",
+                       "-c:v", "libx265", "-x265-params", "log-level=error:keyint=60:open-gop=0",
+                       "-tag:v", "hvc1", base.path])
+        try runFFmpeg(["-display_rotation:v:0", "90", "-i", base.path, "-c", "copy", url.path])
+        let asset = await AVURLAsset.editingAsset(for: url)
+        let clips = [reviewClip(0.5, 11.5)]
+        let result = try await MediaEngine.exportMixed(sourceURL: url, asset: asset, clips: clips,
+            outputDir: tempDir, sessionBox: ActiveExportSessionBox(), progressHandler: { _ in })
+        let output = try XCTUnwrap(result)
+        let inputTransform = try await asset.loadTracks(withMediaType: .video).first?.load(.preferredTransform)
+        let outputTransform = try await AVURLAsset(url: output).loadTracks(withMediaType: .video).first?.load(.preferredTransform)
+        XCTAssertEqual(inputTransform, outputTransform)
+        XCTAssertNotEqual(inputTransform, .identity)
+        let timeline = try await ExportTimeline.native(asset: asset, clips: clips)
+        try await timeline.validate(output)
+        try await timeline.validatePictures(output, comparing: asset, clips: clips)
+        try runFFmpeg(["-xerror", "-i", output.path, "-f", "null", "-"])
+    }
+
+    func testSmartRenderCopiesInteriorAndPreservesCuts() async throws {
+        let (store, project, url) = try await reviewSource(video: 30, audio: 30)
+        let clips = [reviewClip(0.37, 12.5), reviewClip(15.25, 29.74)]
+        let asset = await AVURLAsset.editingAsset(for: url)
+        let tracks = try await asset.loadTracks(withMediaType: .video)
+        let parts = await ExportTimeline.smartParts(source: url, track: try XCTUnwrap(tracks.first), clips: clips)
+        XCTAssertEqual(parts?.map(\.copy), [false, true, false, false, true, false])
+        XCTAssertEqual(parts?.filter(\.copy).map { $0.range.duration.seconds }, [10, 12])
+        let (manager, _) = try reviewEnqueue(store, project, url, clips: clips, replace: false)
+        let result = try await waitForExport(manager)
+        XCTAssertEqual(result.status, .completed, result.errorMessage ?? "")
+        XCTAssertEqual(result.encodingMode, .mixed)
+        let file = url.deletingLastPathComponent().appendingPathComponent(try XCTUnwrap(result.outputFileName))
+        let timeline = try await ExportTimeline.native(asset: asset, clips: clips)
+        try await timeline.validate(file)
+        try await timeline.validatePictures(file, comparing: asset, clips: clips)
+        try runFFmpeg(["-xerror", "-i", file.path, "-f", "null", "-"])
+    }
+
     func testMidGOPCutReencodesWithoutMovingSelection() async throws {
         let (store, project, url) = try await reviewSource(video: 4, audio: 4)
         let clips = [reviewClip(0.37, 1.5), reviewClip(2.25, 3.74)]

@@ -1329,13 +1329,80 @@ actor MediaEngine {
             cursor = cursor + dur
         }
 
+        return try await writeComposition(composition, outputDir: outputDir, sessionBox: sessionBox,
+                                          preferMovie: false, progressHandler: progressHandler)
+    }
+
+    /// Only render the partial GOPs. Keep the original audio continuous across internal joins.
+    nonisolated static func exportMixed(sourceURL: URL, asset: AVURLAsset, clips: [ClipSegment],
+                                        outputDir: URL, sessionBox: ActiveExportSessionBox,
+                                        progressHandler: @escaping @Sendable (Double) -> Void) async throws -> URL? {
+        guard let track = try await asset.loadTracks(withMediaType: .video).first,
+              let parts = await ExportTimeline.smartParts(source: sourceURL, track: track, clips: clips)
+        else { return nil }
+        let composition = AVMutableComposition()
+        guard let video = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)
+        else { return nil }
+        video.preferredTransform = try await track.load(.preferredTransform)
+        let size = try await track.load(.naturalSize)
+        let codec = try await track.load(.formatDescriptions).first?.mediaSubType
+        let work = outputDir.appendingPathComponent("edges-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: work) }
+        let edgeCount = parts.filter { !$0.copy }.count
+        var completed = 0
+        var cursor = CMTime.zero
+        for (index, part) in parts.enumerated() {
+            guard !sessionBox.isCancelled, !Task.isCancelled else { throw MediaEngineError.exportCancelled }
+            let range = part.range
+            if part.copy {
+                try video.insertTimeRange(range, of: track, at: cursor)
+            } else {
+                let base = completed
+                let edge = try await exportSingleChunk(sourceURL: sourceURL,
+                    chunk: ExportChunk(index: index, srcStart: range.start.seconds, srcEnd: range.end.seconds),
+                    outputURL: work.appendingPathComponent("edge_\(index).mp4"), sessionBox: sessionBox,
+                    needsDecoder: false, forceReencode: true, exactRange: range, preloadedVideoTrack: track,
+                    preferredTransform: .identity,
+                    progressHandler: { progressHandler(0.5 * (Double(base) + $0) / Double(edgeCount)) })
+                let piece = AVURLAsset(url: edge.outputURL)
+                guard let encoded = try await piece.loadTracks(withMediaType: .video).first,
+                      try await encoded.load(.naturalSize) == size,
+                      try await encoded.load(.formatDescriptions).first?.mediaSubType == codec,
+                      try await encoded.load(.timeRange).duration >= range.duration else { return nil }
+                try video.insertTimeRange(CMTimeRange(start: .zero, duration: range.duration), of: encoded, at: cursor)
+                completed += 1
+            }
+            cursor = cursor + range.duration
+        }
+        if let sound = try await asset.loadTracks(withMediaType: .audio).first {
+            guard let audio = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
+            else { return nil }
+            let bounds = try await sound.load(.timeRange)
+            cursor = .zero
+            for clip in clips {
+                let range = ExportTimeline.range(start: clip.srcStart, duration: clip.duration)
+                let overlap = CMTimeRangeGetIntersection(range, otherRange: bounds)
+                if overlap.duration.seconds > 0 {
+                    try audio.insertTimeRange(overlap, of: sound, at: cursor + (overlap.start - range.start))
+                }
+                cursor = cursor + range.duration
+            }
+        }
+        return try await writeComposition(composition, outputDir: outputDir, sessionBox: sessionBox,
+                                          preferMovie: true, progressHandler: { progressHandler(0.5 + $0 * 0.5) })
+    }
+
+    private nonisolated static func writeComposition(_ composition: AVMutableComposition, outputDir: URL,
+        sessionBox: ActiveExportSessionBox, preferMovie: Bool,
+        progressHandler: @escaping @Sendable (Double) -> Void) async throws -> URL? {
         guard let session = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough) else {
             return nil
         }
 
         let fileType: AVFileType
         let ext: String
-        if session.supportedFileTypes.contains(.mp4) {
+        if !preferMovie && session.supportedFileTypes.contains(.mp4) {
             fileType = .mp4
             ext = "mp4"
         } else if session.supportedFileTypes.contains(.mov) {
@@ -1422,6 +1489,7 @@ actor MediaEngine {
         sessionBox: ActiveExportSessionBox,
         needsDecoder: Bool? = nil,
         forceReencode: Bool = false,
+        exactRange: CMTimeRange? = nil,
         preloadedVideoTrack: AVAssetTrack? = nil,
         preloadedAudioTrack: AVAssetTrack? = nil,
         preferredTransform: CGAffineTransform? = nil,
@@ -1477,7 +1545,7 @@ actor MediaEngine {
             }
         }
 
-        let range = ExportTimeline.range(start: chunk.srcStart, duration: chunk.duration)
+        let range = exactRange ?? ExportTimeline.range(start: chunk.srcStart, duration: chunk.duration)
         let start = range.start
 
         guard let srcVideoTrack, let compVideo else {
@@ -1503,7 +1571,8 @@ actor MediaEngine {
         // 优先无损直出分片（秒级落盘且保留断点检查点），不支持或失败时自动回退重编码
         let safeCut = forceReencode ? false : await ExportTimeline.canCopyVideo(source: sourceURL, track: srcVideoTrack, ranges: [range])
         let hdr = try await srcVideoTrack.load(.mediaCharacteristics).contains(.containsHDRVideo)
-        let encodingPreset = hdr ? AVAssetExportPresetHEVCHighestQuality : AVAssetExportPresetHighestQuality
+        let hevcEdge = exactRange != nil ? try await srcVideoTrack.load(.formatDescriptions).first?.mediaSubType == .hevc : false
+        let encodingPreset = hdr || hevcEdge ? AVAssetExportPresetHEVCHighestQuality : AVAssetExportPresetHighestQuality
         let presets = !safeCut ? [encodingPreset] : [AVAssetExportPresetPassthrough, encodingPreset]
         var lastErrorMsg = L10n.t("error.unknown")
 

@@ -1069,12 +1069,12 @@ final class ExportManager: ObservableObject {
         }
         guard isCurrentRun(jobID: jobID, runToken: runToken) else { return }
 
+        var needsEdges = false
         if supportsEditing, snapshot.forceReencode != true,
-           let track = try? await sourceAsset.loadTracks(withMediaType: .video).first,
-           !(await ExportTimeline.canCopyVideo(source: sourceURL, track: track, ranges: keptClips.map {
-               ExportTimeline.range(start: $0.srcStart, duration: $0.duration)
-           })) {
-            guard resetForEncoding(jobID, runToken: runToken) else { return }
+           let track = try? await sourceAsset.loadTracks(withMediaType: .video).first {
+            needsEdges = !(await ExportTimeline.canCopyVideo(source: sourceURL, track: track, ranges: keptClips.map {
+                ExportTimeline.range(start: $0.srcStart, duration: $0.duration)
+            }))
         }
 
         while isCurrentRun(jobID: jobID, runToken: runToken),
@@ -1087,9 +1087,15 @@ final class ExportManager: ObservableObject {
                 mode = plan.resolvedEncodingMode
             } else if supportsEditing, plan.forceReencode != true, checkpoints.isEmpty, plan.preferCheckpoints != true,
                       let direct = await tryDirectExport(plan, sourceURL: sourceURL, keptClips: keptClips,
+                                                         mixedAsset: needsEdges ? sourceAsset : nil,
                                                          runToken: runToken, sessionBox: sessionBox) {
                 rendered = direct
-                mode = .passthrough
+                mode = needsEdges ? .mixed : .passthrough
+            } else if needsEdges && plan.forceReencode != true && checkpoints.isEmpty {
+                guard isCurrentRun(jobID: jobID, runToken: runToken),
+                      jobs.first(where: { $0.id == jobID })?.status == .running,
+                      resetForEncoding(jobID, runToken: runToken) else { return }
+                continue
             } else {
                 guard isCurrentRun(jobID: jobID, runToken: runToken),
                       jobs.first(where: { $0.id == jobID })?.status == .running,
@@ -1115,7 +1121,7 @@ final class ExportManager: ObservableObject {
             do {
                 try await timeline.validate(rendered)
                 try await timeline.validatePictures(rendered,
-                    comparing: plan.deleteOriginalAfterExport && supportsEditing ? sourceAsset : nil,
+                    comparing: (plan.deleteOriginalAfterExport || mode == .mixed) && supportsEditing ? sourceAsset : nil,
                     decodedSource: plan.deleteOriginalAfterExport && needsDecoder ? sourceURL : nil,
                     clips: keptClips)
             } catch {
@@ -1161,10 +1167,10 @@ final class ExportManager: ObservableObject {
     }
 
     private func tryDirectExport(_ snapshot: ExportJob, sourceURL: URL, keptClips: [ClipSegment],
-                                 runToken: UInt64, sessionBox: ActiveExportSessionBox) async -> URL? {
+                                 mixedAsset: AVURLAsset?, runToken: UInt64, sessionBox: ActiveExportSessionBox) async -> URL? {
         let jobID = snapshot.id
         let jobDir = directoryForJob(jobID)
-        let directStage = L10n.t("export.stage.direct_passthrough")
+        let directStage = L10n.t(mixedAsset == nil ? "export.stage.direct_passthrough" : "export.mode.mixed")
         updateJob(jobID, runToken: runToken) { job in
             job.stageDetail = directStage
             job.encodingMode = .pending
@@ -1176,27 +1182,25 @@ final class ExportManager: ObservableObject {
         continuedTask.update(for: runToken, title: snapshot.title, subtitle: directStage, progress: 0)
         #endif
         do {
-            if let passthroughURL = try await MediaEngine.exportDirectPassthrough(
-                sourceURL: sourceURL,
-                keptClips: keptClips,
-                outputDir: jobDir,
-                sessionBox: sessionBox,
-                progressHandler: { [weak self] prog in
-                    Task { @MainActor [weak self] in
-                        guard let self, self.isCurrentRun(jobID: jobID, runToken: runToken) else { return }
-                        let mapped = min(0.95, max(0.0, prog * 0.95))
-                        self.updateJob(jobID, runToken: runToken) { job in
-                            guard job.status == .running, mapped >= job.progress else { return }
-                            job.progress = mapped
-                        }
-                        #if os(iOS)
-                        self.continuedTask.update(for: runToken, title: snapshot.title, subtitle: directStage, progress: mapped)
-                        #endif
+            let progress: @Sendable (Double) -> Void = { [weak self] prog in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isCurrentRun(jobID: jobID, runToken: runToken) else { return }
+                    let mapped = min(0.95, max(0.0, prog * 0.95))
+                    self.updateJob(jobID, runToken: runToken) { job in
+                        guard job.status == .running, mapped >= job.progress else { return }
+                        job.progress = mapped
                     }
+                    #if os(iOS)
+                    self.continuedTask.update(for: runToken, title: snapshot.title, subtitle: directStage, progress: mapped)
+                    #endif
                 }
-            ) {
-                return passthroughURL
             }
+            if let mixedAsset {
+                return try await MediaEngine.exportMixed(sourceURL: sourceURL, asset: mixedAsset, clips: keptClips,
+                    outputDir: jobDir, sessionBox: sessionBox, progressHandler: progress)
+            }
+            return try await MediaEngine.exportDirectPassthrough(sourceURL: sourceURL, keptClips: keptClips,
+                outputDir: jobDir, sessionBox: sessionBox, progressHandler: progress)
         } catch {
             if handleInterruptionOrPause(jobID: jobID, runToken: runToken, error: error) { return nil }
         }

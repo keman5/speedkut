@@ -63,6 +63,59 @@ struct ExportTimeline: Sendable {
         return SCVideoCutsAreSync(source.path, edges, Int32(edges.count))
     }
 
+    struct RenderPart {
+        let range: CMTimeRange
+        let copy: Bool
+    }
+
+    static func smartParts(source: URL, track: AVAssetTrack, clips: [ClipSegment]) async -> [RenderPart]? {
+        guard let segments = try? await track.load(.segments), segments.count == 1,
+              let traits = try? await track.load(.mediaCharacteristics), !traits.contains(.containsHDRVideo),
+              let formats = try? await track.load(.formatDescriptions), formats.count == 1,
+              formats[0].mediaSubType == .h264 || formats[0].mediaSubType == .hevc,
+              let bounds = try? await track.load(.timeRange) else { return nil }
+        let mapping = segments[0].timeMapping
+        guard mapping.source.duration == mapping.target.duration else { return nil }
+        let offset = mapping.source.start - mapping.target.start
+        func inward(_ time: CMTime, direction: Int64) -> CMTime? {
+            if time == bounds.start || time == bounds.end { return time }
+            guard let cursor = track.makeSampleCursor(presentationTimeStamp: time + offset) else { return nil }
+            for _ in 0..<600 {
+                let point = cursor.presentationTimeStamp - offset
+                let distance = (point - time).seconds * Double(direction)
+                if cursor.currentSampleSyncInfo.sampleIsFullSync.boolValue,
+                   distance == 0 || distance >= 0.05 { return point }
+                if Task.isCancelled || cursor.stepInPresentationOrder(byCount: direction) == 0 { break }
+            }
+            return nil
+        }
+        var parts = [RenderPart]()
+        for clip in clips {
+            let range = range(start: clip.srcStart, duration: clip.duration)
+            guard range.start >= bounds.start, range.end <= bounds.end, !Task.isCancelled else { return nil }
+            guard let start = inward(range.start, direction: 1),
+                  let end = inward(range.end, direction: -1), end > start else {
+                // Leave long unseekable spans to the resumable checkpoint path.
+                guard range.duration.seconds <= 90 else { return nil }
+                parts.append(RenderPart(range: range, copy: false))
+                continue
+            }
+            if start > range.start {
+                parts.append(RenderPart(range: CMTimeRange(start: range.start, end: start), copy: false))
+            }
+            parts.append(RenderPart(range: CMTimeRange(start: start, end: end), copy: true))
+            if end < range.end {
+                parts.append(RenderPart(range: CMTimeRange(start: end, end: range.end), copy: false))
+            }
+        }
+        let copied = parts.filter(\.copy).map(\.range)
+        // Avoid starting many encoder sessions to save only a few seconds of work.
+        let edges = parts.count - copied.count
+        guard edges > 0, copied.reduce(0, { $0 + $1.duration.seconds }) >= max(2, Double(edges)),
+              await canCopyVideo(source: source, track: track, ranges: copied) else { return nil }
+        return parts
+    }
+
     // Check decoded pictures as well as container metadata. Before replacing a
     // source, compare low-resolution luminance at corresponding source/output times.
     func validatePictures(_ url: URL, comparing source: AVAsset?, decodedSource: URL? = nil,
