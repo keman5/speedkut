@@ -299,9 +299,21 @@ struct ExportTasksSheet: View {
 
                 Spacer(minLength: 8)
 
-                Text("\(pct)%")
-                    .font(ClipFlowTheme.mono(12.5, weight: .bold))
-                    .foregroundStyle(accent)
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text("\(pct)%")
+                        .font(ClipFlowTheme.mono(12.5, weight: .bold))
+                        .foregroundStyle(accent)
+
+                    if job.shouldShowElapsedDuration {
+                        if job.status == .running {
+                            TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                                elapsedBadge(for: job, at: context.date)
+                            }
+                        } else {
+                            elapsedBadge(for: job, at: job.updatedAt)
+                        }
+                    }
+                }
             }
 
             // 进度条
@@ -353,6 +365,20 @@ struct ExportTasksSheet: View {
                 .stroke(job.status == .running ? ClipFlowTheme.iosBlue.opacity(0.45) : ClipFlowTheme.borderSubtle, lineWidth: 1)
         )
         .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func elapsedBadge(for job: ExportJob, at date: Date) -> some View {
+        let formatted = ExportJob.formatElapsedDuration(
+            job.elapsedExportDuration(at: date),
+            showTenthsIfShort: job.status == .completed
+        )
+        return HStack(spacing: 3) {
+            Image(systemName: "clock")
+                .font(.system(size: 9, weight: .semibold))
+            Text(L10n.f("export.tasks.elapsed", formatted))
+                .font(ClipFlowTheme.mono(10, weight: .medium))
+        }
+        .foregroundStyle(ClipFlowTheme.textSecondary)
     }
 
     @ViewBuilder

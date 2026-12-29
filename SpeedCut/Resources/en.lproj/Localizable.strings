@@ -262,3 +262,4 @@
 "export.low_power_banner" = "Low Power Mode is on — iOS throttles hardware encoding. Turn it off for faster exports.";
 "export.mode.passthrough" = "Lossless";
 "export.mode.reencode" = "Re-encode";
+"export.tasks.elapsed" = "%@";

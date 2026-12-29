@@ -199,4 +199,348 @@ final class ExportAndCacheTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: freshPCM.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: oldReady.path))
     }
+
+    func testExportJobElapsedDurationExcludesPausedTime() {
+        let t0 = Date(timeIntervalSince1970: 1_000)
+        var job = ExportJob(
+            id: UUID(),
+            projectID: UUID(),
+            title: "Sample",
+            baseFileName: "Sample",
+            sourceFilePath: "/tmp/sample.mp4",
+            destinationType: "folder",
+            destinationFolderPath: "/tmp",
+            deleteOriginalAfterExport: false,
+            keptClipCount: 1,
+            keptClips: nil,
+            cacheDirPath: nil,
+            chunks: [ExportChunk(index: 0, srcStart: 0, srcEnd: 10)],
+            completedChunkIndices: [],
+            status: .queued,
+            pauseReason: nil,
+            progress: 0,
+            usedPassthrough: nil,
+            outputFileName: nil,
+            errorMessage: nil,
+            accumulatedExportSeconds: 0,
+            activeRunStartedAt: nil,
+            createdAt: t0,
+            updatedAt: t0
+        )
+
+        // Queue wait time (60s) must not count
+        let tStart1 = t0.addingTimeInterval(60)
+        XCTAssertEqual(job.elapsedExportDuration(at: tStart1), 0, accuracy: 0.001)
+        XCTAssertFalse(job.shouldShowElapsedDuration)
+
+        // First active run: 12.5s
+        job.status = .running
+        job.beginActiveExportRun(at: tStart1)
+        XCTAssertTrue(job.shouldShowElapsedDuration)
+        XCTAssertEqual(job.elapsedExportDuration(at: tStart1.addingTimeInterval(5)), 5.0, accuracy: 0.001)
+
+        let tPause = tStart1.addingTimeInterval(12.5)
+        job.finishActiveExportRun(at: tPause)
+        job.status = .paused
+        job.pauseReason = .user
+        // Idempotent finish must not double-count
+        job.finishActiveExportRun(at: tPause.addingTimeInterval(30))
+        XCTAssertEqual(job.elapsedExportDuration(at: tPause.addingTimeInterval(300)), 12.5, accuracy: 0.001)
+        XCTAssertTrue(job.shouldShowElapsedDuration)
+
+        // Pause duration (300s) must not count; second active run: 7.5s
+        let tResume = tPause.addingTimeInterval(300)
+        job.status = .running
+        job.pauseReason = nil
+        job.beginActiveExportRun(at: tResume)
+        XCTAssertEqual(job.elapsedExportDuration(at: tResume.addingTimeInterval(4)), 16.5, accuracy: 0.001)
+
+        let tDone = tResume.addingTimeInterval(7.5)
+        job.finishActiveExportRun(at: tDone)
+        job.status = .completed
+        XCTAssertEqual(job.elapsedExportDuration(at: tDone.addingTimeInterval(120)), 20.0, accuracy: 0.001)
+    }
+
+    func testExportJobCodableBackwardCompatibilityWithoutElapsedFields() throws {
+        let now = Date(timeIntervalSince1970: 2_000)
+        let original = ExportJob(
+            id: UUID(),
+            projectID: UUID(),
+            title: "Legacy",
+            baseFileName: "Legacy",
+            sourceFilePath: "/tmp/legacy.mp4",
+            destinationType: "photos",
+            destinationFolderPath: nil,
+            deleteOriginalAfterExport: false,
+            keptClipCount: 1,
+            keptClips: nil,
+            cacheDirPath: nil,
+            chunks: [ExportChunk(index: 0, srcStart: 0, srcEnd: 5)],
+            completedChunkIndices: [0],
+            status: .completed,
+            pauseReason: nil,
+            progress: 1.0,
+            usedPassthrough: true,
+            outputFileName: "Legacy.mp4",
+            errorMessage: nil,
+            accumulatedExportSeconds: 3.2,
+            activeRunStartedAt: nil,
+            createdAt: now,
+            updatedAt: now
+        )
+
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(original)
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        json.removeValue(forKey: "accumulatedExportSeconds")
+        json.removeValue(forKey: "activeRunStartedAt")
+        let legacyData = try JSONSerialization.data(withJSONObject: json)
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decoded = try decoder.decode(ExportJob.self, from: legacyData)
+        XCTAssertNil(decoded.accumulatedExportSeconds)
+        XCTAssertNil(decoded.activeRunStartedAt)
+        XCTAssertFalse(decoded.shouldShowElapsedDuration)
+        XCTAssertEqual(decoded.elapsedExportDuration(at: now.addingTimeInterval(100)), 0, accuracy: 0.001)
+    }
+
+    func testExportJobFormatElapsedDuration() {
+        XCTAssertEqual(ExportJob.formatElapsedDuration(0, showTenthsIfShort: false), "0s")
+        XCTAssertEqual(ExportJob.formatElapsedDuration(1.84, showTenthsIfShort: true), "1.8s")
+        XCTAssertEqual(ExportJob.formatElapsedDuration(1.84, showTenthsIfShort: false), "1s")
+        XCTAssertEqual(ExportJob.formatElapsedDuration(42.9, showTenthsIfShort: false), "42s")
+        XCTAssertEqual(ExportJob.formatElapsedDuration(75.2, showTenthsIfShort: false), "1:15")
+        XCTAssertEqual(ExportJob.formatElapsedDuration(3661.4, showTenthsIfShort: true), "1:01:01")
+    }
+
+    func testActiveExportSessionBoxTracksBackgroundCancellation() {
+        let normalBox = ActiveExportSessionBox()
+        XCTAssertFalse(normalBox.isCancelled)
+        XCTAssertFalse(normalBox.wasCancelledForBackground)
+        normalBox.cancel()
+        XCTAssertTrue(normalBox.isCancelled)
+        XCTAssertFalse(normalBox.wasCancelledForBackground)
+
+        let bgBox = ActiveExportSessionBox()
+        bgBox.cancel(forBackground: true)
+        XCTAssertTrue(bgBox.isCancelled)
+        XCTAssertTrue(bgBox.wasCancelledForBackground)
+    }
+
+    func testDeliverExportedFileDoesNotTrashOriginalWhenStagingFails() async throws {
+        let folder = tempDir.appendingPathComponent("dest_fail", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let missingStitched = tempDir.appendingPathComponent("does_not_exist.mp4")
+
+        var callbackCalled = false
+        do {
+            _ = try await MediaEngine.deliverExportedFile(
+                stitchedURL: missingStitched,
+                baseFileName: "MyClip",
+                destination: .originalFolder(folder),
+                beforeWriteToFolder: {
+                    callbackCalled = true
+                }
+            )
+            XCTFail("Expected deliverExportedFile to throw when stitched file is missing")
+        } catch {
+            // expected
+        }
+
+        XCTAssertFalse(callbackCalled, "beforeWriteToFolder must not be called when staging fails")
+        let leftovers = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+            .filter { $0.hasPrefix(".speedcut_export_") }
+        XCTAssertTrue(leftovers.isEmpty, "Leftover staging files: \(leftovers)")
+    }
+
+    func testDeliverExportedFileStagesBeforeBeforeWriteAndPreservesSource() async throws {
+        let folder = tempDir.appendingPathComponent("dest_ok", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let stitched = tempDir.appendingPathComponent("stitched.mp4")
+        let payload = Data("video-bytes".utf8)
+        try payload.write(to: stitched)
+
+        var visibleDestExistsDuringCallback = false
+        let delivered = try await MediaEngine.deliverExportedFile(
+            stitchedURL: stitched,
+            baseFileName: "MyClip",
+            destination: .originalFolder(folder),
+            beforeWriteToFolder: {
+                let expected = folder.appendingPathComponent("MyClip.mp4")
+                visibleDestExistsDuringCallback = FileManager.default.fileExists(atPath: expected.path)
+            }
+        )
+
+        XCTAssertTrue(visibleDestExistsDuringCallback, "Visible destination file must exist before beforeWriteToFolder runs")
+        XCTAssertEqual(delivered.lastPathComponent, "MyClip.mp4")
+        XCTAssertEqual(try Data(contentsOf: delivered), payload)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: stitched.path), "Source stitched file must not be removed by deliverExportedFile")
+        let leftovers = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+            .filter { $0.hasPrefix(".speedcut_export_") }
+        XCTAssertTrue(leftovers.isEmpty, "Staging temp file should be renamed to final path")
+    }
+
+    func testBuildChunksUses30SecondCheckpointsForLongVideos() {
+        let clip = ClipSegment(id: ClipSegment.newID(), srcStart: 0, srcEnd: 600, markedDelete: false, tag: "")
+        let chunks = MediaEngine.buildChunks(from: [clip])
+        XCTAssertEqual(chunks.count, 20, "10-minute video should split into 20 30s chunks (<= 24 batch size)")
+        XCTAssertEqual(chunks.first?.srcStart ?? -1, 0, accuracy: 0.001)
+        XCTAssertEqual(chunks.last?.srcEnd ?? -1, 600, accuracy: 0.001)
+    }
+
+    func testExportSingleChunkAndStitchPreservePassthroughAndExtension() async throws {
+        let baseVideo = tempDir.appendingPathComponent("src_pass.mp4")
+        try runFFmpeg([
+            "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=4",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=4",
+            "-c:v", "libx264", "-g", "30", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-shortest", baseVideo.path
+        ])
+
+        let box = ActiveExportSessionBox()
+        let r1 = try await MediaEngine.exportSingleChunk(
+            sourceURL: baseVideo,
+            chunk: ExportChunk(index: 0, srcStart: 0, srcEnd: 2),
+            outputURL: tempDir.appendingPathComponent("chunk_0.mp4"),
+            sessionBox: box,
+            needsDecoder: false,
+            progressHandler: { _ in }
+        )
+        let r2 = try await MediaEngine.exportSingleChunk(
+            sourceURL: baseVideo,
+            chunk: ExportChunk(index: 1, srcStart: 2, srcEnd: 4),
+            outputURL: tempDir.appendingPathComponent("chunk_1.mp4"),
+            sessionBox: box,
+            needsDecoder: false,
+            progressHandler: { _ in }
+        )
+
+        XCTAssertTrue(r1.usedPassthrough)
+        XCTAssertTrue(r2.usedPassthrough)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: r1.outputURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: r2.outputURL.path))
+
+        let stitched = try await MediaEngine.stitchChunks(
+            chunkURLs: [r1.outputURL, r2.outputURL],
+            outputURL: tempDir.appendingPathComponent("stitched.mp4"),
+            sessionBox: box,
+            decodedSource: false,
+            progressHandler: { _ in }
+        )
+        XCTAssertTrue(FileManager.default.fileExists(atPath: stitched.path))
+        let dur = try await AVURLAsset(url: stitched).load(.duration).seconds
+        XCTAssertEqual(dur, 4.0, accuracy: 0.25)
+    }
+
+    func testMediaInterruptionErrorDetection() {
+        let avInterrupted = NSError(domain: AVFoundationErrorDomain, code: -11847)
+        XCTAssertTrue(MediaEngine.isMediaInterruptionError(avInterrupted))
+
+        let nestedOSStatus = NSError(
+            domain: "TestDomain",
+            code: 1,
+            userInfo: [NSUnderlyingErrorKey: NSError(domain: NSOSStatusErrorDomain, code: -12903)]
+        )
+        XCTAssertTrue(MediaEngine.isMediaInterruptionError(nestedOSStatus))
+
+        let generic = NSError(domain: NSCocoaErrorDomain, code: NSFileReadUnknownError)
+        XCTAssertFalse(MediaEngine.isMediaInterruptionError(generic))
+        XCTAssertFalse(MediaEngine.isMediaInterruptionError(nil))
+    }
+
+    func testDeliverExportedFileAtomicReplacementPreservesFileAndBackup() async throws {
+        let folder = tempDir.appendingPathComponent("atomic_folder", isDirectory: true)
+        let backupDir = tempDir.appendingPathComponent("atomic_backup", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: backupDir, withIntermediateDirectories: true)
+
+        let originalURL = folder.appendingPathComponent("Clip.mp4")
+        let oldData = Data("old-video-data".utf8)
+        try oldData.write(to: originalURL)
+
+        let stitchedURL = tempDir.appendingPathComponent("stitched_new.mp4")
+        let newData = Data("new-video-data-longer".utf8)
+        try newData.write(to: stitchedURL)
+
+        var events: [String] = []
+        let backupURL = backupDir.appendingPathComponent("Clip_backup.mp4")
+        let delivered = try await MediaEngine.deliverExportedFile(
+            stitchedURL: stitchedURL,
+            baseFileName: "Clip",
+            destination: .originalFolder(folder),
+            replacingOriginalURL: originalURL,
+            backupOriginal: {
+                events.append("backup")
+                XCTAssertEqual(try? Data(contentsOf: originalURL), oldData, "Original must still exist during backup")
+                try? FileManager.default.copyItem(at: originalURL, to: backupURL)
+                return backupURL
+            },
+            commitOriginalBackup: {
+                events.append("commit")
+                XCTAssertEqual(try? Data(contentsOf: originalURL), newData, "New file must be in place before commit")
+            },
+            abortOriginalBackup: { _ in
+                events.append("abort")
+            }
+        )
+
+        XCTAssertEqual(delivered.standardizedFileURL, originalURL.standardizedFileURL)
+        XCTAssertEqual(try Data(contentsOf: delivered), newData)
+        XCTAssertEqual(try Data(contentsOf: backupURL), oldData)
+        XCTAssertEqual(events, ["backup", "commit"])
+    }
+
+    func testDeliverExportedFileDifferentExtensionWritesDestinationBeforeTrash() async throws {
+        let folder = tempDir.appendingPathComponent("diff_ext_folder", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+
+        let originalMOV = folder.appendingPathComponent("Movie.mov")
+        let oldData = Data("old-mov".utf8)
+        try oldData.write(to: originalMOV)
+
+        let stitchedMP4 = tempDir.appendingPathComponent("stitched.mp4")
+        let newData = Data("new-mp4".utf8)
+        try newData.write(to: stitchedMP4)
+
+        var destExistedWhenCallbackRan = false
+        var originalStillPresentWhenCallbackRan = false
+        let delivered = try await MediaEngine.deliverExportedFile(
+            stitchedURL: stitchedMP4,
+            baseFileName: "Movie",
+            destination: .originalFolder(folder),
+            beforeWriteToFolder: {
+                let expectedDest = folder.appendingPathComponent("Movie.mp4")
+                destExistedWhenCallbackRan = FileManager.default.fileExists(atPath: expectedDest.path)
+                originalStillPresentWhenCallbackRan = FileManager.default.fileExists(atPath: originalMOV.path)
+            },
+            replacingOriginalURL: originalMOV,
+            backupOriginal: {
+                XCTFail("backupOriginal must not be called when extensions differ")
+                return nil
+            }
+        )
+
+        XCTAssertEqual(delivered.lastPathComponent, "Movie.mp4")
+        XCTAssertEqual(try Data(contentsOf: delivered), newData)
+        XCTAssertTrue(destExistedWhenCallbackRan, "Destination must exist before post-delivery trash callback")
+        XCTAssertTrue(originalStillPresentWhenCallbackRan, "Original .mov must remain untouched until caller trashes it")
+    }
+
+    @MainActor
+    func testProjectStoreEnsureFolderAccessReturnsSelectedFolder() async throws {
+        let folder = tempDir.appendingPathComponent("scoped_folder", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let fakeVideo = folder.appendingPathComponent("sample.mp4")
+        try Data("stub".utf8).write(to: fakeVideo)
+
+        let store = ProjectStore()
+        try? await store.selectFolder(folder)
+        let resolved = store.ensureFolderAccess()
+        XCTAssertNotNil(resolved)
+        if let selected = store.selectedFolderURL {
+            XCTAssertEqual(resolved?.standardizedFileURL, selected.standardizedFileURL)
+        }
+    }
 }

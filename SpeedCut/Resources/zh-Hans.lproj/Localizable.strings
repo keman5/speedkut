@@ -262,3 +262,4 @@
 "export.low_power_banner" = "当前处于低电量模式，系统已限制硬件编码速度，关闭后可明显提速";
 "export.mode.passthrough" = "无损直出";
 "export.mode.reencode" = "重编码";
+"export.tasks.elapsed" = "耗时 %@";

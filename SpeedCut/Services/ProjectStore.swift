@@ -205,6 +205,55 @@ final class ProjectStore: ObservableObject {
         }
     }
 
+    /// 确保当前选定文件夹的安全作用域访问权限处于有效状态（切后台/唤醒后自动重新激活书签，避免重复累加引用计数）
+    @discardableResult
+    func ensureFolderAccess() -> URL? {
+        if let url = selectedFolderURL {
+            if activeScopedURL == url, fileManager.isReadableFile(atPath: url.path) {
+                return url
+            }
+            if url.startAccessingSecurityScopedResource() {
+                if let oldURL = activeScopedURL, oldURL != url {
+                    oldURL.stopAccessingSecurityScopedResource()
+                }
+                activeScopedURL = url
+                if fileManager.isReadableFile(atPath: url.path) {
+                    return url
+                }
+            }
+        }
+
+        guard let data = try? Data(contentsOf: bookmarkURL) else {
+            return selectedFolderURL
+        }
+        var isStale = false
+        guard let resolved = try? URL(
+            resolvingBookmarkData: data,
+            options: Self.bookmarkResolutionOptions,
+            relativeTo: nil,
+            bookmarkDataIsStale: &isStale
+        ) else {
+            return selectedFolderURL
+        }
+
+        let accessed = resolved.startAccessingSecurityScopedResource()
+        if accessed {
+            if let oldURL = activeScopedURL, oldURL != resolved {
+                oldURL.stopAccessingSecurityScopedResource()
+            }
+            activeScopedURL = resolved
+        }
+        selectedFolderURL = resolved
+        if isStale, let refreshed = try? resolved.bookmarkData(
+            options: Self.bookmarkCreationOptions,
+            includingResourceValuesForKeys: nil,
+            relativeTo: nil
+        ) {
+            try? refreshed.write(to: bookmarkURL, options: [.atomic])
+        }
+        return resolved
+    }
+
     func selectFolder(_ url: URL) async throws {
         ensureDirectories()
         let accessed = url.startAccessingSecurityScopedResource()
@@ -608,6 +657,51 @@ final class ProjectStore: ObservableObject {
 
     func delete(_ id: UUID) {
         moveToTrash(id)
+    }
+
+    /// 仅将原视频备份到回收站目录（优先硬链接，回退拷贝），不删除原文件夹中的原文件、不修改索引。
+    func backupOriginalToTrash(_ id: UUID) -> URL? {
+        guard let project = projects.first(where: { $0.id == id }) else { return nil }
+        ensureDirectories()
+        let srcURL = videoURL(for: project)
+        guard fileManager.fileExists(atPath: srcURL.path) else { return nil }
+        let dstURL = trashedVideoURL(for: project)
+        try? fileManager.removeItem(at: dstURL)
+        do {
+            do {
+                try fileManager.linkItem(at: srcURL, to: dstURL)
+            } catch {
+                try fileManager.copyItem(at: srcURL, to: dstURL)
+            }
+            let size = (try? fileManager.attributesOfItem(atPath: dstURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+            guard size > 0 else {
+                try? fileManager.removeItem(at: dstURL)
+                return nil
+            }
+            return dstURL
+        } catch {
+            try? fileManager.removeItem(at: dstURL)
+            return nil
+        }
+    }
+
+    /// 在目标文件已被原子替换成功后，提交回收站元数据并清理原项目缓存（不碰磁盘上的新文件）。
+    func commitTrashedOriginal(_ id: UUID) {
+        guard let idx = projects.firstIndex(where: { $0.id == id }) else { return }
+        var project = projects.remove(at: idx)
+        savedProjectsByFile.removeValue(forKey: project.videoFileName)
+        try? fileManager.removeItem(at: projectCacheDir(for: project))
+
+        project.deletedAt = Date()
+        trashedProjects.insert(project, at: 0)
+        trashedProjects.sort { ($0.deletedAt ?? .distantPast) > ($1.deletedAt ?? .distantPast) }
+        saveIndex()
+        saveTrashIndex()
+    }
+
+    /// 若原子替换失败，清理临时回收站备份（原文件夹中的原文件完好无损）。
+    func abortTrashedOriginalBackup(_ backupURL: URL) {
+        try? fileManager.removeItem(at: backupURL)
     }
 
     func moveToTrash(_ id: UUID) {

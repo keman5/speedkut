@@ -125,7 +125,7 @@ private final class HEVCResourceLoader: NSObject, AVAssetResourceLoaderDelegate 
             : data.requestedOffset + min(Int64(data.requestedLength), length - data.requestedOffset)
         try file.seek(toOffset: UInt64(start))
         while start < end && !request.isCancelled {
-            let count = Int(min(end - start, 256 * 1024))
+            let count = Int(min(end - start, 2 * 1024 * 1024))
             guard var bytes = try file.read(upToCount: count), !bytes.isEmpty else {
                 throw CocoaError(.fileReadCorruptFile)
             }
