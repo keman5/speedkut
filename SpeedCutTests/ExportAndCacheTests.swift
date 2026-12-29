@@ -1211,7 +1211,7 @@ extension ExportAndCacheTests {
         try URL(fileURLWithPath: url.path).resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true
     }
 
-    func testExistingTrashFilesExcludedWithoutChangingProjectsOrVideos() throws {
+    func testExistingProjectsVideosAndTrashAreExcludedWithoutMovingFiles() throws {
         let root = tempDir.appendingPathComponent("Documents/ClipFlow", isDirectory: true)
         let videos = root.appendingPathComponent("Videos", isDirectory: true)
         let trash = root.appendingPathComponent("Trash", isDirectory: true)
@@ -1238,10 +1238,58 @@ extension ExportAndCacheTests {
             for (i, url) in files.enumerated() {
                 XCTAssertEqual(try Data(contentsOf: url), Data([UInt8(i)]))
             }
-            for url in [root, videos, original, index] {
-                XCTAssertFalse(try isExcludedFromBackup(url))
+            for url in [root, videos, original, index, store.coversDir] {
+                XCTAssertTrue(try isExcludedFromBackup(url))
             }
+            XCTAssertEqual(try Data(contentsOf: original), Data("original".utf8))
+            XCTAssertFalse(try isExcludedFromBackup(root.deletingLastPathComponent()))
         }
+    }
+
+    func testInternalRestoreAndNewProjectWritesStayLocal() async throws {
+        let store = makeIsolatedStore()
+        let folder = store.rootDir.appendingPathComponent("Videos")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let url = folder.appendingPathComponent("new.mp4")
+        try runFFmpeg(["-f", "lavfi", "-i", "testsrc2=size=96x54:rate=25:duration=1",
+                       "-c:v", "libx264", "-preset", "ultrafast", url.path])
+        let bytes = try Data(contentsOf: url)
+        try await store.selectFolder(folder)
+        let project = try XCTUnwrap(store.projects.first)
+        XCTAssertTrue(try isExcludedFromBackup(url))
+        let moved = await store.moveToTrash(sourceURL: url, projectID: project.id)
+        XCTAssertTrue(moved)
+        let restored = await store.restoreFromTrash(project.id)
+        XCTAssertTrue(restored)
+        XCTAssertTrue(try isExcludedFromBackup(url))
+        XCTAssertEqual(try Data(contentsOf: url), bytes)
+        for name in ["projects.json", "trash.json", "folder_bookmark.bin"] {
+            XCTAssertTrue(try isExcludedFromBackup(store.rootDir.appendingPathComponent(name)))
+        }
+        let jobs = store.rootDir.appendingPathComponent("ExportJobs")
+        _ = ExportManager(jobsRootDir: jobs)
+        XCTAssertTrue(try isExcludedFromBackup(jobs))
+    }
+
+    func testVideosLinkAndSharedFileLeaveExternalOriginalAlone() throws {
+        let fm = FileManager.default
+        let root = tempDir.appendingPathComponent("Documents/ClipFlow", isDirectory: true)
+        let external = tempDir.appendingPathComponent("Documents/ClipFlow-other", isDirectory: true)
+        try fm.createDirectory(at: external, withIntermediateDirectories: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        let source = external.appendingPathComponent("active.mp4")
+        try Data([1, 2]).write(to: source)
+        let videos = root.appendingPathComponent("Videos")
+        try fm.createSymbolicLink(at: videos, withDestinationURL: external)
+        _ = makeIsolatedStore()
+        XCTAssertFalse(try isExcludedFromBackup(external))
+        XCTAssertFalse(try isExcludedFromBackup(source))
+        try fm.removeItem(at: videos)
+        try fm.createDirectory(at: videos, withIntermediateDirectories: false)
+        try fm.linkItem(at: source, to: videos.appendingPathComponent("linked.mp4"))
+        _ = makeIsolatedStore()
+        XCTAssertTrue(try isExcludedFromBackup(videos))
+        XCTAssertFalse(try isExcludedFromBackup(source))
     }
 
     func testTrashBackupExclusionDoesNotFollowSharedFiles() throws {
@@ -1249,8 +1297,8 @@ extension ExportAndCacheTests {
         let trash = root.appendingPathComponent("Trash", isDirectory: true)
         let fm = FileManager.default
         try fm.createDirectory(at: trash, withIntermediateDirectories: true)
-        let source = root.appendingPathComponent("active.mp4")
-        let other = root.appendingPathComponent("other.mp4")
+        let source = tempDir.appendingPathComponent("active.mp4")
+        let other = tempDir.appendingPathComponent("other.mp4")
         try Data([1]).write(to: source)
         try Data([2]).write(to: other)
         try fm.linkItem(at: source, to: trash.appendingPathComponent("shared.mp4"))
@@ -1263,8 +1311,9 @@ extension ExportAndCacheTests {
 
     func testTrashMigrationDoesNotFollowDirectoryLinkToVideos() throws {
         let root = tempDir.appendingPathComponent("Documents/ClipFlow", isDirectory: true)
-        let videos = root.appendingPathComponent("Videos", isDirectory: true)
+        let videos = tempDir.appendingPathComponent("External", isDirectory: true)
         let fm = FileManager.default
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
         try fm.createDirectory(at: videos, withIntermediateDirectories: true)
         let source = videos.appendingPathComponent("\(UUID().uuidString)_active.mp4")
         try Data([1]).write(to: source)

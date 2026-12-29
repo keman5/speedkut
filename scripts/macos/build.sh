@@ -3,7 +3,7 @@ set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 build_dir="$root/Build/macOS"
-app="$build_dir/Build/Products/Release/SpeedCutMac.app"
+app="$build_dir/Export/SpeedCutMac.app"
 target="/Applications/SpeedCutMac.app"
 source_plist="$root/SpeedCut/macOS/Info.plist"
 installer="$HOME/.local/bin/install-macos-app"
@@ -29,10 +29,18 @@ xcodebuild -quiet -project "$root/SpeedCut.xcodeproj" \
   -scheme SpeedCutMac -configuration Release \
   -destination "platform=macOS,arch=$(uname -m)" \
   -derivedDataPath "$build_dir" INFOPLIST_FILE="$plist" \
-  SYMROOT="$build_dir/Build/Products" OBJROOT="$build_dir/Build/Intermediates.noindex" \
   MARKETING_VERSION="$version" CURRENT_PROJECT_VERSION="$number" \
-  CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="Developer ID Application" \
-  ONLY_ACTIVE_ARCH=YES ENABLE_HARDENED_RUNTIME=YES build
+  -allowProvisioningUpdates -archivePath "$build_dir/SpeedCutMac.xcarchive" \
+  ARCHS="$(uname -m)" ONLY_ACTIVE_ARCH=YES ENABLE_HARDENED_RUNTIME=YES archive
+
+# Let Xcode provision the shared iCloud key-value store for Developer ID.
+options="$build_dir/ExportOptions.plist"
+plutil -create xml1 "$options"
+plutil -insert method -string developer-id "$options"
+plutil -insert signingStyle -string automatic "$options"
+xcodebuild -quiet -exportArchive -allowProvisioningUpdates \
+  -archivePath "$build_dir/SpeedCutMac.xcarchive" \
+  -exportPath "$build_dir/Export" -exportOptionsPlist "$options"
 
 codesign --verify --deep --strict "$app"
 built_plist="$app/Contents/Info.plist"

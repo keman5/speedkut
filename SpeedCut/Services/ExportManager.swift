@@ -159,7 +159,7 @@ struct ExportJob: Identifiable, Codable, Equatable {
 @MainActor
 final class ExportManager: ObservableObject {
     static let shared = ExportManager()
-    static let keepScreenAwakeKey = "speedcut.export.keepScreenAwake"
+    static let keepScreenAwakeKey = PreferenceKey.keepAwake.rawValue
 
     @Published private(set) var jobs: [ExportJob] = []
     @Published var showTasksSheet: Bool = false
@@ -243,6 +243,7 @@ final class ExportManager: ObservableObject {
         self.jobsRootDir = jobsRootDir
         manifestURL = jobsRootDir.appendingPathComponent("jobs.json")
         try? fileManager.createDirectory(at: jobsRootDir, withIntermediateDirectories: true)
+        ProjectStore.setBackupExclusion(true, for: jobsRootDir)
 
         loadManifest()
     }
@@ -1748,6 +1749,7 @@ final class ExportManager: ObservableObject {
         do {
             try fileManager.createDirectory(at: jobsRootDir, withIntermediateDirectories: true)
             try encoder.encode(jobs).write(to: manifestURL, options: [.atomic])
+            ProjectStore.setBackupExclusion(true, for: jobsRootDir)
             return true
         } catch {
             return false

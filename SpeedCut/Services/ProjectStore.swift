@@ -23,8 +23,8 @@ enum ProjectStoreError: LocalizedError {
 
 @MainActor
 final class ProjectStore: ObservableObject {
-    private static let sortFieldKey = "speedcut.projectList.sortField"
-    private static let sortAscendingKey = "speedcut.projectList.sortAscending"
+    private static let sortFieldKey = PreferenceKey.sortField.rawValue
+    private static let sortAscendingKey = PreferenceKey.sortAscending.rawValue
 
     @Published var sortOrder: ProjectSort {
         didSet {
@@ -74,12 +74,16 @@ final class ProjectStore: ObservableObject {
         "webm", "ivf", "flv", "wmv", "asf", "ogv", "mpg", "mpeg", "vob"
     ]
 
-    init(documentsDirectory: URL? = nil, cachesDirectory: URL? = nil) {
+    static func savedSortOrder() -> ProjectSort {
         let defaults = UserDefaults.standard
-        sortOrder = ProjectSort(
+        return ProjectSort(
             field: defaults.string(forKey: Self.sortFieldKey).flatMap(ProjectSort.Field.init(rawValue:)) ?? .date,
             ascending: defaults.bool(forKey: Self.sortAscendingKey)
         )
+    }
+
+    init(documentsDirectory: URL? = nil, cachesDirectory: URL? = nil) {
+        sortOrder = Self.savedSortOrder()
         let docs = documentsDirectory ?? fileManager.urls(for: .documentDirectory, in: .userDomainMask).first!
         let caches = cachesDirectory ?? fileManager.urls(for: .cachesDirectory, in: .userDomainMask).first!
         rootDir = docs.appendingPathComponent("ClipFlow", isDirectory: true)
@@ -101,6 +105,7 @@ final class ProjectStore: ObservableObject {
                 try? FileManager.default.removeItem(at: legacyCacheDir)
             }
         }
+        excludeExistingProjectData()
         loadSavedIndex()
         loadTrashIndex()
         restoreFolderBookmark()
@@ -116,11 +121,47 @@ final class ProjectStore: ObservableObject {
         try? fileManager.createDirectory(at: cacheDir, withIntermediateDirectories: true)
         try? fileManager.createDirectory(at: trashDir, withIntermediateDirectories: true)
         Self.setBackupExclusion(true, for: cacheDir)
-        // Trash must survive cache eviction but should stay local to this device.
+        // Only preferences live outside ClipFlow. Exclude the parent so future
+        // files and atomic replacements are covered even before the next scan.
+        Self.setBackupExclusion(true, for: rootDir)
+        guard Self.isLocalDirectory(rootDir) else { return }
+        Self.setBackupExclusion(true, for: coversDir)
         Self.setBackupExclusion(true, for: trashDir)
     }
 
-    private nonisolated static func setBackupExclusion(_ excluded: Bool, for item: URL) {
+    private static func isLocalDirectory(_ url: URL) -> Bool {
+        let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        return values?.isDirectory == true && values?.isSymbolicLink == false
+    }
+
+    private func excludeExistingProjectData() {
+        guard Self.isLocalDirectory(rootDir) else { return }
+        let videos = rootDir.appendingPathComponent("Videos", isDirectory: true)
+        for url in [videos, indexURL, bookmarkURL] where fileManager.fileExists(atPath: url.path) {
+            Self.setBackupExclusion(true, for: url)
+        }
+        // Legacy imports can be present even when another folder is selected.
+        guard Self.isLocalDirectory(videos),
+              let files = try? fileManager.contentsOfDirectory(at: videos, includingPropertiesForKeys: nil,
+                                                               options: .skipsHiddenFiles) else { return }
+        for file in files where Self.isVideoFile(file) {
+            Self.setBackupExclusion(true, for: file)
+        }
+    }
+
+    private func isInsideProjectDirectory(_ folder: URL) -> Bool {
+        guard Self.isLocalDirectory(rootDir) else { return false }
+        let root = rootDir.resolvingSymlinksInPath().standardizedFileURL.path
+        let path = folder.resolvingSymlinksInPath().standardizedFileURL.path
+        return path == root || path.hasPrefix(root + "/")
+    }
+
+    private func writeLocalData(_ data: Data, to url: URL) throws {
+        try data.write(to: url, options: [.atomic])
+        Self.setBackupExclusion(true, for: url)
+    }
+
+    nonisolated static func setBackupExclusion(_ excluded: Bool, for item: URL) {
         // A staged backup may still share its inode with a live original. The
         // directory exclusion covers it until the replace/unlink has completed.
         do {
@@ -160,12 +201,11 @@ final class ProjectStore: ObservableObject {
         }
         let all = Array(savedProjectsByFile.values)
         guard let data = try? encoder.encode(all) else { return }
-        try? data.write(to: indexURL, options: [.atomic])
+        try? writeLocalData(data, to: indexURL)
     }
 
     private var hasLocalTrashDirectory: Bool {
-        let values = try? trashDir.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-        return values?.isDirectory == true && values?.isSymbolicLink == false
+        Self.isLocalDirectory(rootDir) && Self.isLocalDirectory(trashDir)
     }
 
     private func loadTrashIndex() {
@@ -215,9 +255,7 @@ final class ProjectStore: ObservableObject {
     private func saveTrashIndex() -> Bool {
         do {
             let data = try encoder.encode(trashedProjects + Array(pendingTrash.values))
-            try data.write(to: trashIndexURL, options: [.atomic])
-            // Atomic writes create a new file outside the excluded Trash directory.
-            Self.setBackupExclusion(true, for: trashIndexURL)
+            try writeLocalData(data, to: trashIndexURL)
             return true
         } catch {
             return false
@@ -265,7 +303,7 @@ final class ProjectStore: ObservableObject {
         selectedFolderURL = url
 
         if isStale, let refreshed = try? url.bookmarkData(options: Self.bookmarkCreationOptions, includingResourceValuesForKeys: nil, relativeTo: nil) {
-            try? refreshed.write(to: bookmarkURL, options: [.atomic])
+            try? writeLocalData(refreshed, to: bookmarkURL)
         }
 
         Task {
@@ -319,7 +357,7 @@ final class ProjectStore: ObservableObject {
             includingResourceValuesForKeys: nil,
             relativeTo: nil
         ) {
-            try? refreshed.write(to: bookmarkURL, options: [.atomic])
+            try? writeLocalData(refreshed, to: bookmarkURL)
         }
         return resolved
     }
@@ -339,7 +377,7 @@ final class ProjectStore: ObservableObject {
         selectedFolderURL = url
 
         if let bookmark = try? url.bookmarkData(options: Self.bookmarkCreationOptions, includingResourceValuesForKeys: nil, relativeTo: nil) {
-            try? bookmark.write(to: bookmarkURL, options: [.atomic])
+            try? writeLocalData(bookmark, to: bookmarkURL)
         }
 
         await refreshFolder()
@@ -371,8 +409,10 @@ final class ProjectStore: ObservableObject {
 
         var scanned: [VideoProject] = []
         let total = fileURLs.count
+        let localFolder = isInsideProjectDirectory(folderURL)
 
         for (idx, fileURL) in fileURLs.enumerated() {
+            if localFolder { Self.setBackupExclusion(true, for: fileURL) }
             let fileName = fileURL.lastPathComponent
             let metadata = try? fileURL.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
             let modDate = metadata?.contentModificationDate ?? Date()
@@ -867,6 +907,7 @@ final class ProjectStore: ObservableObject {
             restoringTrash.remove(id)
         }
         let srcURL = trashedVideoURL(for: project)
+        let localFolder = isInsideProjectDirectory(folderURL)
         let targetURL = uniqueDestinationURL(in: folderURL, preferredFileName: project.videoFileName)
         if project.duration <= 0 {
             // Legacy backup without a saved project: rebuild its initial clip before restoring.
@@ -881,8 +922,9 @@ final class ProjectStore: ObservableObject {
             try await Task.detached(priority: .utility) {
                 // Clear the file flag while the directory still excludes it. A move
                 // across volumes can copy metadata to a provider we cannot edit.
-                Self.setBackupExclusion(false, for: srcURL)
+                if !localFolder { Self.setBackupExclusion(false, for: srcURL) }
                 try FileManager.default.moveItem(at: srcURL, to: targetURL)
+                if localFolder { Self.setBackupExclusion(true, for: targetURL) }
             }.value
         } catch {
             Self.setBackupExclusion(true, for: srcURL)

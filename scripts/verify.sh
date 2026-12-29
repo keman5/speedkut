@@ -74,8 +74,15 @@ echo "PASS: 静态红线扫描通过"
 
 echo "=== [2/5] 生成 Xcode 工程 ==="
 xcodegen generate --spec project.yml
+# Both apps must use the same settings store, even though their bundle IDs differ.
+for entitlements in SpeedCut/SpeedCut.entitlements SpeedCut/macOS/SpeedCutMac.entitlements; do
+  if [[ "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.developer.ubiquity-kvstore-identifier' "$entitlements")" != '$(TeamIdentifierPrefix)com.speedcut.clipflow' ]]; then
+    echo "FAIL: iCloud settings store mismatch in $entitlements" >&2
+    exit 1
+  fi
+done
 
-echo "=== [3/5] 后台运行 SpeedCutMacTests（含回收站备份排除与恢复、搓轨音调、未缓存试听、长 GOP 反滑预览、松手定位、音画同步、iOS 波形、低电量实时解码、跨页正反拖动像素对比、冷启动松手落帧） ==="
+echo "=== [3/5] 后台运行 SpeedCutMacTests（含项目和回收站备份排除、外部视频保护、iCloud 设置同步、搓轨音调、未缓存试听、长 GOP 反滑预览、松手定位、音画同步、iOS 波形、低电量实时解码、跨页正反拖动像素对比、冷启动松手落帧） ==="
 test_host_settings=(GENERATE_INFOPLIST_FILE=YES INFOPLIST_KEY_LSBackgroundOnly=YES)
 TEST_DD="$ROOT/Build/VerifyTests"
 xcodebuild -quiet -project SpeedCut.xcodeproj \

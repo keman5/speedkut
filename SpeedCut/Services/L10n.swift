@@ -19,7 +19,7 @@ enum AppLanguage: String, CaseIterable, Identifiable {
 
 /// 线程安全的中英双语本地化入口，支持「跟随系统 / 简体中文 / English」实时切换
 enum L10n {
-    fileprivate static let storageKey = "speedcut_app_language"
+    fileprivate static let storageKey = PreferenceKey.language.rawValue
     private static let lock = NSLock()
     private static var cachedLanguage: AppLanguage = {
         if let raw = UserDefaults.standard.string(forKey: storageKey),

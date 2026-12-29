@@ -5,6 +5,12 @@ import SwiftUI
 struct SpeedCutApp: App {
     @StateObject private var languageManager = LanguageManager.shared
 
+    init() {
+        if NSClassFromString("XCTestCase") == nil {
+            SettingsSync.shared.start()
+        }
+    }
+
     var body: some Scene {
         WindowGroup {
             RootTabView()

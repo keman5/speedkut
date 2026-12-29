@@ -215,7 +215,7 @@ struct ShortcutKey: Codable, Equatable, Hashable {
 final class ShortcutStore: ObservableObject {
     static let shared = ShortcutStore()
 
-    private static let storageKey = "clipflow.shortcuts.v3"
+    private static let storageKey = PreferenceKey.shortcuts.rawValue
 
     @Published private(set) var bindings: [ShortcutAction: ShortcutKey] = [:]
 
@@ -265,7 +265,7 @@ final class ShortcutStore: ObservableObject {
         save()
     }
 
-    private func load() {
+    func load() {
         var merged: [ShortcutAction: ShortcutKey] = [:]
         for action in ShortcutAction.allCases {
             merged[action] = action.defaultKey

@@ -56,6 +56,10 @@ targets:
           - UIInterfaceOrientationLandscapeRight
         NSPhotoLibraryUsageDescription: 轻剪需要访问您的相册以导入视频素材并保存导出的剪辑成品。
         NSPhotoLibraryAddUsageDescription: 轻剪需要将导出完成的视频保存到您的相册。
+    entitlements:
+      path: SpeedCut/SpeedCut.entitlements
+      properties:
+        com.apple.developer.ubiquity-kvstore-identifier: "$(TeamIdentifierPrefix)com.speedcut.clipflow"
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.speedcut.clipflow
@@ -85,6 +89,8 @@ targets:
         NSPhotoLibraryAddUsageDescription: 轻剪需要将导出完成的视频保存到您的相册。
     entitlements:
       path: SpeedCut/macOS/SpeedCutMac.entitlements
+      properties:
+        com.apple.developer.ubiquity-kvstore-identifier: "$(TeamIdentifierPrefix)com.speedcut.clipflow"
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.speedcut.clipflow.mac

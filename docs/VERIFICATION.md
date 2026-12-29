@@ -9,7 +9,7 @@
 | INV-1 | **跨线程指针生命周期同寿** | 任何传给后台或 C 线程的裸指针（`mapped`、`SCScrubSharedState` 等），必须由统一的 `PCMStreamContext` 强持有并在 `deinit` 中释放；后台任务必须捕获 `context` 直至 C/Swift 写入彻底返回。取消路径（`ok == false`）严禁再写入 `validSampleCount`。 |
 | INV-2 | **跨线程原子配对序与独占性** | `SCAtomicLoadU64` 必须使用 `memory_order_acquire`，`SCAtomicStoreU64` 必须使用 `memory_order_release`。所有并发读写的原子状态统一置于堆分配 C 结构体 `SCScrubSharedState` 中，严禁对 Swift class 存储属性并发 `&` 取址。 |
 | INV-3 | **时间轴半开区间与单调播放** | `resolve(timelineTime:)` 必须按 `[tlStart, tlEnd)` 映射（仅尾段闭区间含 `total`）。播放期间必须锁定 `activePlaybackClipIndex`，禁止因 `outputLatency` 补偿回写 `currentTime` 导致跨切点死循环；切段判定统一基于同一延迟补偿基准并带尾音兜底超时。 |
-| INV-4 | **缓存完整性与源文件指纹绑定** | PCM、波形、720p 代理与预导出缓存全部绑定 `mtime_size` 指纹。创建新流式 PCM 文件前必须先移除旧 `.ready` 标记；大体积缓存一律放在 `Library/Caches` 并标记 `isExcludedFromBackup = true`，统一受 `MediaCacheManager` 1.5 GB LRU 配额管理。回收站保留在 `Documents/ClipFlow/Trash`，目录、独立视频和 `trash.json` 排除系统备份。恢复视频时清除文件的排除标记。 |
+| INV-4 | **缓存完整性与源文件指纹绑定** | PCM、波形、720p 代理与预导出缓存全部绑定 `mtime_size` 指纹。创建新流式 PCM 文件前必须先移除旧 `.ready` 标记；大体积缓存一律放在 `Library/Caches` 并标记 `isExcludedFromBackup = true`，统一受 `MediaCacheManager` 1.5 GB LRU 配额管理。整个 `Documents/ClipFlow` 排除系统备份，包含原片、回收站、封面、项目索引、书签和导出任务。恢复到内部目录时继续排除，恢复到外部目录时清除轻剪的排除标记。 |
 | INV-5 | **单写者与预导出取消隔离** | 任何新编辑或正式导出开始前必须先取消 `PreExportCoordinator` 在途任务；`PreExportCache.pruneStale` 跳过 `tmp_` 前缀文件，严禁误删活跃临时分片。 |
 | INV-6 | **音频永不静默降级与无爆音包络** | `hasSamples(at:)` 必须校验 `isReady && engine.isRunning`。引擎恢复失败立刻降级回 `AVPlayer` 原声，且播放中途不在当前片段内硬切静音。增益变化必须经过限速斜坡（≥ 8ms）与半余弦交叉淡化（≥ 5ms）；快搓/跳搓绝不能将速度归零静音。 |
 | INV-7 | **实时路径零阻塞** | CoreAudio 渲染回调零锁、零堆分配、零 ObjC。120Hz `onDisplayLinkTick` 零磁盘 I/O 与零 XPC 查询（`outputLatency` 仅通过通知缓存）。项目打开时的 `open` / `ftruncate` / `mmap` / `madvise` / JSON 读取全部在后台线程执行。 |
@@ -44,7 +44,10 @@
   - 验证 1 分片、5 分片、35 分片（强制触发分层归并路径）导出产物经 `ffprobe` 检查：总时长误差 ≤ 2 帧、PTS 严格单调递增、无重复帧/回跳、音画时长差 ≤ 50ms。
   - 验证 `PreExportCache.pruneStale` 跳过 `tmp_` 临时文件，`PreExportCoordinator` 编辑/导出并发不产生竞态。
   - 验证损坏/中断 `.ready` 标记不命中缓存、源文件替换使缓存失效、`Library/Caches` 与 `isExcludedFromBackup` 配置生效。
-  - 用 40 个旧版回收站视频连续启动两次，核对文件内容和备份标记。覆盖移入、导出替换、恢复、索引原子重写及硬链接和符号链接，确保正常项目和原片仍可备份。
+  - 用 40 个旧版回收站视频连续启动两次，核对文件内容和备份标记。覆盖移入、导出替换、恢复、索引原子重写及硬链接和符号链接，确保轻剪目录内的数据仅保存在本机，外部文件夹的备份策略不变。
+- **设置同步**（`SettingsSyncTests.swift`）
+  - 仅允许语言、排序字段和方向、筛选、导出后删除原片、导出时常亮及快捷键使用同一个 iCloud 键值存储。验证首次合并、双向更新、无效值过滤和防止回写。
+  - 在签名的 iOS 和 macOS 应用中核对 `com.apple.developer.ubiquity-kvstore-identifier` 相同。用相同 Apple 账户验证实际同步，后台单元测试使用隔离存储。
 
 - **导出安全回归**（`ExportAndCacheTests.swift`）
   - 校验每轨有效区间，覆盖音轨超出视频尾部、选段不含音频、成品仅部分音频或视频、缺失半秒的情形。

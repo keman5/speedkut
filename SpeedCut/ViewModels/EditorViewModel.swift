@@ -62,7 +62,7 @@ final class EditorViewModel: ObservableObject {
     private let onDeleteOriginal: (() -> Void)?
     private let onRestoreOriginal: (() -> Void)?
     private var lastExportedToFolder: Bool = false
-    private static let deleteOriginalPrefKey = "speedcut.export.deleteOriginalAfterExport"
+    private static let deleteOriginalPrefKey = PreferenceKey.deleteOriginal.rawValue
     private var persistWorkItem: DispatchWorkItem?
     private var loadWaveTask: Task<Void, Never>?
     private var loadPCMTask: Task<Void, Never>?

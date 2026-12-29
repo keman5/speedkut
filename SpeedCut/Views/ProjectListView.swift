@@ -6,7 +6,7 @@ import AppKit
 #endif
 import UniformTypeIdentifiers
 
-private enum ProjectFilter: String, CaseIterable, Identifiable {
+enum ProjectFilter: String, CaseIterable, Identifiable {
     case all
     case unedited
     case completed
@@ -107,6 +107,18 @@ struct RootTabView: View {
         .onAppear {
             ExportManager.shared.attachStore(store)
         }
+        .onReceive(SettingsSync.shared.applied) { keys in
+            if keys.contains(.language),
+               let raw = UserDefaults.standard.string(forKey: PreferenceKey.language.rawValue),
+               let language = AppLanguage(rawValue: raw) {
+                languageManager.language = language
+            }
+            if keys.contains(.shortcuts) { ShortcutStore.shared.load() }
+            if keys.contains(.keepAwake) { ExportManager.shared.syncRuntimeState() }
+            if !keys.isDisjoint(with: [.sortField, .sortAscending]) {
+                store.sortOrder = ProjectStore.savedSortOrder()
+            }
+        }
         .sheet(isPresented: $showTrashSheet) {
             TrashSheetView(store: store)
                 .environmentObject(languageManager)
@@ -125,7 +137,7 @@ struct ProjectListView: View {
     @Binding var showExportTasksSheet: Bool
 
     @State private var showFolderPicker = false
-    @AppStorage("speedcut.projectList.selectedFilter") private var selectedFilter: ProjectFilter = .all
+    @AppStorage(PreferenceKey.filter.rawValue) private var selectedFilter: ProjectFilter = .all
     @State private var visitedFilters: Set<ProjectFilter> = []
     @State private var revealedRowID: UUID?
 
@@ -1759,7 +1771,7 @@ private struct SettingsView: View {
     @ObservedObject private var exportManager = ExportManager.shared
     @Binding var showTrashSheet: Bool
     @Binding var showExportTasksSheet: Bool
-    @AppStorage("speedcut.export.deleteOriginalAfterExport") private var deleteOriginalAfterExport = true
+    @AppStorage(PreferenceKey.deleteOriginal.rawValue) private var deleteOriginalAfterExport = true
     #if os(iOS)
     @AppStorage(ExportManager.keepScreenAwakeKey) private var keepScreenAwake = true
     #endif
