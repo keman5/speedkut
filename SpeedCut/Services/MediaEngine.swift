@@ -1501,9 +1501,43 @@ actor MediaEngine {
         return false
     }
 
+    nonisolated static func validateExportedVideo(
+        at url: URL,
+        expectedDuration: Double,
+        expectVideo: Bool,
+        expectAudio: Bool
+    ) async throws {
+        let fm = FileManager.default
+        let size = (try? fm.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
+        guard size > 0 else {
+            throw MediaEngineError.exportFailed(L10n.t("export.error.validation_failed"))
+        }
+
+        let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+        let videoTracks = (try? await asset.loadTracks(withMediaType: .video)) ?? []
+        let audioTracks = (try? await asset.loadTracks(withMediaType: .audio)) ?? []
+        if expectVideo && videoTracks.isEmpty {
+            throw MediaEngineError.exportFailed(L10n.t("export.error.validation_failed"))
+        }
+        if expectAudio && audioTracks.isEmpty {
+            throw MediaEngineError.exportFailed(L10n.t("export.error.validation_failed"))
+        }
+
+        let actualDuration = (try? await asset.load(.duration).seconds) ?? 0
+        guard actualDuration.isFinite, actualDuration > 0.05 else {
+            throw MediaEngineError.exportFailed(L10n.t("export.error.validation_failed"))
+        }
+        if expectedDuration > 0.5 {
+            let tolerance = max(2.0, expectedDuration * 0.08)
+            if abs(actualDuration - expectedDuration) > tolerance {
+                throw MediaEngineError.exportFailed(L10n.t("export.error.validation_failed"))
+            }
+        }
+    }
+
     /// 单次无损直出通道（AVAssetExportPresetPassthrough）：
     /// 优先输出 .mp4，若仅支持 .mov（如 iPhone 杜比视界/特殊音轨）则无损直出 .mov，避免回退到全量重编码。
-    /// 返回写出的成品文件 URL（stitched.mp4 / stitched.mov），返回 `nil` 表示不支持直出或非取消错误，交由调用方回退至分片重编码。
+    /// 返回写出的成品文件 URL（stitched.mp4 / stitched.mov），返回 `nil` 表示不支持直出或非取消错误，交由调用方回退至分片导出。
     nonisolated static func exportDirectPassthrough(
         sourceURL: URL,
         keptClips: [ClipSegment],
@@ -1525,6 +1559,7 @@ actor MediaEngine {
 
         let srcVideoTrack = try? await asset.loadTracks(withMediaType: .video).first
         let srcAudioTrack = try? await asset.loadTracks(withMediaType: .audio).first
+        guard srcVideoTrack != nil || srcAudioTrack != nil else { return nil }
 
         let compVideo = srcVideoTrack != nil
             ? composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)
@@ -1532,6 +1567,9 @@ actor MediaEngine {
         let compAudio = srcAudioTrack != nil
             ? composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
             : nil
+
+        let videoRange = srcVideoTrack != nil ? (try? await srcVideoTrack?.load(.timeRange)) : nil
+        let audioRange = srcAudioTrack != nil ? (try? await srcAudioTrack?.load(.timeRange)) : nil
 
         if let srcVideoTrack, let compVideo,
            let transform = try? await srcVideoTrack.load(.preferredTransform) {
@@ -1548,10 +1586,27 @@ actor MediaEngine {
             let range = CMTimeRange(start: start, duration: dur)
 
             if let srcVideoTrack, let compVideo {
-                try? compVideo.insertTimeRange(range, of: srcVideoTrack, at: cursor)
+                let effectiveVideoRange = videoRange.map { CMTimeRangeGetIntersection(range, otherRange: $0) } ?? range
+                guard effectiveVideoRange.duration.seconds > 0.01 else {
+                    throw MediaEngineError.exportFailed(L10n.t("export.error.validation_failed"))
+                }
+                do {
+                    try compVideo.insertTimeRange(effectiveVideoRange, of: srcVideoTrack, at: cursor)
+                } catch {
+                    return nil
+                }
             }
             if let srcAudioTrack, let compAudio {
-                try? compAudio.insertTimeRange(range, of: srcAudioTrack, at: cursor)
+                let effectiveAudioRange = audioRange.map { CMTimeRangeGetIntersection(range, otherRange: $0) } ?? range
+                if effectiveAudioRange.duration.seconds > 0.01 {
+                    let audioOffset = CMTimeSubtract(effectiveAudioRange.start, start)
+                    let audioAt = CMTimeAdd(cursor, CMTimeMaximum(.zero, audioOffset))
+                    do {
+                        try compAudio.insertTimeRange(effectiveAudioRange, of: srcAudioTrack, at: audioAt)
+                    } catch {
+                        return nil
+                    }
+                }
             }
             cursor = cursor + dur
         }
@@ -1619,7 +1674,7 @@ actor MediaEngine {
     }
 
     /// 将保留片段切分为不超过 `maxChunkDuration` 秒的检查点分片，支持随时暂停与断点续导
-    nonisolated static func buildChunks(from keptClips: [ClipSegment], maxChunkDuration: Double = 30.0) -> [ExportChunk] {
+    nonisolated static func buildChunks(from keptClips: [ClipSegment], maxChunkDuration: Double = 90.0) -> [ExportChunk] {
         var chunks: [ExportChunk] = []
         var idx = 0
         for clip in keptClips {
@@ -1796,15 +1851,18 @@ actor MediaEngine {
     }
 
     /// 分层无损归并拼接（每批最多 24 个分片，全程保留 Edit List / AAC priming / 帧时间戳精度，支持 .mp4 / .mov 无损直出）
-    /// 返回实际写出的成品路径（可能是 `.mp4` 或 `.mov`）
+    /// 传入 `batchCachePrefix` 时持久化确定性中间批次，中断恢复后直接复用避免重复合并。
+    /// 返回 `(outputURL, usedPassthrough)`。
     @discardableResult
     nonisolated static func stitchChunks(
         chunkURLs: [URL],
         outputURL: URL,
         sessionBox: ActiveExportSessionBox,
         decodedSource: Bool = false,
+        batchCachePrefix: String? = nil,
+        stageProgressHandler: (@Sendable (Int, Int, Double) -> Void)? = nil,
         progressHandler: @escaping @Sendable (Double) -> Void
-    ) async throws -> URL {
+    ) async throws -> (outputURL: URL, usedPassthrough: Bool) {
         _ = decodedSource
         guard !chunkURLs.isEmpty else {
             throw MediaEngineError.noKeptClips
@@ -1814,6 +1872,13 @@ actor MediaEngine {
         }
 
         let fm = FileManager.default
+        for url in chunkURLs {
+            let size = (try? fm.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
+            guard size > 0 else {
+                throw MediaEngineError.exportFailed(L10n.t("export.error.missing_chunk"))
+            }
+        }
+
         let workDir = outputURL.deletingLastPathComponent()
         try? fm.createDirectory(at: workDir, withIntermediateDirectories: true)
 
@@ -1826,75 +1891,153 @@ actor MediaEngine {
             } catch {
                 try fm.copyItem(at: chunkURLs[0], to: finalURL)
             }
+            stageProgressHandler?(1, 1, 1.0)
             progressHandler(1.0)
-            return finalURL
+            return (finalURL, true)
         }
 
         let maxBatchSize = 24
         if chunkURLs.count <= maxBatchSize {
-            return try await stitchBatchWithComposition(
+            let res = try await stitchBatchWithComposition(
                 chunkURLs: chunkURLs,
                 outputURL: outputURL,
-                sessionBox: sessionBox,
-                progressHandler: progressHandler
-            )
+                sessionBox: sessionBox
+            ) { p in
+                stageProgressHandler?(1, 1, p)
+                progressHandler(p)
+            }
+            return res
         }
 
-        // 分层批处理归并：每轮每批最多打开 24 个分片，中间产物使用 tmp_stitch_batch_* 并在完成后立即清理
-        var currentLevel = chunkURLs
+        // 预先规划层级与每批叶子权重，按实际读写量分配进度
+        var levelLeafCounts = Array(repeating: 1, count: chunkURLs.count)
+        var totalLeafWork = 0
+        var totalBatches = 0
+        while levelLeafCounts.count > maxBatchSize {
+            var nextLeafCounts: [Int] = []
+            var start = 0
+            while start < levelLeafCounts.count {
+                let end = min(levelLeafCounts.count, start + maxBatchSize)
+                let sliceWeight = levelLeafCounts[start..<end].reduce(0, +)
+                if end - start > 1 {
+                    totalLeafWork += sliceWeight
+                    totalBatches += 1
+                }
+                nextLeafCounts.append(sliceWeight)
+                start = end
+            }
+            levelLeafCounts = nextLeafCounts
+        }
+        totalLeafWork += levelLeafCounts.reduce(0, +)
+        totalBatches += 1
+        let safeTotalWork = Double(max(1, totalLeafWork))
+        let plannedTotalBatches = totalBatches
+
+        var currentLevel = chunkURLs.map { (url: $0, weight: 1) }
         var tempBatches: [URL] = []
         defer {
-            for temp in tempBatches {
-                try? fm.removeItem(at: temp)
+            if batchCachePrefix == nil {
+                for temp in tempBatches {
+                    try? fm.removeItem(at: temp)
+                }
             }
         }
 
-        let totalExpectedBatches = max(1, Int(ceil(Double(chunkURLs.count) / Double(maxBatchSize))) + 1)
+        var completedLeafWork = 0.0
         var completedBatches = 0
+        var levelIndex = 0
+        var allPassthrough = true
 
         while currentLevel.count > maxBatchSize {
-            var nextLevel: [URL] = []
+            var nextLevel: [(url: URL, weight: Int)] = []
             var start = 0
+            var batchIndex = 0
             while start < currentLevel.count {
                 if sessionBox.isCancelled || Task.isCancelled {
                     throw MediaEngineError.exportCancelled
                 }
                 let end = min(currentLevel.count, start + maxBatchSize)
                 let slice = Array(currentLevel[start..<end])
+                let sliceWeight = slice.reduce(0) { $0 + $1.weight }
                 if slice.count == 1 {
                     nextLevel.append(slice[0])
                     start = end
                     continue
                 }
-                let batchOut = workDir.appendingPathComponent("tmp_stitch_batch_\(completedBatches)_\(UUID().uuidString).mp4")
-                let baseProg = Double(completedBatches) / Double(totalExpectedBatches)
-                let spanProg = 1.0 / Double(totalExpectedBatches)
-                let actualBatchOut = try await stitchBatchWithComposition(
-                    chunkURLs: slice,
-                    outputURL: batchOut,
-                    sessionBox: sessionBox
-                ) { p in
-                    progressHandler(min(0.99, baseProg + p * spanProg))
+
+                let batchNumber = completedBatches + 1
+                let baseProg = completedLeafWork / safeTotalWork
+                let spanProg = Double(sliceWeight) / safeTotalWork
+
+                // 若启用了确定性批次缓存，检查是否可复用上次中断前完成的中间批次
+                var reusedBatchURL: URL?
+                if let prefix = batchCachePrefix {
+                    for ext in ["mp4", "mov"] {
+                        let candidate = workDir.appendingPathComponent("\(prefix)_L\(levelIndex)_B\(batchIndex).\(ext)")
+                        let size = (try? fm.attributesOfItem(atPath: candidate.path)[.size] as? NSNumber)?.int64Value ?? 0
+                        if size > 0,
+                           let dur = try? await AVURLAsset(url: candidate).load(.duration).seconds,
+                           dur.isFinite, dur > 0.05 {
+                            reusedBatchURL = candidate
+                            break
+                        }
+                    }
                 }
-                tempBatches.append(actualBatchOut)
-                nextLevel.append(actualBatchOut)
+
+                let actualBatchOut: URL
+                if let reused = reusedBatchURL {
+                    actualBatchOut = reused
+                } else {
+                    let batchName = batchCachePrefix.map { "\($0)_L\(levelIndex)_B\(batchIndex).mp4" }
+                        ?? "tmp_stitch_batch_\(completedBatches)_\(UUID().uuidString).mp4"
+                    let batchOut = workDir.appendingPathComponent(batchName)
+                    let batchResult = try await stitchBatchWithComposition(
+                        chunkURLs: slice.map(\.url),
+                        outputURL: batchOut,
+                        sessionBox: sessionBox
+                    ) { p in
+                        let overall = min(0.99, baseProg + p * spanProg)
+                        stageProgressHandler?(batchNumber, plannedTotalBatches, overall)
+                        progressHandler(overall)
+                    }
+                    actualBatchOut = batchResult.outputURL
+                    allPassthrough = allPassthrough && batchResult.usedPassthrough
+                    if batchCachePrefix == nil {
+                        tempBatches.append(actualBatchOut)
+                    }
+                }
+
+                completedLeafWork += Double(sliceWeight)
                 completedBatches += 1
+                let doneProg = min(0.99, completedLeafWork / safeTotalWork)
+                stageProgressHandler?(batchNumber, totalBatches, doneProg)
+                progressHandler(doneProg)
+
+                nextLevel.append((actualBatchOut, sliceWeight))
+                batchIndex += 1
                 start = end
             }
             currentLevel = nextLevel
+            levelIndex += 1
         }
 
-        let baseProg = Double(completedBatches) / Double(max(1, completedBatches + 1))
-        let spanProg = 1.0 - baseProg
-        let finalURL = try await stitchBatchWithComposition(
-            chunkURLs: currentLevel,
+        let finalWeight = Double(currentLevel.reduce(0) { $0 + $1.weight })
+        let baseProg = completedLeafWork / safeTotalWork
+        let spanProg = finalWeight / safeTotalWork
+        let finalBatchNumber = totalBatches
+        let finalResult = try await stitchBatchWithComposition(
+            chunkURLs: currentLevel.map(\.url),
             outputURL: outputURL,
             sessionBox: sessionBox
         ) { p in
-            progressHandler(min(1.0, baseProg + p * spanProg))
+            let overall = min(1.0, baseProg + p * spanProg)
+            stageProgressHandler?(finalBatchNumber, plannedTotalBatches, overall)
+            progressHandler(overall)
         }
+        allPassthrough = allPassthrough && finalResult.usedPassthrough
+        stageProgressHandler?(totalBatches, totalBatches, 1.0)
         progressHandler(1.0)
-        return finalURL
+        return (finalResult.outputURL, allPassthrough)
     }
 
     @discardableResult
@@ -1903,7 +2046,7 @@ actor MediaEngine {
         outputURL: URL,
         sessionBox: ActiveExportSessionBox,
         progressHandler: @escaping @Sendable (Double) -> Void
-    ) async throws -> URL {
+    ) async throws -> (outputURL: URL, usedPassthrough: Bool) {
         let fm = FileManager.default
         let composition = AVMutableComposition()
         let compVideo = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)
@@ -1928,7 +2071,9 @@ actor MediaEngine {
             } else {
                 chunkDur = (try? await asset.load(.duration)) ?? .zero
             }
-            guard chunkDur.seconds > 0.01 else { continue }
+            guard chunkDur.seconds > 0.01 else {
+                throw MediaEngineError.exportFailed(L10n.t("export.error.missing_chunk"))
+            }
             let range = CMTimeRange(start: .zero, duration: chunkDur)
 
             if let vTrack, let compVideo {
@@ -1943,7 +2088,7 @@ actor MediaEngine {
                 let aRange = (try? await aTrack.load(.timeRange)) ?? range
                 let safeAudioDur = CMTimeMinimum(chunkDur, aRange.duration)
                 if safeAudioDur.seconds > 0.01 {
-                    try? compAudio.insertTimeRange(CMTimeRange(start: .zero, duration: safeAudioDur), of: aTrack, at: cursor)
+                    try compAudio.insertTimeRange(CMTimeRange(start: aRange.start, duration: safeAudioDur), of: aTrack, at: cursor)
                     hasAudio = true
                 }
             }
@@ -2006,7 +2151,7 @@ actor MediaEngine {
                 try? fm.removeItem(at: finalURL)
                 try fm.moveItem(at: tmpURL, to: finalURL)
                 progressHandler(1.0)
-                return finalURL
+                return (finalURL, preset == AVAssetExportPresetPassthrough)
             case .cancelled:
                 try? fm.removeItem(at: tmpURL)
                 throw MediaEngineError.exportCancelled
@@ -2072,12 +2217,16 @@ actor MediaEngine {
                 throw error
             }
 
-            // 同目录同扩展名替换原文件：先备份到回收站，再内核级原子替换（任意时刻文件夹里都不会没有文件）
+            // 同目录同扩展名替换原文件：先备份到回收站，再内核级原子替换（备份失败立即中止，绝不静默删原片）
             if let originalURL = replacingOriginalURL,
                originalURL.deletingLastPathComponent().standardizedFileURL == folderURL.standardizedFileURL,
                originalURL.pathExtension.lowercased() == ext,
                fm.fileExists(atPath: originalURL.path),
-               let backupURL = await backupOriginal?() {
+               let backupOriginal {
+                guard let backupURL = await backupOriginal() else {
+                    try? fm.removeItem(at: stagedURL)
+                    throw MediaEngineError.exportFailed(L10n.t("export.error.backup_failed"))
+                }
                 do {
                     let replaced = try fm.replaceItemAt(originalURL, withItemAt: stagedURL) ?? originalURL
                     await commitOriginalBackup?()

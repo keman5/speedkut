@@ -382,10 +382,10 @@ final class ExportAndCacheTests: XCTestCase {
         XCTAssertTrue(leftovers.isEmpty, "Staging temp file should be renamed to final path")
     }
 
-    func testBuildChunksUses30SecondCheckpointsForLongVideos() {
+    func testBuildChunksUses90SecondCheckpointsForLongVideos() {
         let clip = ClipSegment(id: ClipSegment.newID(), srcStart: 0, srcEnd: 600, markedDelete: false, tag: "")
         let chunks = MediaEngine.buildChunks(from: [clip])
-        XCTAssertEqual(chunks.count, 20, "10-minute video should split into 20 30s chunks (<= 24 batch size)")
+        XCTAssertEqual(chunks.count, 7, "10-minute video should split into 7 90s chunks (well under 24 batch size)")
         XCTAssertEqual(chunks.first?.srcStart ?? -1, 0, accuracy: 0.001)
         XCTAssertEqual(chunks.last?.srcEnd ?? -1, 600, accuracy: 0.001)
     }
@@ -429,8 +429,9 @@ final class ExportAndCacheTests: XCTestCase {
             decodedSource: false,
             progressHandler: { _ in }
         )
-        XCTAssertTrue(FileManager.default.fileExists(atPath: stitched.path))
-        let dur = try await AVURLAsset(url: stitched).load(.duration).seconds
+        XCTAssertTrue(stitched.usedPassthrough)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: stitched.outputURL.path))
+        let dur = try await AVURLAsset(url: stitched.outputURL).load(.duration).seconds
         XCTAssertEqual(dur, 4.0, accuracy: 0.25)
     }
 
@@ -542,5 +543,233 @@ final class ExportAndCacheTests: XCTestCase {
         if let selected = store.selectedFolderURL {
             XCTAssertEqual(resolved?.standardizedFileURL, selected.standardizedFileURL)
         }
+    }
+
+    func testSourceIdentityDetectsReplacementAndDifferentFolderSameName() throws {
+        let dirA = tempDir.appendingPathComponent("folderA", isDirectory: true)
+        let dirB = tempDir.appendingPathComponent("folderB", isDirectory: true)
+        try FileManager.default.createDirectory(at: dirA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dirB, withIntermediateDirectories: true)
+
+        let fileA = dirA.appendingPathComponent("same.mp4")
+        let fileB = dirB.appendingPathComponent("same.mp4")
+        try Data("AAAA-source-video-content-0001".utf8).write(to: fileA)
+        try Data("BBBB-other-video-content-0002!".utf8).write(to: fileB)
+
+        let identityA = try XCTUnwrap(ExportSourceIdentity.capture(for: fileA))
+        XCTAssertTrue(identityA.matches(url: fileA))
+        // Different file with identical name and identical byte length must NOT match
+        XCTAssertEqual(identityA.fileSize, ExportSourceIdentity.capture(for: fileB)?.fileSize)
+        XCTAssertFalse(identityA.matches(url: fileB))
+
+        // Overwriting fileA with different content must NOT match
+        try Data("XXXX-replaced-content-data-999".utf8).write(to: fileA)
+        XCTAssertFalse(identityA.matches(url: fileA))
+    }
+
+    func testDirectPassthroughMultiClipExportAndValidation() async throws {
+        let srcVideo = tempDir.appendingPathComponent("multi_src.mp4")
+        try runFFmpeg([
+            "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=6",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=6",
+            "-c:v", "libx264", "-g", "30", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-shortest", srcVideo.path
+        ])
+
+        let clips = [
+            ClipSegment(id: ClipSegment.newID(), srcStart: 0.0, srcEnd: 1.5, markedDelete: false, tag: ""),
+            ClipSegment(id: ClipSegment.newID(), srcStart: 2.5, srcEnd: 4.0, markedDelete: false, tag: ""),
+            ClipSegment(id: ClipSegment.newID(), srcStart: 4.5, srcEnd: 6.0, markedDelete: false, tag: ""),
+        ]
+        let outDir = tempDir.appendingPathComponent("direct_out", isDirectory: true)
+        let box = ActiveExportSessionBox()
+        let outURL = try await MediaEngine.exportDirectPassthrough(
+            sourceURL: srcVideo,
+            keptClips: clips,
+            outputDir: outDir,
+            sessionBox: box,
+            progressHandler: { _ in }
+        )
+        let unwrapped = try XCTUnwrap(outURL)
+        try await MediaEngine.validateExportedVideo(
+            at: unwrapped,
+            expectedDuration: 4.5,
+            expectVideo: true,
+            expectAudio: true
+        )
+
+        // Wrong expected duration must fail validation
+        do {
+            try await MediaEngine.validateExportedVideo(
+                at: unwrapped,
+                expectedDuration: 20.0,
+                expectVideo: true,
+                expectAudio: true
+            )
+            XCTFail("Expected validation failure for mismatched duration")
+        } catch {
+            // expected
+        }
+
+        // Empty file must fail validation
+        let emptyFile = tempDir.appendingPathComponent("empty.mp4")
+        try Data().write(to: emptyFile)
+        do {
+            try await MediaEngine.validateExportedVideo(
+                at: emptyFile,
+                expectedDuration: 1.0,
+                expectVideo: true,
+                expectAudio: false
+            )
+            XCTFail("Expected validation failure for empty file")
+        } catch {
+            // expected
+        }
+    }
+
+    func testHierarchicalStitchPersistsDeterministicBatchesAndReportsPassthrough() async throws {
+        let baseVideo = tempDir.appendingPathComponent("src_batch.mp4")
+        try runFFmpeg([
+            "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=2",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2",
+            "-c:v", "libx264", "-g", "30", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-shortest", baseVideo.path
+        ])
+
+        let chunksDir = tempDir.appendingPathComponent("bchunks", isDirectory: true)
+        try FileManager.default.createDirectory(at: chunksDir, withIntermediateDirectories: true)
+        var chunkURLs: [URL] = []
+        let box = ActiveExportSessionBox()
+        for i in 0..<26 {
+            let chunkURL = chunksDir.appendingPathComponent("chunk_\(i).mp4")
+            let srcStart = (i % 2 == 0) ? 0.0 : 1.0
+            let chunk = ExportChunk(index: i, srcStart: srcStart, srcEnd: srcStart + 1.0)
+            try await MediaEngine.exportSingleChunk(
+                sourceURL: baseVideo,
+                chunk: chunk,
+                outputURL: chunkURL,
+                sessionBox: box,
+                needsDecoder: false,
+                progressHandler: { _ in }
+            )
+            chunkURLs.append(chunkURL)
+        }
+
+        let workDir = tempDir.appendingPathComponent("batch_work", isDirectory: true)
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+        let stitchedURL = workDir.appendingPathComponent("stitched_26.mp4")
+        let result = try await MediaEngine.stitchChunks(
+            chunkURLs: chunkURLs,
+            outputURL: stitchedURL,
+            sessionBox: box,
+            decodedSource: false,
+            batchCachePrefix: "stitch_testplan",
+            progressHandler: { _ in }
+        )
+
+        XCTAssertTrue(result.usedPassthrough)
+        let persistedBatches = try FileManager.default.contentsOfDirectory(atPath: workDir.path)
+            .filter { $0.hasPrefix("stitch_testplan_L0_B") }
+        XCTAssertFalse(persistedBatches.isEmpty, "Deterministic intermediate batch file should persist for resume")
+
+        // Second run must succeed and reuse persisted intermediate batch
+        let secondOut = workDir.appendingPathComponent("stitched_26_second.mp4")
+        let secondResult = try await MediaEngine.stitchChunks(
+            chunkURLs: chunkURLs,
+            outputURL: secondOut,
+            sessionBox: box,
+            decodedSource: false,
+            batchCachePrefix: "stitch_testplan",
+            progressHandler: { _ in }
+        )
+        XCTAssertTrue(secondResult.usedPassthrough)
+        let dur = try await AVURLAsset(url: secondResult.outputURL).load(.duration).seconds
+        XCTAssertEqual(dur, 26.0, accuracy: 0.4)
+    }
+
+    func testDeliverExportedFileAbortsWhenBackupFails() async throws {
+        let folder = tempDir.appendingPathComponent("backup_fail_folder", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+
+        let originalURL = folder.appendingPathComponent("Clip.mp4")
+        let oldData = Data("precious-original".utf8)
+        try oldData.write(to: originalURL)
+
+        let stitchedURL = tempDir.appendingPathComponent("stitched_bad.mp4")
+        try Data("new-output".utf8).write(to: stitchedURL)
+
+        var commitCalled = false
+        do {
+            _ = try await MediaEngine.deliverExportedFile(
+                stitchedURL: stitchedURL,
+                baseFileName: "Clip",
+                destination: .originalFolder(folder),
+                replacingOriginalURL: originalURL,
+                backupOriginal: { nil },
+                commitOriginalBackup: { commitCalled = true }
+            )
+            XCTFail("Expected deliverExportedFile to throw when backupOriginal returns nil")
+        } catch {
+            // expected
+        }
+
+        XCTAssertFalse(commitCalled)
+        XCTAssertEqual(try Data(contentsOf: originalURL), oldData, "Original must remain untouched when backup fails")
+        let leftovers = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+            .filter { $0.hasPrefix(".speedcut_export_") }
+        XCTAssertTrue(leftovers.isEmpty, "Staging file must be removed when backup fails")
+    }
+
+    func testExportJobEncodingModeAndBackwardCompatibility() throws {
+        let now = Date(timeIntervalSince1970: 3_000)
+        var job = ExportJob(
+            id: UUID(),
+            projectID: UUID(),
+            title: "Mode",
+            baseFileName: "Mode",
+            sourceFilePath: "/tmp/mode.mp4",
+            destinationType: "photos",
+            destinationFolderPath: nil,
+            deleteOriginalAfterExport: false,
+            keptClipCount: 1,
+            keptClips: nil,
+            cacheDirPath: nil,
+            chunks: [ExportChunk(index: 0, srcStart: 0, srcEnd: 5)],
+            completedChunkIndices: [],
+            status: .completed,
+            pauseReason: nil,
+            progress: 1.0,
+            usedPassthrough: nil,
+            outputFileName: "Mode.mp4",
+            errorMessage: nil,
+            createdAt: now,
+            updatedAt: now
+        )
+        XCTAssertEqual(job.resolvedEncodingMode, .pending)
+
+        job.usedPassthrough = true
+        XCTAssertEqual(job.resolvedEncodingMode, .passthrough)
+
+        job.encodingMode = .mixed
+        XCTAssertEqual(job.resolvedEncodingMode, .mixed)
+
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(job)
+        var dict = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        for key in [
+            "sourceFolderBookmark", "destinationFolderBookmark", "sourceRelativeFileName",
+            "sourceIdentity", "encodingMode", "stageDetail", "deliveryState",
+            "deliveredOutputPath", "deliveredOutputFileSize"
+        ] {
+            dict.removeValue(forKey: key)
+        }
+        let legacyData = try JSONSerialization.data(withJSONObject: dict)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decoded = try decoder.decode(ExportJob.self, from: legacyData)
+        XCTAssertEqual(decoded.resolvedEncodingMode, .passthrough)
+        XCTAssertNil(decoded.sourceIdentity)
+        XCTAssertNil(decoded.deliveryState)
     }
 }

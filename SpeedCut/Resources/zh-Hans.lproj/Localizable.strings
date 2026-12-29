@@ -262,4 +262,16 @@
 "export.low_power_banner" = "当前处于低电量模式，系统已限制硬件编码速度，关闭后可明显提速";
 "export.mode.passthrough" = "无损直出";
 "export.mode.reencode" = "重编码";
+"export.mode.mixed" = "混合编码";
 "export.tasks.elapsed" = "耗时 %@";
+"export.status.needs_reauth" = "需重新关联";
+"export.stage.direct_passthrough" = "无损直出中…";
+"export.stage.chunk" = "正在导出分片 %d / %d";
+"export.stage.stitch" = "正在拼接 第 %d / %d 批";
+"export.stage.verifying" = "正在校验成品…";
+"export.stage.delivering" = "正在保存成品…";
+"export.error.source_identity_mismatch" = "检测到原视频已变更或与任务不匹配，已暂停以保护文件";
+"export.error.permission_denied" = "缺少原视频文件夹访问权限，请重新授权";
+"export.error.missing_chunk" = "部分导出分片已丢失或损坏，无法安全拼接";
+"export.error.validation_failed" = "导出成品校验未通过，未替换原视频";
+"export.error.backup_failed" = "备份原视频失败，已中止替换以保护原文件";

@@ -262,4 +262,16 @@
 "export.low_power_banner" = "Low Power Mode is on — iOS throttles hardware encoding. Turn it off for faster exports.";
 "export.mode.passthrough" = "Lossless";
 "export.mode.reencode" = "Re-encode";
+"export.mode.mixed" = "Mixed";
 "export.tasks.elapsed" = "%@";
+"export.status.needs_reauth" = "Needs Re-link";
+"export.stage.direct_passthrough" = "Lossless export…";
+"export.stage.chunk" = "Exporting chunk %d / %d";
+"export.stage.stitch" = "Stitching batch %d / %d";
+"export.stage.verifying" = "Verifying output…";
+"export.stage.delivering" = "Saving output…";
+"export.error.source_identity_mismatch" = "Source video changed or does not match this task. Paused to protect your files.";
+"export.error.permission_denied" = "Access to the source folder was denied. Please re-authorize.";
+"export.error.missing_chunk" = "One or more exported chunks are missing or corrupted.";
+"export.error.validation_failed" = "Output verification failed. Original file was not replaced.";
+"export.error.backup_failed" = "Failed to back up the original video. Replacement aborted.";

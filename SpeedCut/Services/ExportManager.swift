@@ -1,7 +1,9 @@
 import AVFoundation
+import CryptoKit
 import Foundation
 import SwiftUI
 #if os(iOS)
+import BackgroundTasks
 import UIKit
 #endif
 
@@ -16,6 +18,122 @@ enum ExportJobStatus: String, Codable, Equatable {
 enum ExportPauseReason: String, Codable, Equatable {
     case user
     case background
+    case needsReauthorization
+}
+
+enum ExportDeliveryState: String, Codable, Equatable {
+    case pending
+    case verified
+    case delivering
+    case delivered
+}
+
+enum ExportEncodingMode: String, Codable, Equatable {
+    case pending
+    case passthrough
+    case reencode
+    case mixed
+}
+
+struct ExportSourceIdentity: Codable, Equatable, Sendable {
+    let fileName: String
+    let fileSize: Int64
+    let modifiedAt: Date?
+    let resourceIdentifierData: Data?
+    let contentSampleHash: String?
+
+    private static let sampleBytes = 64 * 1024
+
+    static func capture(for url: URL) -> ExportSourceIdentity? {
+        let fm = FileManager.default
+        let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .fileResourceIdentifierKey])
+        let attrSize = (try? fm.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value
+        let fileSize = Int64(vals?.fileSize ?? 0) > 0 ? Int64(vals?.fileSize ?? 0) : (attrSize ?? 0)
+        guard fileSize > 0 else { return nil }
+
+        let modifiedAt = vals?.contentModificationDate
+        var resourceIDData: Data?
+        if let rid = vals?.fileResourceIdentifier as? NSObject,
+           rid.responds(to: #selector(NSCoding.encode(with:))) {
+            resourceIDData = try? NSKeyedArchiver.archivedData(withRootObject: rid, requiringSecureCoding: false)
+        }
+        let sampleHash = computeSampleHash(for: url, fileSize: fileSize)
+        return ExportSourceIdentity(
+            fileName: url.lastPathComponent,
+            fileSize: fileSize,
+            modifiedAt: modifiedAt,
+            resourceIdentifierData: resourceIDData,
+            contentSampleHash: sampleHash
+        )
+    }
+
+    func matches(url: URL) -> Bool {
+        guard let current = Self.capture(for: url) else { return false }
+        guard current.fileSize == fileSize else { return false }
+        if let expectedHash = contentSampleHash {
+            return current.contentSampleHash == expectedHash
+        }
+        if let expectedMod = modifiedAt, let currentMod = current.modifiedAt {
+            return abs(currentMod.timeIntervalSince(expectedMod)) <= 1.5
+        }
+        if let expectedID = resourceIdentifierData, let currentID = current.resourceIdentifierData {
+            return currentID == expectedID
+        }
+        return false
+    }
+
+    private static func computeSampleHash(for url: URL, fileSize: Int64) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        var sizeLE = fileSize.littleEndian
+        withUnsafeBytes(of: &sizeLE) { hasher.update(bufferPointer: $0) }
+
+        let headCount = Int(min(Int64(sampleBytes), fileSize))
+        guard let headData = try? handle.read(upToCount: headCount), !headData.isEmpty else {
+            return nil
+        }
+        hasher.update(data: headData)
+
+        if fileSize > Int64(sampleBytes) {
+            let tailOffset = UInt64(max(0, fileSize - Int64(sampleBytes)))
+            do {
+                try handle.seek(toOffset: tailOffset)
+                if let tailData = try handle.read(upToCount: sampleBytes), !tailData.isEmpty {
+                    hasher.update(data: tailData)
+                }
+            } catch {
+                return nil
+            }
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+final class ScopedAccessHandle: @unchecked Sendable {
+    let url: URL
+    private let needsStop: Bool
+    private var stopped = false
+    private let lock = NSLock()
+
+    init(url: URL, needsStop: Bool) {
+        self.url = url
+        self.needsStop = needsStop
+    }
+
+    func stop() {
+        lock.lock()
+        let shouldStop = needsStop && !stopped
+        stopped = true
+        lock.unlock()
+        if shouldStop {
+            url.stopAccessingSecurityScopedResource()
+        }
+    }
+
+    deinit {
+        stop()
+    }
 }
 
 struct ExportJob: Identifiable, Codable, Equatable {
@@ -40,8 +158,27 @@ struct ExportJob: Identifiable, Codable, Equatable {
     var errorMessage: String?
     var accumulatedExportSeconds: TimeInterval?
     var activeRunStartedAt: Date?
+    var sourceFolderBookmark: Data? = nil
+    var destinationFolderBookmark: Data? = nil
+    var sourceRelativeFileName: String? = nil
+    var sourceIdentity: ExportSourceIdentity? = nil
+    var encodingMode: ExportEncodingMode? = nil
+    var stageDetail: String? = nil
+    var deliveryState: ExportDeliveryState? = nil
+    var deliveredOutputPath: String? = nil
+    var deliveredOutputFileSize: Int64? = nil
     let createdAt: Date
     var updatedAt: Date
+
+    var resolvedEncodingMode: ExportEncodingMode {
+        if let encodingMode {
+            return encodingMode
+        }
+        if let usedPassthrough {
+            return usedPassthrough ? .passthrough : .reencode
+        }
+        return .pending
+    }
 
     mutating func beginActiveExportRun(at now: Date = Date()) {
         if accumulatedExportSeconds == nil {
@@ -126,9 +263,12 @@ final class ExportManager: ObservableObject {
 
     private var workerTask: Task<Void, Never>?
     private var activeJobID: UUID?
+    private var activeRunToken: UInt64?
+    private var nextRunToken: UInt64 = 0
     private var activeSessionBox: ActiveExportSessionBox?
     private var isPausingForBackground = false
     private var lastBackgroundTimestamp: CFAbsoluteTime = 0
+    private var lastForegroundActivationTimestamp: CFAbsoluteTime = 0
     private var userPausedJobIDs: Set<UUID> = []
     private var cancelledJobIDs: Set<UUID> = []
     private var powerObserver: NSObjectProtocol?
@@ -136,7 +276,27 @@ final class ExportManager: ObservableObject {
     #if os(iOS)
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     private var lifecycleObservers: [NSObjectProtocol] = []
+    private var registeredBGTaskIdentifiers: Set<String> = []
+    private var activeContinuedTask: AnyObject?
+    private var activeContinuedTaskID: String?
+    private var activeContinuedRunToken: UInt64?
     #endif
+
+    private static var bookmarkCreationOptions: URL.BookmarkCreationOptions {
+        #if os(macOS)
+        [.withSecurityScope]
+        #else
+        [.minimalBookmark]
+        #endif
+    }
+
+    private static var bookmarkResolutionOptions: URL.BookmarkResolutionOptions {
+        #if os(macOS)
+        [.withSecurityScope, .withoutUI]
+        #else
+        [.withoutUI]
+        #endif
+    }
 
     private var shouldKeepScreenAwake: Bool {
         if UserDefaults.standard.object(forKey: Self.keepScreenAwakeKey) == nil {
@@ -200,8 +360,9 @@ final class ExportManager: ObservableObject {
         // 应用启动恢复后，为已完成的历史导出任务与已完成项目补齐缺失的同名分割点 JSON
         backfillCompletedSplitPointsJSON()
         store.backfillCompletedProjectsSplitPointsJSON()
-        // 自动续导之前因后台/终止而暂停的任务
+        // 自动续导之前因后台/终止而暂停的任务，并补齐冷启动残留的 queued 调度
         resumeBackgroundPausedJobs()
+        scheduleNextIfNeeded()
     }
 
     /// 查询某导出文件对应的已完成导出任务片段（供已替换原文件的已完成项目补齐精确分割点）
@@ -301,15 +462,44 @@ final class ExportManager: ObservableObject {
         let chunks = MediaEngine.buildChunks(from: keptClips)
         guard !chunks.isEmpty else { return nil }
 
+        let sourceIdentity = ExportSourceIdentity.capture(for: sourceURL)
+        let standardizedSource = sourceURL.standardizedFileURL.path
+
+        // 同一原片只允许一个可替换原片的未完成任务，避免双任务互毁原片或旧分片混剪成品
+        if deleteOriginalAfterExport,
+           let existing = jobs.first(where: { job in
+               guard job.isIncomplete, job.deleteOriginalAfterExport else { return false }
+               if let existingID = job.sourceIdentity, let currentID = sourceIdentity {
+                   return existingID == currentID
+               }
+               return URL(fileURLWithPath: job.sourceFilePath).standardizedFileURL.path == standardizedSource
+           }) {
+            return existing
+        }
+
+        let sourceFolderURL = sourceURL.deletingLastPathComponent()
+        let sourceFolderBookmark = try? sourceFolderURL.bookmarkData(
+            options: Self.bookmarkCreationOptions,
+            includingResourceValuesForKeys: nil,
+            relativeTo: nil
+        )
+
         let destType: String
         let destPath: String?
+        let destBookmark: Data?
         switch destination {
         case .photos:
             destType = "photos"
             destPath = nil
+            destBookmark = nil
         case .originalFolder(let folderURL):
             destType = "folder"
             destPath = folderURL.path
+            destBookmark = try? folderURL.bookmarkData(
+                options: Self.bookmarkCreationOptions,
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil
+            )
         }
 
         let job = ExportJob(
@@ -334,6 +524,15 @@ final class ExportManager: ObservableObject {
             errorMessage: nil,
             accumulatedExportSeconds: 0,
             activeRunStartedAt: nil,
+            sourceFolderBookmark: sourceFolderBookmark,
+            destinationFolderBookmark: destBookmark,
+            sourceRelativeFileName: sourceURL.lastPathComponent,
+            sourceIdentity: sourceIdentity,
+            encodingMode: .pending,
+            stageDetail: nil,
+            deliveryState: .pending,
+            deliveredOutputPath: nil,
+            deliveredOutputFileSize: nil,
             createdAt: Date(),
             updatedAt: Date()
         )
@@ -353,11 +552,15 @@ final class ExportManager: ObservableObject {
         jobs[idx].finishActiveExportRun(at: now)
         jobs[idx].status = .paused
         jobs[idx].pauseReason = .user
+        jobs[idx].stageDetail = nil
         jobs[idx].updatedAt = now
         saveManifest()
 
         if activeJobID == id {
             activeSessionBox?.cancel()
+            #if os(iOS)
+            completeContinuedTaskIfNeeded(for: activeRunToken, success: false)
+            #endif
         }
         syncRuntimeState()
     }
@@ -372,6 +575,7 @@ final class ExportManager: ObservableObject {
         jobs[idx].status = .queued
         jobs[idx].pauseReason = nil
         jobs[idx].errorMessage = nil
+        jobs[idx].stageDetail = nil
         jobs[idx].updatedAt = Date()
         saveManifest()
         scheduleNextIfNeeded()
@@ -382,6 +586,9 @@ final class ExportManager: ObservableObject {
         userPausedJobIDs.remove(id)
         if activeJobID == id {
             activeSessionBox?.cancel()
+            #if os(iOS)
+            completeContinuedTaskIfNeeded(for: activeRunToken, success: false)
+            #endif
         }
         jobs.removeAll { $0.id == id }
         cleanupJobDirectory(id)
@@ -439,33 +646,136 @@ final class ExportManager: ObservableObject {
     #if os(iOS)
     private func handleDidEnterBackground() {
         lastBackgroundTimestamp = CFAbsoluteTimeGetCurrent()
-        isPausingForBackground = true
+        isPausingForBackground = false
         syncRuntimeState()
         guard incompleteJobsCount > 0 else { return }
-        beginBackgroundTaskIfNeeded()
-        // 切后台立即优雅暂停进行中的导出任务，避免后台硬跑触发系统强杀报错与文件丢失
-        if let activeID = activeJobID,
-           let idx = jobs.firstIndex(where: { $0.id == activeID }),
-           jobs[idx].status == .running {
-            let now = Date()
-            jobs[idx].finishActiveExportRun(at: now)
-            jobs[idx].status = .paused
-            jobs[idx].pauseReason = .background
-            jobs[idx].updatedAt = now
-            saveManifest()
-            activeSessionBox?.cancel(forBackground: true)
+        // 切后台不再立刻暴力取消：若持有 iOS 26 持续后台任务则继续运行，否则申请系统保活窗口安全落检查点
+        if !hasActiveContinuedTask {
+            beginBackgroundTaskIfNeeded()
         }
     }
 
     private func handleDidBecomeActive() {
+        lastForegroundActivationTimestamp = CFAbsoluteTimeGetCurrent()
         isPausingForBackground = false
         endBackgroundTaskIfNeeded()
         isLowPowerModeEnabled = ProcessInfo.processInfo.isLowPowerModeEnabled
         store?.ensureFolderAccess()
         if store != nil {
             resumeBackgroundPausedJobs()
+            scheduleNextIfNeeded()
         }
         syncRuntimeState()
+    }
+
+    private var hasActiveContinuedTask: Bool {
+        if #available(iOS 26.0, *) {
+            return activeContinuedTask is BGContinuedProcessingTask
+        }
+        return false
+    }
+
+    private func beginContinuedTaskIfAvailable(for job: ExportJob, runToken: UInt64) {
+        guard #available(iOS 26.0, *) else { return }
+        guard isAppActive else { return }
+        guard activeContinuedTask == nil else { return }
+
+        let taskID = "com.speedcut.clipflow.export.\(job.id.uuidString.prefix(8)).\(runToken)"
+        if !registeredBGTaskIdentifiers.contains(taskID) {
+            let ok = BGTaskScheduler.shared.register(forTaskWithIdentifier: taskID, using: .main) { [weak self] task in
+                guard let self, let continuedTask = task as? BGContinuedProcessingTask else {
+                    task.setTaskCompleted(success: false)
+                    return
+                }
+                MainActor.assumeIsolated {
+                    self.handleContinuedTaskLaunched(continuedTask, runToken: runToken)
+                }
+            }
+            guard ok else { return }
+            registeredBGTaskIdentifiers.insert(taskID)
+        }
+
+        let title = job.title
+        let subtitle = job.stageDetail ?? L10n.t("export.status.running")
+        let request = BGContinuedProcessingTaskRequest(identifier: taskID, title: title, subtitle: subtitle)
+        request.strategy = .queue
+
+        activeContinuedTaskID = taskID
+        activeContinuedRunToken = runToken
+        if #available(iOS 27.0, *) {
+            BGTaskScheduler.shared.submitTaskRequest(request) { [weak self] error in
+                if error != nil {
+                    Task { @MainActor [weak self] in
+                        if self?.activeContinuedRunToken == runToken {
+                            self?.activeContinuedTask = nil
+                            self?.activeContinuedTaskID = nil
+                            self?.activeContinuedRunToken = nil
+                        }
+                    }
+                }
+            }
+        } else {
+            do {
+                try BGTaskScheduler.shared.submit(request)
+            } catch {
+                activeContinuedTaskID = nil
+                activeContinuedRunToken = nil
+            }
+        }
+    }
+
+    @available(iOS 26.0, *)
+    private func handleContinuedTaskLaunched(_ task: BGContinuedProcessingTask, runToken: UInt64) {
+        guard activeRunToken == runToken else {
+            task.setTaskCompleted(success: false)
+            return
+        }
+        task.progress.totalUnitCount = 100
+        if let jobID = activeJobID, let job = jobs.first(where: { $0.id == jobID }) {
+            task.progress.completedUnitCount = Int64(min(100, max(0, Int((job.progress * 100).rounded()))))
+            task.updateTitle(job.title, subtitle: job.stageDetail ?? L10n.t("export.status.running"))
+        }
+        task.expirationHandler = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.activeRunToken == runToken {
+                    self.handleBackgroundTaskExpiring()
+                }
+                task.setTaskCompleted(success: false)
+                if self.activeContinuedRunToken == runToken {
+                    self.activeContinuedTask = nil
+                    self.activeContinuedTaskID = nil
+                    self.activeContinuedRunToken = nil
+                }
+            }
+        }
+        activeContinuedTask = task
+    }
+
+    private func updateContinuedTaskProgress(for runToken: UInt64, title: String, subtitle: String, progress: Double) {
+        guard #available(iOS 26.0, *) else { return }
+        guard activeContinuedRunToken == runToken,
+              let task = activeContinuedTask as? BGContinuedProcessingTask else {
+            return
+        }
+        task.progress.totalUnitCount = 100
+        task.progress.completedUnitCount = Int64(min(100, max(0, Int((progress * 100).rounded()))))
+        task.updateTitle(title, subtitle: subtitle)
+    }
+
+    private func completeContinuedTaskIfNeeded(for runToken: UInt64?, success: Bool) {
+        guard #available(iOS 26.0, *) else { return }
+        if let runToken, let activeToken = activeContinuedRunToken, activeToken != runToken {
+            return
+        }
+        if let task = activeContinuedTask as? BGContinuedProcessingTask {
+            task.setTaskCompleted(success: success)
+        } else if let taskID = activeContinuedTaskID {
+            BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: taskID)
+        }
+        activeContinuedTask = nil
+        activeContinuedTaskID = nil
+        activeContinuedRunToken = nil
     }
 
     private func beginBackgroundTaskIfNeeded() {
@@ -479,7 +789,7 @@ final class ExportManager: ObservableObject {
 
     private func handleBackgroundTaskExpiring() {
         isPausingForBackground = true
-        // 系统即将挂起：仅暂停当前进行中的分片，保留所有已完成分片，回到前台自动续导
+        // 系统即将挂起：仅暂停当前进行中的执行代次，保留所有已完成分片/批次，回到前台自动续导
         if let activeID = activeJobID,
            let idx = jobs.firstIndex(where: { $0.id == activeID }),
            jobs[idx].status == .running {
@@ -487,6 +797,7 @@ final class ExportManager: ObservableObject {
             jobs[idx].finishActiveExportRun(at: now)
             jobs[idx].status = .paused
             jobs[idx].pauseReason = .background
+            jobs[idx].stageDetail = nil
             jobs[idx].updatedAt = now
             saveManifest()
             activeSessionBox?.cancel(forBackground: true)
@@ -532,6 +843,14 @@ final class ExportManager: ObservableObject {
 
     // MARK: - 串行分片调度与执行
 
+    private enum SourceAccessResult {
+        case ready(url: URL, scopedFolder: ScopedAccessHandle?)
+        case interrupted
+        case identityMismatch
+        case permissionDenied
+        case missing
+    }
+
     private func scheduleNextIfNeeded() {
         guard workerTask == nil else { return }
         guard !isPausingForBackground, !isAppInBackground, isAppActive else { return }
@@ -542,105 +861,248 @@ final class ExportManager: ObservableObject {
             return
         }
 
+        nextRunToken &+= 1
+        let runToken = nextRunToken
         let jobID = next.id
         activeJobID = jobID
+        activeRunToken = runToken
         let sessionBox = ActiveExportSessionBox()
         activeSessionBox = sessionBox
 
         workerTask = Task { [weak self] in
-            await self?.runJob(jobID: jobID, sessionBox: sessionBox)
+            await self?.runJob(jobID: jobID, runToken: runToken, sessionBox: sessionBox)
             await MainActor.run { [weak self] in
                 guard let self else { return }
-                self.workerTask = nil
-                self.activeJobID = nil
-                self.activeSessionBox = nil
-                self.scheduleNextIfNeeded()
+                if self.activeRunToken == runToken {
+                    self.workerTask = nil
+                    self.activeJobID = nil
+                    self.activeRunToken = nil
+                    self.activeSessionBox = nil
+                    self.scheduleNextIfNeeded()
+                }
             }
         }
     }
 
-    private func resolveSourceURL(for snapshot: ExportJob) -> URL {
+    private func isCurrentRun(jobID: UUID, runToken: UInt64) -> Bool {
+        activeJobID == jobID && activeRunToken == runToken
+    }
+
+    private func isPermissionError(_ error: NSError) -> Bool {
+        if error.domain == NSCocoaErrorDomain &&
+            [NSFileReadNoPermissionError, NSFileWriteNoPermissionError].contains(error.code) {
+            return true
+        }
+        if error.domain == NSPOSIXErrorDomain &&
+            [Int(EACCES), Int(EPERM)].contains(error.code) {
+            return true
+        }
+        if let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError {
+            return isPermissionError(underlying)
+        }
+        return false
+    }
+
+    private func isMissingFileError(_ error: NSError) -> Bool {
+        if error.domain == NSCocoaErrorDomain &&
+            [NSFileNoSuchFileError, NSFileReadNoSuchFileError].contains(error.code) {
+            return true
+        }
+        if error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT) {
+            return true
+        }
+        if let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError {
+            return isMissingFileError(underlying)
+        }
+        return false
+    }
+
+    /// 仅从任务自身书签或原路径解析源文件，绝不跨目录匹配用户当前选中的其他同名文件。
+    private func resolveJobSource(for snapshot: ExportJob) -> (url: URL, scopedFolder: ScopedAccessHandle?, permissionDenied: Bool) {
+        let relativeName = snapshot.sourceRelativeFileName ?? URL(fileURLWithPath: snapshot.sourceFilePath).lastPathComponent
+        if let bookmark = snapshot.sourceFolderBookmark {
+            var isStale = false
+            if let folderURL = try? URL(
+                resolvingBookmarkData: bookmark,
+                options: Self.bookmarkResolutionOptions,
+                relativeTo: nil,
+                bookmarkDataIsStale: &isStale
+            ) {
+                let accessed = folderURL.startAccessingSecurityScopedResource()
+                let handle = ScopedAccessHandle(url: folderURL, needsStop: accessed)
+                let candidate = folderURL.appendingPathComponent(relativeName)
+                return (candidate, handle, false)
+            }
+            return (URL(fileURLWithPath: snapshot.sourceFilePath), nil, true)
+        }
+
+        // 无书签的历史任务：仅使用原绝对路径；仅当当前选中目录就是同一标准目录时才借用其作用域
         let original = URL(fileURLWithPath: snapshot.sourceFilePath)
-        let scopedFolder = store?.ensureFolderAccess() ?? store?.selectedFolderURL
-        if let scopedFolder {
-            let scopedCandidate = scopedFolder.appendingPathComponent(original.lastPathComponent)
-            if fileManager.fileExists(atPath: scopedCandidate.path) {
-                return scopedCandidate
-            }
+        let originalDir = original.deletingLastPathComponent().standardizedFileURL
+        if let storeDir = store?.selectedFolderURL?.standardizedFileURL,
+           storeDir == originalDir {
+            _ = store?.ensureFolderAccess()
         }
-        if fileManager.fileExists(atPath: original.path) {
-            return original
-        }
-        return original
+        return (original, nil, false)
     }
 
-    private func waitForAccessibleSourceURL(for snapshot: ExportJob) async -> URL? {
-        let initial = resolveSourceURL(for: snapshot)
-        if fileManager.fileExists(atPath: initial.path) {
-            return initial
-        }
+    private func waitForAccessibleSource(for snapshot: ExportJob, runToken: UInt64) async -> SourceAccessResult {
+        let backoffMs: [UInt64] = [0, 250, 500, 1000, 1500]
+        var lastPermissionDenied = false
+        var lastSawMissing = false
 
-        for _ in 0..<2 {
-            try? await Task.sleep(nanoseconds: 250_000_000)
-            if cancelledJobIDs.contains(snapshot.id)
+        for delayMs in backoffMs {
+            if delayMs > 0 {
+                try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
+            }
+            if !isCurrentRun(jobID: snapshot.id, runToken: runToken)
+                || cancelledJobIDs.contains(snapshot.id)
                 || userPausedJobIDs.contains(snapshot.id)
                 || isPausingForBackground
                 || isAppInBackground
                 || !isAppActive {
-                return nil
+                return .interrupted
             }
-            store?.ensureFolderAccess()
-            let candidate = resolveSourceURL(for: snapshot)
-            if fileManager.fileExists(atPath: candidate.path) {
-                return candidate
+
+            let resolved = resolveJobSource(for: snapshot)
+            if resolved.permissionDenied {
+                lastPermissionDenied = true
+                continue
             }
-            let coordExists: Bool = await Task.detached(priority: .utility) {
+
+            let candidate = resolved.url
+            if fileManager.isReadableFile(atPath: candidate.path) {
+                if let identity = snapshot.sourceIdentity {
+                    if identity.matches(url: candidate) {
+                        return .ready(url: candidate, scopedFolder: resolved.scopedFolder)
+                    }
+                    resolved.scopedFolder?.stop()
+                    return .identityMismatch
+                }
+                return .ready(url: candidate, scopedFolder: resolved.scopedFolder)
+            }
+
+            // 通过 NSFileCoordinator 触发文件提供方就绪，并实际使用回调给出的 coordinatedURL
+            let coordOutcome: (coordinatedURL: URL?, exists: Bool, error: NSError?) = await Task.detached(priority: .utility) {
                 var coordError: NSError?
-                var exists = false
+                var innerURL: URL?
+                var innerExists = false
                 let coordinator = NSFileCoordinator(filePresenter: nil)
                 coordinator.coordinate(readingItemAt: candidate, options: .withoutChanges, error: &coordError) { url in
-                    exists = FileManager.default.fileExists(atPath: url.path)
+                    innerURL = url
+                    innerExists = FileManager.default.fileExists(atPath: url.path)
                 }
-                return exists
+                return (innerURL, innerExists, coordError)
             }.value
-            if coordExists {
-                return candidate
+
+            if coordOutcome.exists, let verifiedURL = coordOutcome.coordinatedURL {
+                if let identity = snapshot.sourceIdentity {
+                    if identity.matches(url: verifiedURL) {
+                        return .ready(url: verifiedURL, scopedFolder: resolved.scopedFolder)
+                    }
+                    resolved.scopedFolder?.stop()
+                    return .identityMismatch
+                }
+                return .ready(url: verifiedURL, scopedFolder: resolved.scopedFolder)
             }
+
+            if let err = coordOutcome.error {
+                if isPermissionError(err) {
+                    resolved.scopedFolder?.stop()
+                    lastPermissionDenied = true
+                    continue
+                }
+                if isMissingFileError(err) {
+                    lastSawMissing = true
+                }
+            } else {
+                lastSawMissing = true
+            }
+            resolved.scopedFolder?.stop()
         }
-        return nil
+
+        if lastPermissionDenied {
+            return .permissionDenied
+        }
+        return lastSawMissing ? .missing : .missing
     }
 
-    private func resolveDestination(for snapshot: ExportJob) -> ExportDestination {
-        if snapshot.destinationType == "folder" {
-            let scopedFolder = store?.ensureFolderAccess() ?? store?.selectedFolderURL
-            if let path = snapshot.destinationFolderPath {
-                let storedURL = URL(fileURLWithPath: path)
-                if let scopedFolder,
-                   scopedFolder.standardizedFileURL == storedURL.standardizedFileURL
-                    || !fileManager.fileExists(atPath: path) {
-                    return .originalFolder(scopedFolder)
-                }
-                if fileManager.fileExists(atPath: path) {
-                    return .originalFolder(storedURL)
-                }
-            }
-            if let scopedFolder {
-                return .originalFolder(scopedFolder)
-            }
+    /// 仅从任务自身目标书签或原目标路径解析，绝不切换到用户当前选中的其他文件夹。
+    private func resolveJobDestination(for snapshot: ExportJob) -> (destination: ExportDestination, scopedFolder: ScopedAccessHandle?, permissionDenied: Bool) {
+        guard snapshot.destinationType == "folder" else {
+            return (.photos, nil, false)
         }
-        return snapshot.destination
+        if let bookmark = snapshot.destinationFolderBookmark {
+            var isStale = false
+            if let folderURL = try? URL(
+                resolvingBookmarkData: bookmark,
+                options: Self.bookmarkResolutionOptions,
+                relativeTo: nil,
+                bookmarkDataIsStale: &isStale
+            ) {
+                let accessed = folderURL.startAccessingSecurityScopedResource()
+                let handle = ScopedAccessHandle(url: folderURL, needsStop: accessed)
+                return (.originalFolder(folderURL), handle, false)
+            }
+            return (snapshot.destination, nil, true)
+        }
+
+        if let path = snapshot.destinationFolderPath {
+            let storedURL = URL(fileURLWithPath: path)
+            if let storeDir = store?.selectedFolderURL?.standardizedFileURL,
+               storeDir == storedURL.standardizedFileURL {
+                _ = store?.ensureFolderAccess()
+            }
+            return (.originalFolder(storedURL), nil, false)
+        }
+        return (.photos, nil, false)
     }
 
-    private func runJob(jobID: UUID, sessionBox: ActiveExportSessionBox) async {
+    private static func planFingerprint(for snapshot: ExportJob) -> String {
+        var hasher = SHA256()
+        let key = snapshot.sourceIdentity?.contentSampleHash ?? snapshot.sourceFilePath
+        hasher.update(data: Data(key.utf8))
+        for c in snapshot.chunks {
+            let s = "\(c.index):\(Int((c.srcStart * 1000).rounded()))-\(Int((c.srcEnd * 1000).rounded()));"
+            hasher.update(data: Data(s.utf8))
+        }
+        return hasher.finalize().prefix(6).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func runJob(jobID: UUID, runToken: UInt64, sessionBox: ActiveExportSessionBox) async {
         guard let startIdx = jobs.firstIndex(where: { $0.id == jobID }) else { return }
+        guard isCurrentRun(jobID: jobID, runToken: runToken) else { return }
 
         if cancelledJobIDs.contains(jobID) { return }
         if userPausedJobIDs.contains(jobID) {
-            markPaused(jobID: jobID, reason: .user)
+            markPaused(jobID: jobID, runToken: runToken, reason: .user)
             return
         }
         if isPausingForBackground || isAppInBackground || !isAppActive {
-            markPaused(jobID: jobID, reason: .background)
+            markPaused(jobID: jobID, runToken: runToken, reason: .background)
+            return
+        }
+
+        // 若任务已完成交付（例如上次在刷新文件夹前进程被杀），直接收口避免重复交付或重复替换原片
+        let preSnapshot = jobs[startIdx]
+        if preSnapshot.deliveryState == .delivered ||
+            (preSnapshot.deliveryState == .delivering && {
+                guard let path = preSnapshot.deliveredOutputPath else { return false }
+                let size = (try? fileManager.attributesOfItem(atPath: path)[.size] as? NSNumber)?.int64Value ?? 0
+                return size > 0
+            }()) {
+            let finishedAt = Date()
+            updateJob(jobID, runToken: runToken) { job in
+                job.deliveryState = .delivered
+                job.status = .completed
+                job.pauseReason = nil
+                job.progress = 1.0
+                job.stageDetail = nil
+                job.errorMessage = nil
+                job.updatedAt = finishedAt
+            }
+            cleanupJobDirectory(jobID)
+            saveManifest()
             return
         }
 
@@ -648,34 +1110,75 @@ final class ExportManager: ObservableObject {
         jobs[startIdx].status = .running
         jobs[startIdx].pauseReason = nil
         jobs[startIdx].errorMessage = nil
+        jobs[startIdx].stageDetail = nil
         jobs[startIdx].beginActiveExportRun(at: startNow)
         jobs[startIdx].updatedAt = startNow
         saveManifest()
         syncRuntimeState()
-        defer { syncRuntimeState() }
+        #if os(iOS)
+        beginContinuedTaskIfAvailable(for: jobs[startIdx], runToken: runToken)
+        #endif
+        var didCompleteSuccessfully = false
+        defer {
+            #if os(iOS)
+            completeContinuedTaskIfNeeded(for: runToken, success: didCompleteSuccessfully)
+            #endif
+            syncRuntimeState()
+        }
 
         let jobDir = directoryForJob(jobID)
         try? fileManager.createDirectory(at: jobDir, withIntermediateDirectories: true)
 
         let snapshot = jobs[startIdx]
-        guard let sourceURL = await waitForAccessibleSourceURL(for: snapshot) else {
-            if cancelledJobIDs.contains(jobID) {
-                return
-            }
+        let accessResult = await waitForAccessibleSource(for: snapshot, runToken: runToken)
+        let sourceURL: URL
+        let sourceScopedHandle: ScopedAccessHandle?
+        switch accessResult {
+        case .ready(let url, let scopedFolder):
+            sourceURL = url
+            sourceScopedHandle = scopedFolder
+        case .interrupted:
+            if cancelledJobIDs.contains(jobID) { return }
             if userPausedJobIDs.contains(jobID) {
-                markPaused(jobID: jobID, reason: .user)
+                markPaused(jobID: jobID, runToken: runToken, reason: .user)
                 return
             }
-            if isPausingForBackground
-                || isAppInBackground
-                || !isAppActive
-                || (CFAbsoluteTimeGetCurrent() - lastBackgroundTimestamp) < 6.0 {
-                markPaused(jobID: jobID, reason: .background)
+            if isCurrentRun(jobID: jobID, runToken: runToken) {
+                markPaused(jobID: jobID, runToken: runToken, reason: .background)
+            }
+            return
+        case .identityMismatch:
+            markPaused(
+                jobID: jobID,
+                runToken: runToken,
+                reason: .needsReauthorization,
+                message: L10n.t("export.error.source_identity_mismatch")
+            )
+            return
+        case .permissionDenied:
+            markPaused(
+                jobID: jobID,
+                runToken: runToken,
+                reason: .needsReauthorization,
+                message: L10n.t("export.error.permission_denied")
+            )
+            return
+        case .missing:
+            if cancelledJobIDs.contains(jobID) { return }
+            if userPausedJobIDs.contains(jobID) {
+                markPaused(jobID: jobID, runToken: runToken, reason: .user)
                 return
             }
-            markFailed(jobID: jobID, message: L10n.t("export.error.source_missing"))
+            let recentlyBackgrounded = (CFAbsoluteTimeGetCurrent() - lastBackgroundTimestamp) < 6.0
+            let recentlyActivated = (CFAbsoluteTimeGetCurrent() - lastForegroundActivationTimestamp) < 4.0
+            if isPausingForBackground || isAppInBackground || !isAppActive || (recentlyBackgrounded && !recentlyActivated) {
+                markPaused(jobID: jobID, runToken: runToken, reason: .background)
+                return
+            }
+            markFailed(jobID: jobID, runToken: runToken, message: L10n.t("export.error.source_missing"))
             return
         }
+        defer { sourceScopedHandle?.stop() }
 
         var completedSet = Set(snapshot.completedChunkIndices).filter { idx in
             existingChunkURL(jobID: jobID, chunkIndex: idx) != nil
@@ -684,13 +1187,27 @@ final class ExportManager: ObservableObject {
         let stitchedURL = jobDir.appendingPathComponent("stitched.mp4")
         var deliveredSourceURL = stitchedURL
         let keptClips = snapshot.keptClips ?? MediaEngine.reconstructClips(from: snapshot.chunks)
+        let expectedDuration = max(0.05, keptClips.reduce(0.0) { $0 + $1.duration })
         var didDirectPassthrough = false
+        var finalEncodingMode: ExportEncodingMode = .pending
 
-        // 仅短片（单分片）走单次直出；多分片/长视频走双格式（.mp4/.mov）无损分片检查点，切后台绝不从 0% 重来
-        if snapshot.chunks.count <= 1 && completedSet.isEmpty && !keptClips.isEmpty {
-            updateJob(jobID) { job in
-                job.usedPassthrough = true
+        let sourceAsset = await AVURLAsset.editingAsset(for: sourceURL)
+        defer { withExtendedLifetime(sourceAsset) {} }
+        let supportsEditing = await sourceAsset.supportsEditing
+        let needsDecoder = !supportsEditing
+        let expectVideo = (try? await sourceAsset.loadTracks(withMediaType: .video).first) != nil
+        let expectAudio = (try? await sourceAsset.loadTracks(withMediaType: .audio).first) != nil
+
+        // 恢复多片段一次无损直出：只要源轨道原生可编辑且无有效断点，无论分片数量多少都优先一次无损直出，消除 96% 后多轮重写
+        if supportsEditing && completedSet.isEmpty && !keptClips.isEmpty {
+            let directStage = L10n.t("export.stage.direct_passthrough")
+            updateJob(jobID, runToken: runToken) { job in
+                job.stageDetail = directStage
+                job.encodingMode = .pending
             }
+            #if os(iOS)
+            updateContinuedTaskProgress(for: runToken, title: snapshot.title, subtitle: directStage, progress: 0)
+            #endif
             do {
                 if let passthroughURL = try await MediaEngine.exportDirectPassthrough(
                     sourceURL: sourceURL,
@@ -699,48 +1216,51 @@ final class ExportManager: ObservableObject {
                     sessionBox: sessionBox,
                     progressHandler: { [weak self] prog in
                         Task { @MainActor [weak self] in
-                            guard let self else { return }
-                            self.updateJob(jobID) { job in
+                            guard let self, self.isCurrentRun(jobID: jobID, runToken: runToken) else { return }
+                            let mapped = min(0.95, max(0.0, prog * 0.95))
+                            self.updateJob(jobID, runToken: runToken) { job in
                                 guard job.status == .running else { return }
-                                job.progress = min(0.96, max(0.0, prog * 0.96))
+                                job.progress = mapped
                             }
+                            #if os(iOS)
+                            self.updateContinuedTaskProgress(for: runToken, title: snapshot.title, subtitle: directStage, progress: mapped)
+                            #endif
                         }
                     }
                 ) {
                     deliveredSourceURL = passthroughURL
                     didDirectPassthrough = true
+                    finalEncodingMode = .passthrough
                 }
             } catch {
-                if handleInterruptionOrPause(jobID: jobID, error: error, sessionBox: sessionBox) {
+                if handleInterruptionOrPause(jobID: jobID, runToken: runToken, error: error, sessionBox: sessionBox) {
                     return
                 }
                 didDirectPassthrough = false
             }
 
             if didDirectPassthrough {
-                updateJob(jobID) { job in
+                updateJob(jobID, runToken: runToken) { job in
                     job.completedChunkIndices = snapshot.chunks.map(\.index)
-                    job.progress = 0.97
+                    job.progress = 0.96
                     job.usedPassthrough = true
+                    job.encodingMode = .passthrough
                     job.updatedAt = Date()
                 }
                 saveManifest()
-            } else {
-                updateJob(jobID) { job in
-                    job.usedPassthrough = false
-                }
-                saveManifest()
-            }
-        } else {
-            updateJob(jobID) { job in
-                if job.usedPassthrough == nil {
-                    job.usedPassthrough = false
-                }
             }
         }
 
         if !didDirectPassthrough {
+            var sawPassthrough = false
+            var sawReencode = needsDecoder
+            var sawUnknownMode = false
+
             // 仅在回退到分片路径时复用编辑期间后台静默预导出的匹配分片（APFS 硬链接，0ms、0 额外空间）
+            let preExistingCompleted = completedSet
+            if !preExistingCompleted.isEmpty {
+                sawUnknownMode = true
+            }
             if let cachePath = snapshot.cacheDirPath {
                 let cacheURL = URL(fileURLWithPath: cachePath)
                 for chunk in snapshot.chunks where !completedSet.contains(chunk.index) {
@@ -752,43 +1272,52 @@ final class ExportManager: ObservableObject {
                         to: dst
                     ) {
                         completedSet.insert(chunk.index)
+                        sawUnknownMode = true
                     }
                 }
             }
 
-            // 同步校验后的已完成分片
-            updateJob(jobID) { job in
+            let chunkWeight = snapshot.chunks.count <= 1 ? 0.95 : 0.70
+            updateJob(jobID, runToken: runToken) { job in
                 job.completedChunkIndices = completedSet.sorted()
-                job.progress = Self.computeProgress(chunks: job.chunks, completed: completedSet, activeChunkIndex: nil, activeChunkProgress: 0)
+                job.progress = Self.computeProgress(
+                    chunks: job.chunks,
+                    completed: completedSet,
+                    activeChunkIndex: nil,
+                    activeChunkProgress: 0,
+                    chunkWeight: chunkWeight
+                )
             }
             saveManifest()
 
             // 阶段 1：预加载源轨道一次，逐分片导出（已完成的检查点直接跳过，绝不重复导出）
-            let sourceAsset = await AVURLAsset.editingAsset(for: sourceURL)
-            defer { withExtendedLifetime(sourceAsset) {} }
-            let needsDecoder = !(await sourceAsset.supportsEditing)
             let preloadedVideoTrack = try? await sourceAsset.loadTracks(withMediaType: .video).first
             let preloadedAudioTrack = try? await sourceAsset.loadTracks(withMediaType: .audio).first
             let preferredTransform = preloadedVideoTrack != nil
                 ? (try? await preloadedVideoTrack?.load(.preferredTransform))
                 : nil
-            var allChunksPassthrough = !needsDecoder
+            let totalChunks = snapshot.chunks.count
 
             for chunk in snapshot.chunks {
                 if completedSet.contains(chunk.index) {
                     continue
                 }
 
-                if cancelledJobIDs.contains(jobID) {
+                if !isCurrentRun(jobID: jobID, runToken: runToken) || cancelledJobIDs.contains(jobID) {
                     return
                 }
                 if userPausedJobIDs.contains(jobID) {
-                    markPaused(jobID: jobID, reason: .user)
+                    markPaused(jobID: jobID, runToken: runToken, reason: .user)
                     return
                 }
                 if isPausingForBackground || isAppInBackground {
-                    markPaused(jobID: jobID, reason: .background)
+                    markPaused(jobID: jobID, runToken: runToken, reason: .background)
                     return
+                }
+
+                let stageText = L10n.f("export.stage.chunk", completedSet.count + 1, totalChunks)
+                updateJob(jobID, runToken: runToken) { job in
+                    job.stageDetail = stageText
                 }
 
                 let outChunkURL = chunkURL(jobID: jobID, chunkIndex: chunk.index)
@@ -804,102 +1333,207 @@ final class ExportManager: ObservableObject {
                         preferredTransform: preferredTransform
                     ) { [weak self] chunkProg in
                         Task { @MainActor [weak self] in
-                            guard let self else { return }
-                            self.updateJob(jobID) { job in
+                            guard let self, self.isCurrentRun(jobID: jobID, runToken: runToken) else { return }
+                            let mapped = Self.computeProgress(
+                                chunks: snapshot.chunks,
+                                completed: completedSet,
+                                activeChunkIndex: chunk.index,
+                                activeChunkProgress: chunkProg,
+                                chunkWeight: chunkWeight
+                            )
+                            self.updateJob(jobID, runToken: runToken) { job in
                                 guard job.status == .running else { return }
-                                job.progress = Self.computeProgress(
-                                    chunks: job.chunks,
-                                    completed: completedSet,
-                                    activeChunkIndex: chunk.index,
-                                    activeChunkProgress: chunkProg
-                                )
+                                job.progress = mapped
                             }
+                            #if os(iOS)
+                            self.updateContinuedTaskProgress(for: runToken, title: snapshot.title, subtitle: stageText, progress: mapped)
+                            #endif
                         }
                     }
 
-                    allChunksPassthrough = allChunksPassthrough && chunkResult.usedPassthrough
+                    if chunkResult.usedPassthrough {
+                        sawPassthrough = true
+                    } else {
+                        sawReencode = true
+                    }
                     completedSet.insert(chunk.index)
-                    updateJob(jobID) { job in
+                    let doneProgress = Self.computeProgress(
+                        chunks: snapshot.chunks,
+                        completed: completedSet,
+                        activeChunkIndex: nil,
+                        activeChunkProgress: 0,
+                        chunkWeight: chunkWeight
+                    )
+                    updateJob(jobID, runToken: runToken) { job in
                         job.completedChunkIndices = completedSet.sorted()
-                        job.progress = Self.computeProgress(
-                            chunks: job.chunks,
-                            completed: completedSet,
-                            activeChunkIndex: nil,
-                            activeChunkProgress: 0
-                        )
+                        job.progress = doneProgress
                         job.updatedAt = Date()
                     }
                     saveManifest()
                 } catch {
-                    if handleInterruptionOrPause(jobID: jobID, error: error, sessionBox: sessionBox) {
+                    if handleInterruptionOrPause(jobID: jobID, runToken: runToken, error: error, sessionBox: sessionBox) {
                         return
                     }
-                    markFailed(jobID: jobID, message: error.localizedDescription)
+                    markFailed(jobID: jobID, runToken: runToken, message: error.localizedDescription)
                     return
                 }
             }
 
-            updateJob(jobID) { job in
-                job.usedPassthrough = allChunksPassthrough
-            }
-            saveManifest()
-
-            // 阶段 2：顺序无损快速拼接所有分片
-            if cancelledJobIDs.contains(jobID) { return }
+            // 阶段 2：严格核对分片齐全并分层归并拼接（按权重分配进度，确定性批次缓存可断点复用）
+            if !isCurrentRun(jobID: jobID, runToken: runToken) || cancelledJobIDs.contains(jobID) { return }
             if userPausedJobIDs.contains(jobID) {
-                markPaused(jobID: jobID, reason: .user)
+                markPaused(jobID: jobID, runToken: runToken, reason: .user)
                 return
             }
             if isPausingForBackground || isAppInBackground {
-                markPaused(jobID: jobID, reason: .background)
+                markPaused(jobID: jobID, runToken: runToken, reason: .background)
                 return
             }
 
             if completedSet.count == snapshot.chunks.count,
                let cachedStitched = existingStitchedURL(jobID: jobID) {
                 deliveredSourceURL = cachedStitched
+                sawUnknownMode = true
             } else {
                 let resolvedChunkURLs = snapshot.chunks.compactMap { existingChunkURL(jobID: jobID, chunkIndex: $0.index) }
+                guard resolvedChunkURLs.count == snapshot.chunks.count else {
+                    markFailed(jobID: jobID, runToken: runToken, message: L10n.t("export.error.missing_chunk"))
+                    return
+                }
+                let batchPrefix = "stitch_\(Self.planFingerprint(for: snapshot))"
                 do {
-                    deliveredSourceURL = try await MediaEngine.stitchChunks(
+                    let stitchResult = try await MediaEngine.stitchChunks(
                         chunkURLs: resolvedChunkURLs,
                         outputURL: stitchedURL,
                         sessionBox: sessionBox,
-                        decodedSource: needsDecoder
-                    ) { [weak self] stitchProg in
-                        Task { @MainActor [weak self] in
-                            guard let self else { return }
-                            self.updateJob(jobID) { job in
-                                guard job.status == .running else { return }
-                                job.progress = 0.96 + 0.03 * min(1.0, max(0.0, stitchProg))
+                        decodedSource: needsDecoder,
+                        batchCachePrefix: batchPrefix,
+                        stageProgressHandler: { [weak self] batchIdx, totalBatches, stitchProg in
+                            Task { @MainActor [weak self] in
+                                guard let self, self.isCurrentRun(jobID: jobID, runToken: runToken) else { return }
+                                let mapped = chunkWeight + (0.96 - chunkWeight) * min(1.0, max(0.0, stitchProg))
+                                let stageText = L10n.f("export.stage.stitch", batchIdx, totalBatches)
+                                self.updateJob(jobID, runToken: runToken) { job in
+                                    guard job.status == .running else { return }
+                                    job.progress = mapped
+                                    job.stageDetail = stageText
+                                }
+                                #if os(iOS)
+                                self.updateContinuedTaskProgress(for: runToken, title: snapshot.title, subtitle: stageText, progress: mapped)
+                                #endif
                             }
-                        }
+                        },
+                        progressHandler: { _ in }
+                    )
+                    deliveredSourceURL = stitchResult.outputURL
+                    if stitchResult.usedPassthrough {
+                        sawPassthrough = true
+                    } else {
+                        sawReencode = true
                     }
                 } catch {
-                    if handleInterruptionOrPause(jobID: jobID, error: error, sessionBox: sessionBox) {
+                    if handleInterruptionOrPause(jobID: jobID, runToken: runToken, error: error, sessionBox: sessionBox) {
                         return
                     }
-                    markFailed(jobID: jobID, message: error.localizedDescription)
+                    markFailed(jobID: jobID, runToken: runToken, message: error.localizedDescription)
                     return
                 }
             }
+
+            if sawPassthrough && sawReencode {
+                finalEncodingMode = .mixed
+            } else if sawReencode {
+                finalEncodingMode = .reencode
+            } else if sawPassthrough && !sawUnknownMode {
+                finalEncodingMode = .passthrough
+            } else {
+                finalEncodingMode = .pending
+            }
+            updateJob(jobID, runToken: runToken) { job in
+                job.encodingMode = finalEncodingMode
+                if finalEncodingMode == .passthrough {
+                    job.usedPassthrough = true
+                } else if finalEncodingMode == .reencode || finalEncodingMode == .mixed {
+                    job.usedPassthrough = false
+                }
+            }
+            saveManifest()
         }
 
-        // 阶段 3：交付前再次检查取消/暂停/后台挂起状态，严禁在后台执行交付与原文件替换
-        if cancelledJobIDs.contains(jobID) { return }
+        // 阶段 3：校验成品完整性
+        if !isCurrentRun(jobID: jobID, runToken: runToken) || cancelledJobIDs.contains(jobID) { return }
         if userPausedJobIDs.contains(jobID) {
-            markPaused(jobID: jobID, reason: .user)
+            markPaused(jobID: jobID, runToken: runToken, reason: .user)
             return
         }
         if isPausingForBackground || isAppInBackground {
-            markPaused(jobID: jobID, reason: .background)
+            markPaused(jobID: jobID, runToken: runToken, reason: .background)
+            return
+        }
+
+        let verifyStage = L10n.t("export.stage.verifying")
+        updateJob(jobID, runToken: runToken) { job in
+            job.stageDetail = verifyStage
+            job.progress = max(job.progress, 0.96)
+        }
+        do {
+            try await MediaEngine.validateExportedVideo(
+                at: deliveredSourceURL,
+                expectedDuration: expectedDuration,
+                expectVideo: expectVideo,
+                expectAudio: expectAudio
+            )
+            updateJob(jobID, runToken: runToken) { job in
+                job.deliveryState = .verified
+                job.progress = max(job.progress, 0.97)
+                job.updatedAt = Date()
+            }
+            saveManifest()
+        } catch {
+            if handleInterruptionOrPause(jobID: jobID, runToken: runToken, error: error, sessionBox: sessionBox) {
+                return
+            }
+            markFailed(jobID: jobID, runToken: runToken, message: error.localizedDescription)
+            return
+        }
+
+        // 阶段 4：交付前再次检查身份与状态，严禁在后台或原片变更后替换文件
+        if !isCurrentRun(jobID: jobID, runToken: runToken) || cancelledJobIDs.contains(jobID) { return }
+        if userPausedJobIDs.contains(jobID) {
+            markPaused(jobID: jobID, runToken: runToken, reason: .user)
+            return
+        }
+        if isPausingForBackground || isAppInBackground {
+            markPaused(jobID: jobID, runToken: runToken, reason: .background)
             return
         }
 
         let shouldDeleteOriginal = snapshot.deleteOriginalAfterExport
+        if shouldDeleteOriginal, let identity = snapshot.sourceIdentity, !identity.matches(url: sourceURL) {
+            markPaused(
+                jobID: jobID,
+                runToken: runToken,
+                reason: .needsReauthorization,
+                message: L10n.t("export.error.source_identity_mismatch")
+            )
+            return
+        }
+
+        let destResolution = resolveJobDestination(for: snapshot)
+        if destResolution.permissionDenied {
+            markPaused(
+                jobID: jobID,
+                runToken: runToken,
+                reason: .needsReauthorization,
+                message: L10n.t("export.error.permission_denied")
+            )
+            return
+        }
+        defer { destResolution.scopedFolder?.stop() }
+
         let isToFolder = snapshot.isToFolder
         let projectID = snapshot.projectID
-        let destination = resolveDestination(for: snapshot)
+        let destination = destResolution.destination
         final class BoolBox: @unchecked Sendable { var value = false }
         let movedOriginalBox = BoolBox()
 
@@ -919,7 +1553,7 @@ final class ExportManager: ObservableObject {
         let abortOriginalBackup: (@MainActor @Sendable (URL) -> Void)?
         if canAtomicallyReplaceOriginal {
             backupOriginal = { [weak self] in
-                self?.store?.backupOriginalToTrash(projectID)
+                self?.store?.backupOriginalToTrash(sourceURL: sourceURL, projectID: projectID)
             }
             commitOriginalBackup = { [weak self] in
                 self?.store?.commitTrashedOriginal(projectID)
@@ -934,6 +1568,15 @@ final class ExportManager: ObservableObject {
             abortOriginalBackup = nil
         }
 
+        let deliverStage = L10n.t("export.stage.delivering")
+        updateJob(jobID, runToken: runToken) { job in
+            job.deliveryState = .delivering
+            job.stageDetail = deliverStage
+            job.progress = max(job.progress, 0.98)
+            job.updatedAt = Date()
+        }
+        saveManifest()
+
         do {
             let deliveredURL = try await MediaEngine.deliverExportedFile(
                 stitchedURL: deliveredSourceURL,
@@ -945,11 +1588,33 @@ final class ExportManager: ObservableObject {
                 abortOriginalBackup: abortOriginalBackup
             )
 
-            // 不同扩展名或导出到相册：仅在成品已 100% 落盘可见后，再移走原文件
+            // 不同扩展名或导出到相册：仅在成品已 100% 落盘可见后，再移走已验证原文件
             if shouldDeleteOriginal && !movedOriginalBox.value {
-                store?.moveToTrash(projectID)
+                store?.moveToTrash(sourceURL: sourceURL, projectID: projectID)
                 movedOriginalBox.value = true
             }
+
+            let deliveredSize = (try? fileManager.attributesOfItem(atPath: deliveredURL.path)[.size] as? NSNumber)?.int64Value
+            let finishedAt = Date()
+            // 先原子持久化完成与交付状态，再写分割点 JSON 与刷新目录，确保期间被杀不会重复交付
+            updateJob(jobID, runToken: runToken) { job in
+                job.finishActiveExportRun(at: finishedAt)
+                job.status = .completed
+                job.pauseReason = nil
+                job.deliveryState = .delivered
+                job.deliveredOutputPath = isToFolder ? deliveredURL.path : nil
+                job.deliveredOutputFileSize = deliveredSize
+                job.progress = 1.0
+                job.stageDetail = nil
+                job.outputFileName = deliveredURL.lastPathComponent
+                job.errorMessage = nil
+                job.updatedAt = finishedAt
+                if finalEncodingMode != .pending {
+                    job.encodingMode = finalEncodingMode
+                }
+            }
+            saveManifest()
+            didCompleteSuccessfully = true
 
             if isToFolder {
                 let exportClips = snapshot.keptClips ?? MediaEngine.reconstructClips(from: snapshot.chunks)
@@ -958,7 +1623,7 @@ final class ExportManager: ObservableObject {
                     sourceFileName: sourceURL.lastPathComponent,
                     title: snapshot.title,
                     keptClips: exportClips,
-                    exportedAt: Date(),
+                    exportedAt: finishedAt,
                     overwrite: true
                 )
                 await store?.refreshFolder(
@@ -970,89 +1635,76 @@ final class ExportManager: ObservableObject {
             if let cachePath = snapshot.cacheDirPath {
                 PreExportCache.clear(cacheDir: URL(fileURLWithPath: cachePath))
             }
-            let finishedAt = Date()
-            updateJob(jobID) { job in
-                job.finishActiveExportRun(at: finishedAt)
-                job.status = .completed
-                job.pauseReason = nil
-                job.progress = 1.0
-                job.outputFileName = deliveredURL.lastPathComponent
-                job.errorMessage = nil
-                job.updatedAt = finishedAt
-            }
-            saveManifest()
             PlatformHaptics().notifySuccess()
         } catch {
             if movedOriginalBox.value {
                 _ = store?.restoreFromTrash(projectID)
             }
-            if handleInterruptionOrPause(jobID: jobID, error: error, sessionBox: sessionBox) {
+            if handleInterruptionOrPause(jobID: jobID, runToken: runToken, error: error, sessionBox: sessionBox) {
                 return
             }
-            markFailed(jobID: jobID, message: error.localizedDescription)
+            markFailed(jobID: jobID, runToken: runToken, message: error.localizedDescription)
         }
     }
 
-    /// 识别用户取消、用户暂停、或 iOS 后台挂起/硬件编码中断（自动转入暂停保留断点，绝不报错中断）
+    /// 识别用户取消、用户暂停、或 iOS 后台挂起/硬件编码中断（校验执行代次，绝不让旧回调覆盖新恢复意图）
     private func handleInterruptionOrPause(
         jobID: UUID,
+        runToken: UInt64,
         error: Error,
         sessionBox: ActiveExportSessionBox
     ) -> Bool {
+        guard isCurrentRun(jobID: jobID, runToken: runToken) else {
+            return true
+        }
         if cancelledJobIDs.contains(jobID) {
             return true
         }
         if userPausedJobIDs.contains(jobID) {
-            markPaused(jobID: jobID, reason: .user)
+            markPaused(jobID: jobID, runToken: runToken, reason: .user)
             return true
         }
         if sessionBox.wasCancelledForBackground {
-            markPaused(jobID: jobID, reason: .background)
+            markPaused(jobID: jobID, runToken: runToken, reason: .background)
             return true
         }
         if isPausingForBackground || isAppInBackground || (CFAbsoluteTimeGetCurrent() - lastBackgroundTimestamp) < 6.0 {
-            markPaused(jobID: jobID, reason: .background)
+            markPaused(jobID: jobID, runToken: runToken, reason: .background)
             return true
         }
         if case MediaEngineError.exportCancelled = error {
-            markPaused(jobID: jobID, reason: .background)
+            markPaused(jobID: jobID, runToken: runToken, reason: .background)
             return true
         }
         if MediaEngine.isMediaInterruptionError(error) {
-            markPaused(jobID: jobID, reason: .background)
+            markPaused(jobID: jobID, runToken: runToken, reason: .background)
             return true
-        }
-        if !isAppActive {
-            let nsErr = error as NSError
-            let isMediaInterruption =
-                (nsErr.domain == AVFoundationErrorDomain && [-11847, -11819, -11818].contains(nsErr.code)) // operationInterrupted / mediaServicesWereReset / sessionWasInterrupted
-                || (nsErr.domain == NSOSStatusErrorDomain && [-12903, -12909, -12910].contains(nsErr.code))
-            if isMediaInterruption {
-                markPaused(jobID: jobID, reason: .background)
-                return true
-            }
         }
         return false
     }
 
-    private func markPaused(jobID: UUID, reason: ExportPauseReason) {
+    private func markPaused(jobID: UUID, runToken: UInt64, reason: ExportPauseReason, message: String? = nil) {
+        guard isCurrentRun(jobID: jobID, runToken: runToken) else { return }
         let now = Date()
-        updateJob(jobID) { job in
+        updateJob(jobID, runToken: runToken) { job in
             job.finishActiveExportRun(at: now)
             job.status = .paused
             job.pauseReason = reason
-            job.errorMessage = nil
+            job.stageDetail = nil
+            job.errorMessage = message
             job.updatedAt = now
         }
         saveManifest()
     }
 
-    private func markFailed(jobID: UUID, message: String) {
+    private func markFailed(jobID: UUID, runToken: UInt64, message: String) {
+        guard isCurrentRun(jobID: jobID, runToken: runToken) else { return }
         let now = Date()
-        updateJob(jobID) { job in
+        updateJob(jobID, runToken: runToken) { job in
             job.finishActiveExportRun(at: now)
             job.status = .failed
             job.pauseReason = nil
+            job.stageDetail = nil
             job.errorMessage = message
             job.updatedAt = now
         }
@@ -1060,7 +1712,10 @@ final class ExportManager: ObservableObject {
         PlatformHaptics().notifyError()
     }
 
-    private func updateJob(_ id: UUID, mutate: (inout ExportJob) -> Void) {
+    private func updateJob(_ id: UUID, runToken: UInt64? = nil, mutate: (inout ExportJob) -> Void) {
+        if let runToken, !isCurrentRun(jobID: id, runToken: runToken) {
+            return
+        }
         guard let idx = jobs.firstIndex(where: { $0.id == id }) else { return }
         mutate(&jobs[idx])
     }
@@ -1071,7 +1726,8 @@ final class ExportManager: ObservableObject {
         chunks: [ExportChunk],
         completed: Set<Int>,
         activeChunkIndex: Int?,
-        activeChunkProgress: Double
+        activeChunkProgress: Double,
+        chunkWeight: Double = 0.70
     ) -> Double {
         let totalDur = max(0.05, chunks.reduce(0.0) { $0 + $1.duration })
         var doneDur = 0.0
@@ -1082,8 +1738,7 @@ final class ExportManager: ObservableObject {
                 doneDur += c.duration * min(1.0, max(0.0, activeChunkProgress))
             }
         }
-        // 分片导出占 96%，最后无损拼接与写入占 4%
-        return min(0.96, max(0.0, (doneDur / totalDur) * 0.96))
+        return min(chunkWeight, max(0.0, (doneDur / totalDur) * chunkWeight))
     }
 
     private func directoryForJob(_ id: UUID) -> URL {
@@ -1097,7 +1752,8 @@ final class ExportManager: ObservableObject {
     private func existingChunkURL(jobID: UUID, chunkIndex: Int) -> URL? {
         for ext in ["mp4", "mov"] {
             let candidate = chunkURL(jobID: jobID, chunkIndex: chunkIndex, ext: ext)
-            if fileManager.fileExists(atPath: candidate.path) {
+            if let size = (try? fileManager.attributesOfItem(atPath: candidate.path)[.size] as? NSNumber)?.int64Value,
+               size > 0 {
                 return candidate
             }
         }
@@ -1128,16 +1784,33 @@ final class ExportManager: ObservableObject {
         }
 
         for idx in decoded.indices {
+            if decoded[idx].deliveryState == .delivered ||
+                (decoded[idx].deliveryState == .delivering && {
+                    guard let path = decoded[idx].deliveredOutputPath else { return false }
+                    let size = (try? fileManager.attributesOfItem(atPath: path)[.size] as? NSNumber)?.int64Value ?? 0
+                    return size > 0
+                }()) {
+                decoded[idx].deliveryState = .delivered
+                decoded[idx].status = .completed
+                decoded[idx].pauseReason = nil
+                decoded[idx].activeRunStartedAt = nil
+                decoded[idx].stageDetail = nil
+                decoded[idx].progress = 1.0
+                continue
+            }
             if decoded[idx].status == .running {
                 decoded[idx].finishActiveExportRun(at: decoded[idx].updatedAt)
                 decoded[idx].status = .paused
                 decoded[idx].pauseReason = .background
+                decoded[idx].stageDetail = nil
             } else if decoded[idx].status == .queued {
                 decoded[idx].activeRunStartedAt = nil
                 decoded[idx].status = .paused
                 decoded[idx].pauseReason = .background
+                decoded[idx].stageDetail = nil
             } else {
                 decoded[idx].activeRunStartedAt = nil
+                decoded[idx].stageDetail = nil
             }
             if decoded[idx].status != .completed {
                 let jobID = decoded[idx].id
@@ -1145,11 +1818,13 @@ final class ExportManager: ObservableObject {
                     existingChunkURL(jobID: jobID, chunkIndex: cIdx) != nil
                 }
                 decoded[idx].completedChunkIndices = validIndices
+                let weight = decoded[idx].chunks.count <= 1 ? 0.95 : 0.70
                 decoded[idx].progress = Self.computeProgress(
                     chunks: decoded[idx].chunks,
                     completed: Set(validIndices),
                     activeChunkIndex: nil,
-                    activeChunkProgress: 0
+                    activeChunkProgress: 0,
+                    chunkWeight: weight
                 )
             }
         }

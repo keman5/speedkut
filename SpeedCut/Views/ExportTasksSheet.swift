@@ -283,15 +283,15 @@ struct ExportTasksSheet: View {
                             .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(accent)
 
-                        if let isPassthrough = job.usedPassthrough {
-                            Text(L10n.t(isPassthrough ? "export.mode.passthrough" : "export.mode.reencode"))
+                        let mode = job.resolvedEncodingMode
+                        if mode != .pending {
+                            let badge = encodingBadgeStyle(for: mode)
+                            Text(badge.label)
                                 .font(.system(size: 9.5, weight: .bold))
-                                .foregroundStyle(isPassthrough ? ClipFlowTheme.iosGreen : ClipFlowTheme.textSecondary)
+                                .foregroundStyle(badge.foreground)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 1.5)
-                                .background(
-                                    (isPassthrough ? ClipFlowTheme.iosGreen : Color.white).opacity(isPassthrough ? 0.16 : 0.08)
-                                )
+                                .background(badge.background)
                                 .clipShape(Capsule())
                         }
                     }
@@ -331,10 +331,10 @@ struct ExportTasksSheet: View {
 
             // 副标题信息 + 控制按钮
             HStack(spacing: 8) {
-                if let err = job.errorMessage, job.status == .failed {
+                if let err = job.errorMessage, job.status == .failed || (job.status == .paused && job.pauseReason == .needsReauthorization) {
                     Text(err)
                         .font(.system(size: 10.5))
-                        .foregroundStyle(ClipFlowTheme.iosRed)
+                        .foregroundStyle(job.status == .failed ? ClipFlowTheme.iosRed : ClipFlowTheme.iosAmber)
                         .lineLimit(2)
                 } else if job.status == .completed, let outName = job.outputFileName {
                     Text(L10n.f("export.subtitle.done", outName, job.keptClipCount))
@@ -342,6 +342,11 @@ struct ExportTasksSheet: View {
                         .foregroundStyle(ClipFlowTheme.textSecondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
+                } else if job.status == .running, let stage = job.stageDetail, !stage.isEmpty {
+                    Text(stage)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(ClipFlowTheme.textSecondary)
+                        .lineLimit(1)
                 } else if job.status == .paused && job.pauseReason == .background {
                     Text(L10n.f("export.tasks.paused_bg_hint", job.completedChunksCount, job.chunks.count))
                         .font(.system(size: 10.5))
@@ -483,14 +488,32 @@ struct ExportTasksSheet: View {
         }
     }
 
+    private func encodingBadgeStyle(for mode: ExportEncodingMode) -> (label: String, foreground: Color, background: Color) {
+        switch mode {
+        case .passthrough:
+            return (L10n.t("export.mode.passthrough"), ClipFlowTheme.iosGreen, ClipFlowTheme.iosGreen.opacity(0.16))
+        case .reencode:
+            return (L10n.t("export.mode.reencode"), ClipFlowTheme.textSecondary, Color.white.opacity(0.08))
+        case .mixed:
+            return (L10n.t("export.mode.mixed"), ClipFlowTheme.iosAmber, ClipFlowTheme.iosAmber.opacity(0.16))
+        case .pending:
+            return ("", ClipFlowTheme.textSecondary, Color.clear)
+        }
+    }
+
     private func statusText(for job: ExportJob) -> String {
         switch job.status {
         case .running: return L10n.t("export.status.running")
         case .queued: return L10n.t("export.status.queued")
         case .paused:
-            return job.pauseReason == .background
-                ? L10n.t("export.status.paused_bg")
-                : L10n.t("export.status.paused")
+            switch job.pauseReason {
+            case .background:
+                return L10n.t("export.status.paused_bg")
+            case .needsReauthorization:
+                return L10n.t("export.status.needs_reauth")
+            default:
+                return L10n.t("export.status.paused")
+            }
         case .completed: return L10n.t("export.status.completed")
         case .failed: return L10n.t("export.status.failed")
         }
