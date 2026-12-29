@@ -173,6 +173,15 @@ final class ActiveExportSessionBox: @unchecked Sendable {
     private var cancelled = false
     private var cancelledForBackground = false
 
+    #if DEBUG
+    private var decodedWrites = 0
+    var decodedWriteCount: Int { lock.withLock { decodedWrites } }
+
+    func recordDecodedWrite() {
+        lock.withLock { decodedWrites += 1 }
+    }
+    #endif
+
     func set(_ newSession: AVAssetExportSession?) {
         lock.lock()
         let shouldCancel = cancelled

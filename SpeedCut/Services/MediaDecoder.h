@@ -47,6 +47,7 @@ typedef struct {
 SCDecoder *SCOpen(const char *path, bool audio, SCMediaInfo *info);
 void SCClose(SCDecoder *decoder);
 double SCVideoFrameTime(const SCDecoder *decoder);
+// Edge times in seconds relative to the first video PTS, before applying movie edits.
 bool SCVideoCutsAreSync(const char *path, const double *edges, int count);
 double SCNextVideoKeyframe(const SCDecoder *decoder, double seconds);
 void SCConfigureScrubDecoder(SCDecoder *decoder);

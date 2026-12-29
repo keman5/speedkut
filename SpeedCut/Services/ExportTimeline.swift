@@ -73,10 +73,25 @@ struct ExportTimeline: Sendable {
     static func canCopyVideo(source: URL, track: AVAssetTrack, ranges: [CMTimeRange]) async -> Bool {
         guard let bounds = try? await track.load(.timeRange) else { return false }
         let edges = Set(ranges.flatMap { [$0.start, $0.end] }
-            .filter { $0 > bounds.start && $0 < bounds.end }.map(\.seconds)).sorted()
+            .filter { $0 > bounds.start && $0 < bounds.end }).sorted()
         guard !edges.isEmpty else { return true }
-        guard source.isFileURL, !Task.isCancelled else { return false }
-        return SCVideoCutsAreSync(source.path, edges, Int32(edges.count))
+        guard source.isFileURL, !Task.isCancelled,
+              let segments = try? await track.load(.segments),
+              let first = track.makeSampleCursor(presentationTimeStamp: .negativeInfinity)?.presentationTimeStamp,
+              first.isNumeric else { return false }
+
+        // The editor uses movie time. Remove empty leading edits and restore trimmed
+        // media before measuring the distance from the first video sample.
+        var offsets = [Double]()
+        for edge in edges {
+            guard let segment = segments.first(where: { $0.timeMapping.target.containsTime(edge) }),
+                  !segment.isEmpty else { return false }
+            let map = segment.timeMapping
+            guard map.source.duration == map.target.duration else { return false }
+            let mediaTime = map.source.start + (edge - map.target.start)
+            offsets.append((mediaTime - first).seconds)
+        }
+        return SCVideoCutsAreSync(source.path, offsets, Int32(offsets.count))
     }
 
     struct RenderPart {

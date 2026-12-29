@@ -186,26 +186,42 @@ bool SCVideoCutsAreSync(const char *path, const double *edges, int count) {
     if (!path || !edges || count < 1) return false;
     AVFormatContext *file = NULL;
     AVPacket *packet = av_packet_alloc();
+    AVDictionary *options = NULL;
     bool ok = false;
-    if (!packet || avformat_open_input(&file, path, NULL, NULL) < 0 ||
+    // The caller has already mapped the movie edit list into media time.
+    if (!packet || av_dict_set(&options, "ignore_editlist", "1", 0) < 0 ||
+        avformat_open_input(&file, path, NULL, &options) < 0 ||
         avformat_find_stream_info(file, NULL) < 0) goto done;
     int video = av_find_best_stream(file, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
     if (video < 0) goto done;
-    double tick = av_q2d(file->streams[video]->time_base);
-    double origin = file->start_time == AV_NOPTS_VALUE ? 0 : file->start_time / (double)AV_TIME_BASE;
-    if (!isfinite(tick) || tick <= 0) goto done;
+    const AVStream *stream = file->streams[video];
+    double tick = av_q2d(stream->time_base);
+    if (!isfinite(tick) || tick <= 0 || stream->start_time == AV_NOPTS_VALUE) goto done;
     for (int i = 0; i < count; ++i) {
-        double target = (edges[i] + origin) / tick;
+        double target = edges[i] / tick;
         if (!isfinite(target) || target < 0 || target >= (double)INT64_MAX) goto done;
-        int64_t pts = llround(target);
-        if (fabs(target - pts) > 0.0001 || av_seek_frame(file, video, pts, AVSEEK_FLAG_BACKWARD) < 0) goto done;
+        int64_t offset = llround(target);
+        if (fabs(target - offset) > 0.0001 || stream->start_time > INT64_MAX - offset) goto done;
+        int64_t pts = stream->start_time + offset;
+        // MPEG-TS seeks by DTS and may otherwise skip a reordered sync picture.
+        int64_t seek = pts;
+        if (!strcmp(file->iformat->name, "mpegts")) {
+            int64_t lead = av_rescale_q(1, (AVRational){1, 1}, stream->time_base);
+            seek -= FFMIN(offset, lead);
+        }
+        if (av_seek_frame(file, video, seek, AVSEEK_FLAG_BACKWARD) < 0) goto done;
         bool found = false;
-        while (av_read_frame(file, packet) >= 0) {
+        // A backward seek may land in the preceding GOP. DTS is monotonic, PTS is not.
+        int remaining = 600;
+        while (remaining > 0 && av_read_frame(file, packet) >= 0) {
             if (packet->stream_index == video) {
-                found = packet->pts == pts && (packet->flags & AV_PKT_FLAG_KEY) &&
-                        !(packet->flags & (AV_PKT_FLAG_CORRUPT | AV_PKT_FLAG_DISCARD));
-                av_packet_unref(packet);
-                break;
+                --remaining;
+                if (packet->pts == pts || (packet->dts != AV_NOPTS_VALUE && packet->dts > pts)) {
+                    found = packet->pts == pts && (packet->flags & AV_PKT_FLAG_KEY) &&
+                            !(packet->flags & (AV_PKT_FLAG_CORRUPT | AV_PKT_FLAG_DISCARD));
+                    av_packet_unref(packet);
+                    break;
+                }
             }
             av_packet_unref(packet);
         }
@@ -213,6 +229,7 @@ bool SCVideoCutsAreSync(const char *path, const double *edges, int count) {
     }
     ok = true;
 done:
+    av_dict_free(&options);
     av_packet_free(&packet);
     avformat_close_input(&file);
     return ok;
@@ -682,7 +699,16 @@ SCPacketReader *SCOpenPackets(const char *path, bool audio) {
             (stream->disposition & AV_DISPOSITION_ATTACHED_PIC)) goto fail;
         r->index = i;
     }
-    if (r->index >= 0) return r;
+    if (r->index < 0) goto fail;
+    if (!audio) {
+        // Fragmented MOV may expose no reordering information until FFmpeg
+        // parses the first GOP. Stream probing queues the packets for the reader.
+        r->file->max_analyze_duration = AV_TIME_BASE;
+        r->file->probesize = 1024 * 1024;
+        if (avformat_find_stream_info(r->file, NULL) < 0 ||
+            r->file->streams[r->index]->codecpar->video_delay) goto fail;
+    }
+    return r;
 fail:
     av_dict_free(&options);
     SCFreePackets(r);

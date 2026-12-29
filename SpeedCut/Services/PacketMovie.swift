@@ -210,6 +210,9 @@ enum PacketMovie {
         let total = ranges.reduce(0.0) { $0 + $1.duration.seconds }
         guard source.isFileURL, total > 0, parts.count <= 64,
               zip(ranges, ranges.dropFirst()).allSatisfy({ $0.end <= $1.start }) else { throw Failure.unsupported }
+        // Fragmented MP4 can report no video_delay before the demuxer sees a reordered packet.
+        // Reject the track before creating the movie or encoding any of its edges.
+        guard try await !video.load(.requiresFrameReordering) else { throw Failure.unsupported }
         let original = try await Reader(source, track: video)
         // Apple decoders can reject a format switch on very small pictures.
         guard original.format.mediaSubType == .h264 else { throw Failure.unsupported }

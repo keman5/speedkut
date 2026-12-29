@@ -1,6 +1,8 @@
-# SpeedCut Verification Spec v2
+# SpeedCut Verification Spec v4
 
 本文档定义轻剪（SpeedCut / ClipFlow）在修改**媒体解码、实时音频、时间轴状态机、导出拼接与磁盘缓存**时必须满足的工程红线与自动化验证门禁。
+
+提交验收使用 `bash scripts/verify.sh --strict`。第 2.6 节列出逐项断言和需要另行实测的项目。第 5 节以提交号记录验收结果，历史记录只适用于对应版本。
 
 ## 1. 架构红线不变量（Invariants）
 
@@ -9,12 +11,17 @@
 | INV-1 | **跨线程指针生命周期同寿** | 任何传给后台或 C 线程的裸指针（`mapped`、`SCScrubSharedState` 等），必须由统一的 `PCMStreamContext` 强持有并在 `deinit` 中释放；后台任务必须捕获 `context` 直至 C/Swift 写入彻底返回。取消路径（`ok == false`）严禁再写入 `validSampleCount`。 |
 | INV-2 | **跨线程原子配对序与独占性** | `SCAtomicLoadU64` 必须使用 `memory_order_acquire`，`SCAtomicStoreU64` 必须使用 `memory_order_release`。所有并发读写的原子状态统一置于堆分配 C 结构体 `SCScrubSharedState` 中，严禁对 Swift class 存储属性并发 `&` 取址。 |
 | INV-3 | **时间轴半开区间与单调播放** | `resolve(timelineTime:)` 必须按 `[tlStart, tlEnd)` 映射（仅尾段闭区间含 `total`）。播放期间必须锁定 `activePlaybackClipIndex`，禁止因 `outputLatency` 补偿回写 `currentTime` 导致跨切点死循环；切段判定统一基于同一延迟补偿基准并带尾音兜底超时。 |
-| INV-4 | **缓存完整性与源文件指纹绑定** | PCM、波形、720p 代理与预导出缓存全部绑定 `mtime_size` 指纹。创建新流式 PCM 文件前必须先移除旧 `.ready` 标记；大体积缓存一律放在 `Library/Caches` 并标记 `isExcludedFromBackup = true`，统一受 `MediaCacheManager` 1.5 GB LRU 配额管理。整个 `Documents/ClipFlow` 排除系统备份，包含原片、回收站、封面、项目索引、书签和导出任务。恢复到内部目录时继续排除，恢复到外部目录时清除轻剪的排除标记。 |
+| INV-4 | **缓存完整性与源文件指纹绑定** | 项目、PCM、波形、720p 代理与预导出使用可跨重启比较的同一源文件身份，详见第 2.6 节。创建新流式 PCM 文件前必须先移除旧 `.ready` 标记；大体积缓存一律放在 `Library/Caches` 并标记 `isExcludedFromBackup = true`，统一受 `MediaCacheManager` 1.5 GB LRU 配额管理。整个 `Documents/ClipFlow` 排除系统备份，包含原片、回收站、封面、项目索引、书签和导出任务。恢复到内部目录时继续排除，恢复到外部目录时清除轻剪的排除标记。 |
 | INV-5 | **单写者与预导出取消隔离** | 任何新编辑或正式导出开始前必须先取消 `PreExportCoordinator` 在途任务；`PreExportCache.pruneStale` 跳过 `tmp_` 前缀文件，严禁误删活跃临时分片。 |
 | INV-6 | **音频永不静默降级与无爆音包络** | `hasSamples(at:)` 必须校验 `isReady && engine.isRunning`。引擎恢复失败立刻降级回 `AVPlayer` 原声，且播放中途不在当前片段内硬切静音。增益变化必须经过限速斜坡（≥ 8ms）与半余弦交叉淡化（≥ 5ms）；快搓/跳搓绝不能将速度归零静音。 |
 | INV-7 | **实时路径零阻塞** | CoreAudio 渲染回调零锁、零堆分配、零 ObjC。120Hz `onDisplayLinkTick` 零磁盘 I/O 与零 XPC 查询（`outputLatency` 仅通过通知缓存）。项目打开时的 `open` / `ftruncate` / `mmap` / `madvise` / JSON 读取全部在后台线程执行。 |
 | INV-8 | **后台媒体任务三门控** | 后台缩略图、720p 全 I 帧代理与预导出均需遵守 `InteractionGate`、低电量模式与热状态（`thermalState >= .serious`）让路或休眠策略。 |
 | INV-9 | **导出分片保真与资源加载契约** | 超过 24/32 分片的大型导出必须采用分层 `AVMutableComposition` + `AVAssetExportPresetPassthrough` 归并，禁止丢弃 MP4 Edit List（`elst`）的裸压缩包平移拼接。`AVAssetResourceLoaderDelegate` 必须用两个独立 `if` 处理 `contentInformationRequest` 与 `dataRequest`。 |
+| INV-10 | **预览缓存一致性与主流素材对等性** | `MobileScrubPreview` 内存预算淘汰帧时必须同步移出 `completePages` 并清理空页；`cache(_:at:)` 因距离淘汰拒绝缓存来帧时，`loadNext()` 严禁将该页标为 `complete`。移动端预览清晰度（≥ 768px 长边）与关键帧窗口划分必须对 **HEVC 及 90°/180°/270° 旋转竖屏 H.264** 保持对等，禁止静默降级至 320×180 BGRA 糊图。NV12→BGRA 展开必须具备短期复用缓存或非阻塞预热，禁止 120Hz 主线程反复分配 1.3 MB `CGContext`。 |
+| INV-11 | **混合导出快速预判、时间基对齐与音频切点连续性** | `SCOpenPackets` 必须可靠检测 B-frame / `video_delay`（在编码任何边缘片段前快速决策），严禁先重编码全部边缘再在拷贝首包阶段抛错回退。`SCVideoCutsAreSync` 必须以视频流自身 `start_time` 为基准且兼容 B-frame 重排索引，严禁混用容器最小 `file->start_time` 或仅检查 seek 后单包。`PacketMovie` 混合导出在非连续音频切点必须保留前置 MDCT priming 包并消除伪造首帧 3 连复写导致的瞬态瑕疵。 |
+| INV-12 | **跨层契约单真相源与状态变更原子性** | 时间轴连续切点判定阈值必须在视图层（`TimelineTrackView` 手柄/拼接标记渲染）与 `EditorViewModel`（`mergeAdjacentClips` / `trimBoundary`）之间共享单一常量；视图渲染出的每一个可交互切分手柄必须 100% 可拖拽与合并，且无实质位移时不得压入空 Undo 记录或误报微调成功。对 `clips` 的批量/多字段变更（`invertAllMarks` / `clearAllMarks` / `mergeAdjacentClips`）必须先在局部变量构建后单次赋回，禁止在循环中触发 O(N) 次 `didSet` 与并发磁盘扫描。 |
+| INV-13 | **代理降级闭环、音频图稳定性与故障可恢复性** | 720p 无音轨代理激活（`isUsingProxy == true`）期间若 `ScrubAudioEngine` 异常停止，应急降级必须先将 `AVPlayer` 切回原片音视频轨道再取消静音，严禁仅对无音轨代理取消静音造成假降级。禁止在运行中的 `AVAudioEngine` 上动态 `attach/connect` 节点触发 `AVAudioEngineConfigurationChange` 与 `detachPreview()` 自相踩踏；`ScrubAudioEngine` 会话恢复失败不得永久锁死 `isReady = false`，必须允许后续中断结束/显式操作重试。导出 `manifestLocked` 必须向 UI 暴露可见错误原因而非误报「源文件不可用」；`.reencode` 校验失败不得在 `markFailed` 前清空全部有效分片检查点。 |
+| INV-14 | **120Hz 主线程性能预算、统一指纹与死代码零残留** | 时间轴波形层与播放头层必须分离（全览 `fitsTimeline` 或未滚动帧必须复用缓存图像/路径，严禁 120Hz 每帧对百万级 bins 重算 `vDSP` 与数千段 Bezier 路径）；项目/回收站列表封面图必须经异步解码与有界内存缓存（`NSCache`）渲染，严禁在 SwiftUI `body` 同步执行 `PlatformImage(contentsOfFile:)`。项目/媒体缓存指纹（`MediaEngine.sourceFingerprint`、`ProjectStore.refreshFolder`）必须与 `PreExportCache.sourceStamp` 统一到 `inode + 亚秒 mtime + size`。替换旧通路后必须在同一提交删除废弃死函数（如 `PreExportCache.pruneExpired`）并在 `verify.sh` 加入禁令。 |
 
 ## 2. 自动化测试套件（`SpeedCutMacTests`）
 
@@ -63,25 +70,91 @@
   - 回收站索引不可写时禁止替换原片。重启可认领已完成的备份和旧版孤儿文件，迟到的后台任务回调不得接管新任务。
   - 点击返回直接关闭编辑页，边缘手势独立控制拖动，不附加第二次滑出。横屏返回需在真机检查旋转时机。
 
+## 2.5 对抗性验证矩阵与性能预算（Suite F，针对 v2 收敛盲区强制补全）
+
+- **媒体形态笛卡尔积矩阵**
+  - 必须覆盖：H.264 无 B 帧、H.264 含 B 帧、HEVC SDR、HEVC 10-bit PQ & HLG、90° & 270° 旋转竖屏、音频 priming 负 `start_time`、MKV、MPEG-TS 变采样率/声道、无音轨纯视频、60 分钟长片。
+  - 要求预览清晰度、混合导出、二次混合剪辑、无损直出、代理降级全部通过上述矩阵，禁止仅用单一种合成无 B 帧正置 H.264 样片代表全量素材。
+
+- **缓存与状态机对抗测试**
+  - **64 MiB 满载淘汰后折返**：断言被淘汰页从 `completePages` 同步清除、空页从 `pages` 移除、往返补解命中率恢复且不出现永久空洞；`cache(_:at:)` 拒绝来帧时对应页不得被标为 `complete`。
+  - **`PacketMovie` B-frame 长片快速拒绝**：用 `ffprobe` 核对连续 B 帧数与关键帧间隔。10 分钟（2 B 帧）、60 分钟（3 B 帧、长 GOP）及变长 GOP 的分片 MP4（6 B 帧）均须在边缘编码前回退。`SCOpenPackets` 拒绝这些视频，`DecodedExport.write` 调用次数为 0。无 B 帧对照组应完成首尾 2 次编码。分片 MP4 另走 `MediaEngine.exportMixed`，验证回退后的成片。
+  - **`SCVideoCutsAreSync` 时间基与重排**：通过视频轨编辑列表把电影切点映射到原始视频时间，再以视频流自身起点定位。按 `ffprobe` 的关键帧 PTS 核对合法切点，前后各偏一帧必须拒绝。覆盖 AAC 负首包、负容器起点、音视频错开 0.5 秒、整体延迟、裁去片头的编辑列表、H.264 和 HEVC。首剪与二次直出均逐帧对照原片。另测负起点的 MPEG-TS 重排寻址。
+  - **无音轨代理降级闭环**：在 `isUsingProxy == true` 时强制停止 `ScrubAudioEngine`，断言 `AVPlayer` 自动切回含音轨原片且取消静音恢复播放。
+  - **`AVAudioEngine` 运行期未缓存试听与会话恢复**：运行中触发未缓存试听，断言不触发 `AVAudioEngineConfigurationChange` 自相踩踏且有有效输出；模拟一次会话恢复失败后再次中断结束可恢复 `isReady == true`。
+  - **跨层契约与空 Undo 防护**：对 `0.0001s` / `0.01s` / `0.049s` / `0.051s` 边界间距验证 UI 手柄判定与 `mergeAdjacentClips` / `trimBoundary` 完全一致；拖拽被 0.5s 夹紧无实质位移时 `undoStack.count` 不增加且不误报微调成功。
+  - **导出故障闭环**：`.reencode` 单分片校验失败后保留有效检查点供断点重试；`jobs.json` 读权限错误触发 `manifestLocked` 时 UI 显示明确锁定错误而非「源文件不可用」。
+
+- **120Hz 性能与主线程预算门禁（量化红线）**
+  - 1 小时视频全览（`fitsTimeline == true`）下连续 120 次播放头步进：波形绘制路径重建次数 ≤ 1（仅首次），单帧主线程耗时 P99 < 2ms。
+  - `EditorViewModel` 50 段片段执行 `invertAllMarks` / `clearAllMarks` / `mergeAdjacentClips`：`clips` 发布次数与 `PreExportCoordinator.schedule` 调用次数严格为 1（O(1)）。
+  - `MobileScrubPreview` 同一页内 2 秒区间往返搓轨 60 次：NV12→BGRA 转换次数 ≤ 唯一帧数（禁止重复主线程重分配 1.3 MB `CGContext`）。
+  - 静态检查禁止 `PlatformImage(contentsOfFile:)` 出现在 `ProjectListView` / `GridProjectCardView` / `TrashSheetView` 的 `body` 中。
+
+- **后续纳入 `scripts/verify.sh` 的新增静态与运行时门禁清单（待修复合入时一并启用）**
+  - 禁止死符号 `PreExportCache.pruneExpired` 残留。
+  - 禁止在 `SpeedCut/Views/` 中直接同步调用 `PlatformImage(contentsOfFile:)`。
+  - 禁止视图层硬编码 `0.05` 连续切点阈值与 ViewModel `0.000001` 分裂（强制共享单一常量）。
+  - 增加 iOS 模拟器专项单元测试执行，禁止仅依赖 `generic/platform=iOS` 编译门禁覆盖 iOS 独占路径。
+
+## 2.6 严格回归（Suite G）
+
+本地临时目录内生成样片、书签、项目、缓存、回收站和任务清单。每个用例用独立目录。测试从正常入口发起操作，通过文件字节、重新加载的记录、解码结果或状态订阅检查结果。故障注入限定在测试目录内。下表用例名省略 `test` 前缀。
+
+| 风险与用例 | 如何触发 | 验收条件 |
+|---|---|---|
+| 原片身份 · `ReplacementBeforeEnqueueCannotOverwriteNewSource`、`ReplacementAfterEnqueueIsRejected` | 扫描 4 秒测试片 A。把同路径换成 4 秒彩条 B，使用 A 的前 2 秒剪辑计划并开启替换原片。分别在入队前、入队暂停后换片 | 禁止按 A 的计划交付 B。B 原路径字节完全一致，回收站无 B。入队后换片必须暂停并提示重新授权 |
+| 外部文件 · `ExternalSidecarSurvivesCopyExport` | 目录有 `sample.mp4` 和第三方 `sample_v1.json`，以保留原片方式导出 | 已有 JSON 逐字节保留。视频和分割记录共同避让冲突文件名，两者均可读且互相对应 |
+| 恢复原子性 · `RestoreSurvivesProjectIndexWriteFailure` | 剪出 1–3 秒，移入回收站。恢复时临时让 `projects.json` 无法写入，解除故障并重建 Store | 成功返回时，重启必须取回同一剪辑。失败时至少保有一份可恢复记录与对应视频 |
+| 旧索引 · `LegacyMigrationWhenOtherFolderScannedFirst` | A 留有书签，旧项目缺少文件夹键。B 有相同名称、大小、时间和内容的副本，启动先扫 B 再扫 A | B 获得独立 ID，A 保有原 ID 与剪辑。与既有 A→B 测试配对 |
+| 换片缓存 · `SameMetadataReplacementInvalidatesEditsAndMedia` | 两部可播放的 MP4 补齐至等长，固定同一 mtime，原子替换后重启 | 预导出、波形、PCM、代理和项目识别结果一致。新片不继承旧剪辑。自动用例检查预导出指纹、波形和重启后的剪辑 |
+| 校验范围 · `BadPassthroughCannotBeDeliveredAsCopy` | 在清单中模拟一个生成时已出错、记录与文件相符的成品。轨道和时长正确，画面全白，选择保留原片 | 禁止把错误成品交付为成功。可重新生成正确画面或报告失败。和已有替换原片用例对照 |
+| 断点 · `RejectedFinalMovieKeepsValidReencodedCheckpoint` | 留下真实重编码分片及凭据，注入同长度白屏拼接结果，重启校验 | 拒绝错误成品，保留独立有效的分片字节与凭据。再次重启仍能验证该分片 |
+| 错误反馈 · `ManifestFailureIsDistinctFromSourceFailure` | 原片正常，`jobs.json` 路径为目录，编辑页发起导出 | 编辑页仍在，任务数为零，错误明确指向任务记录。另测源文件缺失和只读目录 |
+| 累计误差 · `AdjacentFractionalFramesKeepOriginalDuration` | 9,000 帧、30000/1001 fps，每 30 帧切一刀，保留全部 300 段 | 计划时长与整片相差最多一帧。另需核对成品帧数、帧序及 JSON 最后边界。参考值从原始帧数与帧率计算 |
+| 稀疏音轨 · `AudioStartsAtPresentationTimeAfterLongGap` | 17 秒 MKV，音频首包在第 15 秒，用 ffprobe 读包 PTS | 48 kHz PCM 首次超过 0.01 的时间误差 ≤ 2 ms，波形首峰误差 ≤ 1 个 10 ms 区间。前方静音不可出现提前的音频块 |
+| 预览 · `HEVCPreviewKeepsDetail`、`ReturningToEvictedPageRefillsCache` | 1280×720 HEVC 慢拖，另用 18 秒旋转 H.264 从第 9 秒预热三页后回到 0.25 秒 | 检查缓存命中后的实际图像长边 ≥ 768。缓存 ≤ 64 MiB，折返 2 秒内恢复命中。单帧随机取图不能证明缓存已恢复 |
+| 状态 · `ClampedTrimDoesNotChangeHistory`、`BatchChangesPublishOnce` | 把已在 0.5 秒下限的切点拖到 0.25 秒。另对 50 段依次反选、清除、合并，订阅每次 `$clips` | 无位移不压入撤销历史。三个批量操作各发布一次。每次订阅得到的总长均为 50 秒 |
+| 性能 · `BatchLatency` | Swift `-O`，依次构造 50、250、500、1,000 段。每档热身一次，计时 10 次同步反选。关闭预导出缓存且无额外订阅 | 每档中位数 < 8.33 ms，记录最大值。该值只衡量主线程同步调用。完整绘制另按第 2.5 节检查 |
+
+### 仍需独立证据
+
+- **文件生命周期**。同一路径在打开、入队、分片完成、交付前再次校验。项目与缓存共同保存卷、文件 ID、亚秒修改时间和大小，文件提供方缺少可靠身份时禁用破坏性操作。覆盖同 inode 改写、等长同秒换片、同名不同扩展名、版本号冲突、改名、JSON 写失败。每次替换、恢复、重命名都在各持久化步骤前后模拟中止，再启动两次，核对字节、剪辑、备份和任务回执。
+- **成片内容**。独立提取源轨道时间戳，覆盖 23.976、29.97、59.94、可变帧率与非零起点。对连续切割、删除间隔、二次剪辑分别检查计划、成片与 JSON。无损路径逐帧比对，重编码路径使用带帧号样片。AAC 使用不同频率和短脉冲标识相邻片段，解码首尾及每个非连续切点两侧各 100 ms，与独立解码后再裁剪的 PCM 比较。记录瞬态、错位和缺样，禁止仅以能播放、轨道存在、时长正确验收。
+- **性能与设备**。缓存发生真实淘汰与拒收时分别记录页面完整位、空页、补解次数和峰值内存。macOS 全览用 Instruments 记录 120 次播放头变化期间实际路径重建次数及 P99。iOS 真机验证未缓存试听、代理播放中断后原声音量恢复、后台到期及再次恢复。同账户的签名双端检查 iCloud 设置写入和读取。记录机型、系统、供电和热状态。
+- **构建隔离**。构建前后对比项目外工具缓存，禁止清空全局 Go 缓存。验证本机安装助手在场及缺失两条路径，原 Bundle ID、团队与签名要求必须匹配。
+
 ## 3. 验证命令
 
 ```bash
-bash scripts/verify.sh
+bash scripts/verify.sh --strict
 ```
 
 脚本按顺序执行：
 1. 静态红线扫描（INV-1/2/6/9 关键模式检查 + 死函数/重复 include 检查）
 2. `xcodegen generate` 同步工程
-3. `SpeedCutMacTests` 全量单元测试
+3. `SpeedCutMacTests` 全量单元测试，含 `ExportTimingTests`。样片由本机 `ffmpeg` 合成，`ffprobe` 提供独立的包时间戳，解码画面用 `framemd5` 逐帧核对。
 4. `SpeedCutMacTests`（开启 `-enableThreadSanitizer YES`）并发安全压测
 5. `SpeedCutMac`（macOS）与 `SpeedCut`（iOS `generic/platform=iOS`）构建验证
+6. `--strict` 追加运行 `bash scripts/review/build.sh`，独立清理测试产物、启用 `SPEEDCUT_REVIEW` 和 Swift 优化，后台运行 Suite G。可单独运行该脚本复查。日志、测试结果和统计在 `Build/VerifyReview/`，复跑前保存上次证据。
 
 ## 4. 提交准出标准（Definition of Done）
 
-1. `bash scripts/verify.sh` 全部阶段退出码为 0。
+1. `bash scripts/verify.sh --strict` 全部阶段退出码为 0。普通与 TSan 逐项对照测试清单，Suite G 至少 16 项。空跑、跳过、预期失败、异常中断均不得记为通过。无参数入口仅报告基础检查。
 2. 涉及音频/解码/并发/导出/缓存的每次改动，均需补充或更新对应回归测试。
 3. 替换旧通路时同步清理死代码与废弃导出符号。
-4. 若复审中发现新盲区，必须同步更新本文档、`scripts/verify.sh` 与 `SpeedCutTests`。
+4. 新发现的场景按第 4.1 节判断是否属于本轮。只有现有验证入口无法覆盖本轮必验项时，才按需调整验证脚本和规范。
+5. 每个问题记录触发提交或遗留来源、修复前失败证据、修复后同一用例结果、相邻状态对照和复测版本。涉及设备或实际绘制的项目须附独立证据。汇总时列出通过、失败和待测项，按用例统计，单个用例的多条失败断言只计一次。
+
+<a id="review-stop"></a>
+
+### 4.1 审查停止规则
+
+1. **先定范围。** 开始前用一句话写清用户要完成的操作、预期结果和适用的验收项。默认只检查本次改动及直接受影响的路径。全项目审查需要用户明确提出。
+2. **只修有证据的问题。** 本轮只处理用户指定的问题、违反既定验收项的缺陷和本次改动引入的回归。以复现步骤、失败测试、日志或可直接证明的错误代码路径为依据。优先做最小修复，禁止因假设新增兜底分支、状态、重试机制或顺手重构。范围外有确凿证据的重大风险单独告知用户。
+3. **一次检查，最多一次复验。** 只要求审查时，首轮汇总后结束。已授权修复时，集中修复后只复验原失败用例、直接相关路径和既定必验项。提交验收仍须执行第 4 节的严格检查。换文件、换检查角度或发现新场景都不能重置轮次。
+4. **到点停止。** 适用验收项全部通过就立即交付。复验后仍有失败或缺少必要证据，标明未通过或未验证，给出具体阻塞项和已有证据，结束本轮。禁止放宽断言、跳过必验项或自动开始下一轮。
+5. **重新开启。** 仅在用户明确要求继续，或出现能推翻原结论的新证据（如新的复现样本、崩溃日志、后续改动导致原用例失败）时，针对受影响项重开。历史记录和推测本身不能触发复审。
 
 ## 5. 复审迭代记录（Review Log）
 
@@ -116,3 +189,79 @@ bash scripts/verify.sh
 - 重新打开同一项目时，旧映射仍可写入自己的文件，不能给新文件发布就绪标记。两种音频解码路径写满 24,000 个样本后都应成功，已发布样本数不能超过容量。配额测试将预导出媒体及其凭据成组淘汰，同时保留活跃的临时文件。
 - 预览帧缓存按实际行跨度计费，上限 64 MiB。该值不含播放器、解码器和临时渲染缓冲。检查静音 HEVC 旋转 90° 和 270° 后的中断续读，以及标注 BT.601 的高清素材。
 - 编辑器检查无效区间保留起点、适应窗口时退出边界调整、播放时切割合并会暂停。快捷键检查包含未显式同步的默认绑定。
+
+### Round 3（2026-12-29 深度复审）
+- **为何 v2 未彻底收敛（5 个方法论缺陷）**：
+  1. **补丁拟合式测试**：测试仅围绕当日修过的窄场景构造，未验证相邻状态转换（如 64 MiB 淘汰后回读、`manifestLocked` 向上透传、`.reencode` 失败保留检查点）。
+  2. **理想化/Mock 媒体偏差**：样本集中于无 B 帧、正置 `transform.isIdentity` H.264，系统性漏掉了 HEVC、90°/270° 旋转竖屏、H.264 B-frame 重排及 AAC 负 `start_time` priming。
+  3. **跨层契约漂移（无单真相源）**：UI 层与 ViewModel 层分别硬编码连续切点阈值（`0.05` vs `0.000001`），缓存指纹（`sourceFingerprint` vs `sourceStamp` vs `refreshFolder`）三套标准并行。
+  4. **缺少 120Hz / 主线程性能预算**：`verify.sh` 只测功能正确性与 TSan，对每帧全览波形 `vDSP` 重算、主线程 NV12→BGRA 分配、列表 `body` 同步读盘解码及循环触发 O(N) `didSet` 毫无量化门禁。
+  5. **仅在 macOS 运行单测**：iOS 仅做 `generic/platform=iOS` 构建校验，导致 `MobileScrubPreview`、`isUsingProxy` 降级与真机音频图切换等 iOS 独占路径未受运行时测试约束。
+
+- **新增捕获的 13 项明显缺陷**：
+  1. **[高危/逻辑] `MobileScrubPreview.swift:302-321, 480`**：64 MiB 淘汰时未同步清除 `completePages` 与空页；`cache(_:at:)` 拒绝来帧时 `loadNext()` 仍无条件执行 `completePages.insert(index)`，导致永久空洞。
+  2. **[高危/逻辑] `MobileScrubPreview.swift:170-171`**：仅 `H264` + `transform.isIdentity` 启用 `VideoDecoder` / `ScrubWindows` / `ScrubPixels`（768px NV12）；HEVC 与旋转竖屏 H.264 静默降级到 `AVAssetReader` + 320×180 BGRA 糊图。
+  3. **[高危/性能&逻辑] `MediaDecoder.c:681` + `PacketMovie.swift:240-274`**：`SCOpenPackets` 仅检查 `video_delay`（MP4 解复用常为 0），未在编码边缘前识别 B-frame，`PacketMovie.write` 先重编码全部边缘片段后才在首包读取抛错回退。
+  4. **[高危/逻辑] `MediaDecoder.c:195-210`**：`SCVideoCutsAreSync` 使用容器级最小 `file->start_time`（含 AAC 负 priming）而非视频流自身 `start_time`，且 seek 后仅检查首个视频包，易在 B-frame / 负起点素材上误拒合法切点。
+  5. **[高危/音频] `PacketMovie.swift:178-183`**：`AudioWriter.write` 在 `mediaTime == .zero` 时将首包 AAC 复写 3 次（`for _ in 0..<3`），且非连续切点跳过前置 priming 包，破坏 MDCT 重叠相加连续性。
+  6. **[高危/音频] `EditorViewModel.swift:456-475, 1106-1116`**：`isUsingProxy == true`（无音轨 720p 代理）期间若 `ScrubAudioEngine` 异常停止，应急降级仅取消 `player.isMuted` 而未切回含音轨原片，造成假降级无声。
+  7. **[高危/音频] `ScrubAudioEngine.swift:427-439, 624-627, 722-745`**：在运行中的 `AVAudioEngine` 上动态 `attach/connect` 未缓存试听节点会触发 `AVAudioEngineConfigurationChange` 与 `detachPreview()` 自相踩踏；且 `startAudioSessionAndEngine()` 失败一次置 `isReady = false` 后会永久阻断后续 `ensureRunning()` 恢复。
+  8. **[中高危/契约] `TimelineTrackView.swift:539, 683` vs `EditorViewModel.swift:1420, 1440`**：视图层按 `< 0.05` 渲染连续切分手柄与合并按钮，ViewModel 按 `< 0.000001` 放行；且被 0.5s 夹紧无位移的边界拖拽仍会压入空 Undo 并提示微调成功。
+  9. **[中高危/数据安全] `ExportManager.swift:1799-1801, 1863` + `EditorViewModel.swift:1834-1844`**：`manifestLocked` 导致 `enqueue` 返回 `nil`，但编辑页统一误报 `export.error.source_unavailable`；`ExportManager.swift:1173-1175` 在 `.reencode` 校验失败时于 `markFailed` 前清空全部有效分片检查点。
+  10. **[中高危/缓存一致性] `MediaEngine.swift:393-398` + `ProjectStore.swift:531-533` vs `MediaCacheManager.swift:15-19`**：三处源文件指纹标准不一致（`sourceFingerprint` 取整 mtime 且无 inode，`refreshFolder` 容忍 1.5s 漂移且无 inode，仅 `sourceStamp` 包含 inode + 亚秒 mtime + size）。
+  11. **[性能/120Hz] `TimelineTrackView.swift:145-160, 415-445`**：播放头高频跳动时即使在 `fitsTimeline` 全览模式或未滚动状态下也每帧重算完整 `TimelineWaveform.path`（含 `vDSP` 与数千段曲线）。
+  12. **[性能/120Hz] `EditorViewModel.swift:124-132, 1635-1652`**：`invertAllMarks` / `clearAllMarks` / `mergeAdjacentClips` 在循环或连续赋值中触发多次 `clips.didSet`，引发 O(N) 次 `schedulePersist`、`requestVisibleWaveform` 与 `PreExportCache.pruneStale` 磁盘扫描；另 `MobileScrubPreview.swift:98-117` 主线程反复分配 `CGContext` 做 NV12→BGRA 转换。
+  13. **[性能&卫生] `ProjectListView.swift:851, 1315, 1587` + `MediaCacheManager.swift:98-141`**：列表/网格/回收站视图在 `body` 内同步调用 `PlatformImage(contentsOfFile:)` 阻塞主线程；`PreExportCache.pruneExpired` 已被 `MediaCacheManager.pruneExpired` 替代但仍作为死函数残留。
+
+### Round 3 第 3、4 项验收（2026-12-29）
+
+- 旧版在构造读取器时已经检查首包。部分分片 MP4 通过了打开阶段的检查，在首包被拒绝。第 3 项增加轨道重排预判和 FFmpeg 限量探测。三组含 B 帧的样片均在边缘编码前回退，`DecodedExport.write` 各调用 0 次，无 B 帧对照组调用 2 次。10 分钟与 60 分钟长片由 100 秒的完整 GOP 序列循环封装生成。
+- 第 4 项复现了裁去开头 0.5 秒后，第 2 秒的原始关键帧映射到 1.5 秒却被误拒的问题。修复后，7 组 MP4 的关键帧及前后相邻帧判定均符合预期，每组首剪 96 帧、二次剪辑 48 帧，合计 1,008 帧的解码画面与原片对应区间一致。负起点 MPEG-TS 单独验证包寻址。
+- `bash scripts/verify.sh` 通过。macOS 普通测试与 Thread Sanitizer 各通过 124/124 项，均含 3 项 `ExportTimingTests`。macOS、iOS 目标均构建成功。
+
+### Round 4（2026-12-29，UTC+8）
+
+审查范围为 `615faa5..5744684`，本地所有分支当日共 17 个提交，47 个文件。动态测试针对最终代码，提交对照表包含当天重构沿用的旧逻辑。
+
+**严格验收失败。** Mac mini M4、macOS 27.2.1、Xcode 27.3。普通与 TSan 各通过 124/124 项，均跳过 0 项，macOS 和 iOS 目标构建成功。新增 Suite G 通过 1 项、失败 15 项、跳过 0 项。通过项是入队后换片的对照组。失败项包括同一根因的不同表现，合计 29 条断言。严格入口返回非零退出码。
+
+| 反选片段数 | 50 | 250 | 500 | 1,000 |
+|---|---:|---:|---:|---:|
+| 同步调用中位数（ms） | 0.58 | 4.20 | 10.91 | 35.84 |
+| 同步调用最大值（ms） | 0.65 | 5.70 | 11.60 | 37.82 |
+
+500 段和 1,000 段均超过本次设定的 120 Hz 单帧预算。测量范围为 `invertAllMarks()` 返回前的主线程工作，渲染耗时另测。旋转视频折返前实测缓存 67,092,480 字节，上限 67,108,864 字节。
+
+| 提交 | 复核路径与结论 |
+|---|---|
+| `4b85b23`、`63afe26` | iOS 搓轨、图像清晰度和缓存预算。HEVC 细节与满缓存折返均有失败用例 |
+| `24b9d5a`、`27cfba9`、`b5b44ea`、`12850b0` | 暂停恢复、任务身份、交付和回收站。入队后换片能拦截，入队前换片会覆盖新片；索引写失败时恢复会丢失编辑 |
+| `ea57b21`、`1cdef18` | 备份标记、设置同步与签名。原有硬链接、符号链接、隔离设置存储用例通过。签名双端云同步待实测 |
+| `c5ca9e6` | 项目迁移与成片校验。反序扫描同名副本会认领旧记录；普通副本导出缺少内容比对 |
+| `ca767bc`、`8d40394` | 波形、分段优先级、全览和立即删除。连续静音测试通过，稀疏音频首包提前。批量编辑暴露中间状态 |
+| `55fca4a`、`372aa6e`、`cb3f649` | 混合导出、分割记录、选区删除。原有反向选区和跨切点删除测试通过，成品与 JSON 冲突、重编码失败清空断点仍可复现 |
+| `8bbad22`、`a05c5c9`、`5744684` | 轨道时钟、B 帧、解码、缓存及构建。原有 B 帧早退和关键帧用例通过。非整刻度连续切分仍累计漂移，换片后缓存判断仍不一致 |
+
+#### 已复现的文件和内容风险
+
+1. **高，换片后覆盖新素材**。`ExportManager.swift:425` 在入队时才采集源身份，`EditorViewModel.swift:1838` 复核剪辑与设置。入队前替换成 4 秒彩条后，旧项目仍按原来的 2 秒选区完成替换，完整彩条在回收站。入队暂停后做同样替换会触发重新授权。
+2. **高，外部 JSON 被改写**。`MediaEngine.swift:1185` 只检查视频名，`ExportManager.swift:1603` 传入 `overwrite: true`。保留原片导出时，第三方 14 字节的 `sample_v1.json` 被分割记录取代。覆盖开关源自 12 月 25 日的 `9c93449`。同一提交的 `ProjectStore.swift:810` 在改名时也会移除目标 JSON，此分支只做了代码检查。
+3. **高，恢复成功后剪辑消失**。`ProjectStore.swift:1045` 先移除回收站记录，随后 `saveIndex()` 捕获失败且无返回值。模拟项目索引写失败后，恢复返回成功，重新打开时视频还在，原 1–3 秒剪辑变回 0–4 秒，回收站也无原记录。
+4. **高，目录和缓存串用**。`ProjectStore.swift:522` 在书签指向 A 时仍允许先扫描的 B 按大小与时间认领 A 的旧项目。另一组换片用例中，`MediaEngine.swift:402` 用整秒及大小作为键，`ProjectStore.swift:532` 容忍 1.5 秒偏差，`MediaCacheManager.swift:15` 则使用 inode 与亚秒时间。同路径等长等时换片后，预导出检测到变化，旧波形和剪辑仍命中。
+5. **高，错误画面通过交付**。`ExportManager.swift:1164` 在保留原片、直接复制的分支跳过逐点源图对照。注入一个与清单匹配、轨道和时长正确的白屏渲染文件后，恢复任务将该文件逐字节交付并报告完成。该用例验证校验漏洞，白屏由测试注入。
+6. **高，长静音后的声音提前**。`MediaDecoder.c:532,584` 将单次跳过的空白限制为 10 秒。ffprobe 读到音频首包为 15 秒，完整 PCM 与波形在 10 秒就出现第一个音频块。此限制在昨日已有，今日波形分析沿用。原生路径 `MediaEngine.swift:675` 也有限制，需独立实测。
+7. **高，连续切点累计偏差**。`ExportTimeline.swift:9` 对每段起点和时长按 600 Hz 换算，`native` 再累加。原片 300.300 秒，完全保留的 300 段计划只有 300.100 秒。此处测得的是计划时长，成片帧数和音画偏移待逐帧核验。
+
+#### 已复现的恢复、交互和性能问题
+
+- `ExportManager.swift:1173,1200,1215` 在重编码成品校验失败后，连同已验证的独立分片一起清空。重启后的有效断点从 1 变成 0。清单路径不可读时，`EditorViewModel.swift:1842` 提示无法读取原视频，原片实际可读。
+- `MobileScrubPreview.swift:169,279` 只给正置 H.264 使用高清路径。1280×720 HEVC 缓存图长边实测 320 像素。`cache` 在第 315 行拒收帧或第 316 行淘汰帧，第 480 行仍可标记整页完成。旋转视频从第 9 秒折返到 0.25 秒，2 秒后缓存仍未命中。测试在 Mac 上直接调用共用预览代码。
+- `EditorViewModel.swift:1435` 开始拖动即压栈，夹紧后内容相同仍多 1 次撤销。`TimelineTrackView.swift:683,765` 使用 50 ms 判据并无条件提示成功，模型第 1445 行使用 1 μs 判据。
+- `EditorViewModel.swift:1427,1635,1645` 逐字段和逐段写入。50 段反选、清除、合并分别发布 50、50、4 次，合并过程中订阅者可读到 51 秒的临时时间线。批量循环源自早期版本，今日新增的波形请求和既有持久化调度都受到影响。预导出仅在兼容解码等条件满足时启动，发布次数与实际磁盘扫描次数应分别统计。
+
+#### 还需运行时验证的代码风险
+
+- 无音轨代理激活后，`EditorViewModel.swift:1106` 仅取消静音并继续播放。引擎启动失败会清除 `isReady`，`ScrubAudioEngine.swift:721` 的重试又要求它为真。需要真机中断、蓝牙切换、未缓存试听和恢复后有效音量证据。
+- `PacketMovie.swift:174` 仍重复写入首个 AAC 包三次，非连续区间直接跳到目标包。需检查切点瞬态；当前测试只证明编辑区间和可解码性。
+- `TimelineTrackView.swift:138,435` 将播放头与波形绘制放在同一观察路径，`MobileScrubPreview.swift:102,521` 在展示时申请位图，`ProjectListView.swift:851,1315,1587` 同步加载封面。实际重建频率、主线程 P99 和掉帧数待采样。
+- `a05c5c9` 在 `scripts/macos/build.sh:20` 加入全局 `go clean -cache`，会清空其他项目共享的 Go 编译缓存。安装助手缺失时第 77 行附近的覆盖分支只比对 Bundle ID，缺少原签名要求比对。此次审查只运行测试构建。

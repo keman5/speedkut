@@ -4,7 +4,19 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
+if [[ $# -gt 1 || ( $# -eq 1 && "$1" != "--strict" ) ]]; then
+  echo "用法: bash scripts/verify.sh [--strict]" >&2
+  exit 2
+fi
+
 echo "=== [1/5] 静态红线扫描 ==="
+# Suite F compares the editor's cut decisions against independently probed packet timestamps.
+for tool in ffmpeg ffprobe; do
+  if [[ ! -x "/opt/homebrew/bin/$tool" && ! -x "/usr/local/bin/$tool" ]]; then
+    echo "FAIL: Suite F 需要 $tool" >&2
+    exit 1
+  fi
+done
 # 1. 禁止重复 include <stdatomic.h>
 if [[ "$(grep -c '#include <stdatomic.h>' SpeedCut/Services/MediaDecoder.c)" -gt 1 ]]; then
   echo "FAIL: MediaDecoder.c contains duplicate #include <stdatomic.h>" >&2
@@ -84,6 +96,7 @@ done
 
 echo "=== [3/5] 后台运行 SpeedCutMacTests（含短语音与完整波形、变声道、HDR、跨目录记录、损坏索引、关键帧与校验回退、项目和回收站备份排除、外部视频保护、iCloud 设置同步、搓轨音调、未缓存试听、长 GOP 反滑预览、松手定位、音画同步、iOS 波形、低电量实时解码、跨页正反拖动像素对比、冷启动松手落帧） ==="
 test_host_settings=(GENERATE_INFOPLIST_FILE=YES INFOPLIST_KEY_LSBackgroundOnly=YES)
+echo "Suite F：验证 B 帧提前回退、视频时间基与逐帧导出结果"
 TEST_DD="$ROOT/Build/VerifyTests"
 xcodebuild -quiet -project SpeedCut.xcodeproj \
   -scheme SpeedCutMacTests \
@@ -123,4 +136,10 @@ xcodebuild -quiet -project SpeedCut.xcodeproj \
   CODE_SIGNING_ALLOWED=NO \
   build
 
-echo "ALL CHECKS PASSED"
+if [[ "${1:-}" == "--strict" ]]; then
+  echo "=== 严格验收：文件交付、恢复、时间基、缓存和批量操作 ==="
+  bash scripts/review/build.sh
+  echo "基础检查与严格验收均通过"
+else
+  echo "基础检查通过。提交验收请运行 bash scripts/verify.sh --strict"
+fi

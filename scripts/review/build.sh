@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/../.." && pwd)"
+cd "$root"
+arch="$(uname -m)"
+bash scripts/codecs/build.sh macosx "$arch"
+xcodegen generate --spec project.yml
+
+work="$root/Build/VerifyReview"
+rm -rf "$work"
+mkdir -p "$work/TestUser/Documents" "$work/TestUser/Library/Caches"
+export TEST_RUNNER_CFFIXED_USER_HOME="$work/TestUser"
+
+# Keep the individual XCTest failures and timing samples even on a failed run.
+result="$work/Review.xcresult"
+status=0
+xcodebuild -project SpeedCut.xcodeproj -scheme SpeedCutMacTests \
+  -destination "platform=macOS,arch=$arch" -derivedDataPath "$work/DerivedData" \
+  -resultBundlePath "$result" -only-testing:SpeedCutMacTests/ReviewRegressionTests \
+  GENERATE_INFOPLIST_FILE=YES INFOPLIST_KEY_LSBackgroundOnly=YES CODE_SIGNING_ALLOWED=NO \
+  'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) SPEEDCUT_REVIEW' \
+  SWIFT_OPTIMIZATION_LEVEL=-O test > "$work/review.log" 2>&1 || status=$?
+echo "详细日志 $work/review.log"
+grep -E 'error: -\[|: error:|^invertAllMarks clips=|^Cache before return|Test Case .* (passed|failed) ' "$work/review.log" || true
+if [[ ! -d "$result" ]]; then
+  tail -n 20 "$work/review.log"
+  exit 1
+fi
+xcrun xcresulttool get test-results summary --path "$result" > "$work/summary.json"
+python3 - "$work/summary.json" <<'PY'
+import json
+import pathlib
+import sys
+
+summary = json.loads(pathlib.Path(sys.argv[1]).read_text())
+passed = summary["passedTests"]
+failed = summary["failedTests"]
+skipped = summary["skippedTests"]
+print(f"严格验收通过 {passed} 项，失败 {failed} 项，跳过 {skipped} 项")
+if passed < 16 or failed or skipped or summary.get("expectedFailures", 0):
+    sys.exit(1)
+PY
+exit "$status"
