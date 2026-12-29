@@ -2,6 +2,7 @@
 #define SPEEDCUT_MEDIA_DECODER_H
 
 #include <stdint.h>
+#include <stddef.h>
 #include <stdbool.h>
 
 typedef struct {
@@ -70,6 +71,8 @@ typedef struct {
     int64_t start, duration;
     int timescale;
     bool sync;
+    const uint8_t *configuration; // First packet and subsequent format switches only.
+    size_t configurationSize;
 } SCMediaPacket;
 SCPacketReader *SCOpenPackets(const char *path, bool audio);
 void SCFreePackets(SCPacketReader *reader);

@@ -66,7 +66,7 @@ struct ExportJob: Identifiable, Codable, Equatable {
     var renderedFile: ExportFileStamp? = nil
     var preferCheckpoints: Bool? = nil
     var forceReencode: Bool? = nil
-    static let currentMixedRevision = 2
+    static let currentMixedRevision = 4
     var mixedExportRevision: Int? = nil
     var chunkModes: [Int: ExportEncodingMode]? = nil
     var checkpoints: [Int: ExportCheckpoint]? = nil

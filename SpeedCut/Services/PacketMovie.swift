@@ -8,7 +8,8 @@ enum PacketMovie {
 
     private final class Reader {
         let handle: OpaquePointer
-        let format: CMFormatDescription
+        private(set) var format: CMFormatDescription
+        private var configurations = [Data: CMFormatDescription]()
         var packet = SCMediaPacket()
         var start: CMTime { CMTime(value: packet.start, timescale: packet.timescale) }
         var duration: CMTime { CMTime(value: packet.duration, timescale: packet.timescale) }
@@ -17,13 +18,29 @@ enum PacketMovie {
 
         init(_ url: URL, track: AVAssetTrack) async throws {
             let formats = try await track.load(.formatDescriptions)
-            let segments = try await track.load(.segments)
-            guard formats.count == 1, segments.count == 1,
-                  segments[0].timeMapping.source == segments[0].timeMapping.target,
-                  segments[0].timeMapping.target.start == .zero,
-                  let reader = SCOpenPackets(url.path, track.mediaType == .audio) else { throw Failure.unsupported }
+            let audio = track.mediaType == .audio
+            guard let first = formats.first, !audio || formats.count == 1 else { throw Failure.unsupported }
+            if !audio {
+                let segments = try await track.load(.segments)
+                guard segments.count == 1, segments[0].timeMapping.source == segments[0].timeMapping.target,
+                      segments[0].timeMapping.target.start == .zero else { throw Failure.unsupported }
+                // A previous mixed export switches between the source and
+                // encoded edges. Resolve the active sample entry by avcC,
+                // even when the corresponding GOP is skipped by this cut.
+                let size = CMVideoFormatDescriptionGetDimensions(first)
+                for entry in formats {
+                    let dimensions = CMVideoFormatDescriptionGetDimensions(entry)
+                    guard entry.mediaSubType == .h264, dimensions.width == size.width, dimensions.height == size.height,
+                          let atoms = CMFormatDescriptionGetExtension(entry,
+                              extensionKey: kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms) as? [String: Any],
+                          let config = atoms["avcC"] as? Data, configurations[config] == nil
+                    else { throw Failure.unsupported }
+                    configurations[config] = entry
+                }
+            }
+            guard let reader = SCOpenPackets(url.path, audio) else { throw Failure.unsupported }
             handle = reader
-            format = formats[0]
+            format = first
             try advance()
         }
 
@@ -34,6 +51,11 @@ enum PacketMovie {
             let result = SCReadPacket(handle, &packet)
             guard result >= 0 else { throw Failure.unsupported }
             eof = result == 0
+            if !eof, let bytes = packet.configuration {
+                let config = Data(bytes: bytes, count: packet.configurationSize)
+                guard let entry = configurations[config] else { throw Failure.unsupported }
+                format = entry
+            }
         }
 
         func skip(to position: CMTime, session: ActiveExportSessionBox) throws {
@@ -75,6 +97,100 @@ enum PacketMovie {
         }
     }
 
+    /// AAC packets straddle cuts. Copy whole packets in media time, then
+    /// restore the exact presentation interval with a separate edit per span.
+    private final class AudioWriter {
+        let reader: Reader
+        let track: AVMutableMovieTrack
+        let spans: [CMTimeMapping]
+        var index = 0
+        var mediaTime = CMTime.zero
+        var editStart: CMTime?
+
+        init(source: URL, audio: AVAssetTrack, movie: AVMutableMovie, ranges: [CMTimeRange]) async throws {
+            var edits = try await audio.load(.segments).map(\.timeMapping)
+            let scale = try await audio.load(.naturalTimeScale)
+            let priming = CMTime(value: 2112, timescale: scale)
+            if edits.count >= 2, edits[0].target.start == .zero,
+               edits[0].source.start == priming, edits[0].source.duration == edits[0].target.duration,
+               !edits[1].source.isValid, edits[1].target.start == edits[0].target.end,
+               edits[1].target.duration == priming,
+               try MovieBoxes.hasZeroOriginEdit(source, trackID: audio.trackID, duration: edits[1].target.end) {
+                let first = CMTimeRange(start: .zero, end: edits[1].target.end)
+                edits.replaceSubrange(0...1, with: [CMTimeMapping(source: first, target: first)])
+            }
+            var mappings = [CMTimeMapping]()
+            var cursor = CMTime.zero
+            for range in ranges {
+                var position = range.start
+                for map in edits {
+                    let overlap = CMTimeRangeGetIntersection(range, otherRange: map.target)
+                    guard overlap.duration > .zero else { continue }
+                    guard overlap.start == position else { throw Failure.unsupported }
+                    let input: CMTimeRange
+                    if map.source.isValid {
+                        guard map.source.duration == map.target.duration else { throw Failure.unsupported }
+                        let start = map.source.start + (overlap.start - map.target.start)
+                        input = CMTimeRange(start: start, duration: overlap.duration)
+                    } else {
+                        input = .invalid
+                    }
+                    let output = CMTimeRange(start: cursor, duration: overlap.duration)
+                    mappings.append(CMTimeMapping(source: input, target: output))
+                    position = overlap.end
+                    cursor = output.end
+                }
+                guard position == range.end else { throw Failure.unsupported }
+            }
+            spans = mappings
+            reader = try await Reader(source, track: audio)
+            guard !reader.eof, let track = movie.addMutableTrack(withMediaType: .audio, copySettingsFrom: nil, options: nil),
+                  let description = CMAudioFormatDescriptionGetStreamBasicDescription(reader.format),
+                  description.pointee.mFramesPerPacket == 1024,
+                  description.pointee.mSampleRate == Double(reader.packet.timescale)
+            else { throw Failure.unsupported }
+            track.mediaDataStorage = movie.defaultMediaDataStorage
+            track.timescale = reader.packet.timescale
+            self.track = track
+        }
+
+        func write(until time: CMTime, session: ActiveExportSessionBox) throws {
+            while index < spans.count {
+                let span = spans[index]
+                guard time > span.target.start else { return }
+                if !span.source.isValid {
+                    track.insertEmptyTimeRange(span.target)
+                    index += 1
+                    continue
+                }
+                if editStart == nil {
+                    try reader.skip(to: span.source.start, session: session)
+                    if mediaTime == .zero {
+                        // Keep QuickTime from automatically trimming 2112 samples.
+                        let length = CMTime(value: 1024, timescale: reader.packet.timescale)
+                        for _ in 0..<3 {
+                            try reader.append(to: track, at: mediaTime, length: length, advancePacket: false)
+                            mediaTime = mediaTime + length
+                        }
+                    }
+                    editStart = mediaTime + (span.source.start - reader.start)
+                }
+                let limit = span.source.start + (min(time, span.target.end) - span.target.start)
+                while !reader.eof && reader.start < limit {
+                    let length = reader.duration
+                    try reader.append(to: track, at: mediaTime, length: length)
+                    mediaTime = mediaTime + length
+                }
+                guard time >= span.target.end, let start = editStart else { return }
+                let media = CMTimeRange(start: start, duration: span.target.duration)
+                guard media.end <= mediaTime, track.insertMediaTimeRange(media, into: span.target)
+                else { throw Failure.edit }
+                editStart = nil
+                index += 1
+            }
+        }
+    }
+
     static func write(source: URL, asset: AVURLAsset, video: AVAssetTrack,
                       parts: [ExportTimeline.RenderPart], clips: [ClipSegment], work: URL,
                       session: ActiveExportSessionBox, progress: @escaping @Sendable (Double) -> Void) async throws -> URL {
@@ -98,14 +214,9 @@ enum PacketMovie {
         picture.mediaDataStorage = movie.defaultMediaDataStorage
         picture.timescale = movie.timescale
         picture.preferredTransform = try await video.load(.preferredTransform)
-        var sound: (Reader, AVMutableMovieTrack)?
+        var sound: AudioWriter?
         if let audio = try await asset.loadTracks(withMediaType: .audio).first {
-            let reader = try await Reader(source, track: audio)
-            guard !reader.eof, let track = movie.addMutableTrack(withMediaType: .audio, copySettingsFrom: nil, options: nil)
-            else { throw Failure.unsupported }
-            track.mediaDataStorage = movie.defaultMediaDataStorage
-            track.timescale = reader.packet.timescale
-            sound = (reader, track)
+            sound = try await AudioWriter(source: source, audio: audio, movie: movie, ranges: ranges)
         }
         let edges = parts.filter { !$0.copy }
         var encoded = [Int: Reader]()
@@ -128,33 +239,11 @@ enum PacketMovie {
             encoded[index] = reader
         }
 
-        // Media time includes complete AAC packets. Presentation time excludes
-        // the leading/trailing fractions at each cut via insertMediaTimeRange.
         var cursor = CMTime.zero
-        var audioTime = CMTime.zero
         var index = 0
         var lastProgress = -1.0
         for range in ranges {
             let destination = CMTimeRange(start: cursor, duration: range.duration)
-            var audioStart = audioTime
-            if let (audio, audioTrack) = sound {
-                try audio.skip(to: range.start, session: session)
-                if audioTime == .zero {
-                    // QuickTime otherwise trims 2112 samples from the first
-                    // edit and leaves a gap before the second. Supply three
-                    // hidden AAC-LC packets using only the first retained data.
-                    guard let description = CMAudioFormatDescriptionGetStreamBasicDescription(audio.format),
-                          description.pointee.mFramesPerPacket == 1024,
-                          description.pointee.mSampleRate == Double(audio.packet.timescale)
-                    else { throw Failure.unsupported }
-                    let length = CMTime(value: 1024, timescale: audio.packet.timescale)
-                    for _ in 0..<3 {
-                        try audio.append(to: audioTrack, at: audioTime, length: length, advancePacket: false)
-                        audioTime = audioTime + length
-                    }
-                }
-                audioStart = audioTime + (range.start - audio.start)
-            }
             var position = range.start
             while position < range.end {
                 guard index < parts.count, parts[index].range.start == position,
@@ -169,16 +258,10 @@ enum PacketMovie {
                 while !input.eof && input.start < limit {
                     guard !session.isCancelled else { throw MediaEngineError.exportCancelled }
                     let time = cursor + (input.start - start)
-                    if let (audio, track) = sound {
-                        let until = min(part.range.end, position + (input.end - start))
-                        while !audio.eof && audio.start < until {
-                            let length = audio.duration
-                            try audio.append(to: track, at: audioTime, length: length)
-                            audioTime = audioTime + length
-                        }
-                    }
+                    let length = min(input.end, limit) - input.start
+                    try sound?.write(until: time + length, session: session)
                     covered = input.end
-                    try input.append(to: picture, at: time, length: min(input.end, limit) - input.start)
+                    try input.append(to: picture, at: time, length: length)
                     if time.seconds - lastProgress >= max(0.25, total / 500) {
                         progress(0.5 + 0.5 * time.seconds / total)
                         lastProgress = time.seconds
@@ -191,12 +274,8 @@ enum PacketMovie {
                 index += 1
             }
             guard picture.insertMediaTimeRange(destination, into: destination) else { throw Failure.edit }
-            if let (_, track) = sound {
-                let media = CMTimeRange(start: audioStart, duration: destination.duration)
-                guard media.end <= audioTime, track.insertMediaTimeRange(media, into: destination)
-                else { throw Failure.edit }
-            }
         }
+        if let sound, sound.index != sound.spans.count { throw Failure.edit }
         guard index == parts.count, !session.isCancelled else { throw Failure.unsupported }
         try movie.writeHeader(to: file, fileType: .mov, options: [])
         let output = work.deletingLastPathComponent().appendingPathComponent("stitched.mov")

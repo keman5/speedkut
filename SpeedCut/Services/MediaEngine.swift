@@ -1352,11 +1352,12 @@ actor MediaEngine {
         else { return nil }
         video.preferredTransform = try await track.load(.preferredTransform)
         let size = try await track.load(.naturalSize)
-        let codec = try await track.load(.formatDescriptions).first?.mediaSubType
+        let formats = try await track.load(.formatDescriptions)
+        let codec = formats.first?.mediaSubType
         let work = outputDir.appendingPathComponent("edges-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: work) }
-        if codec == .h264, clips.reduce(0.0, { $0 + $1.duration }) > 90 {
+        if codec == .h264, formats.count > 1 || clips.reduce(0.0, { $0 + $1.duration }) > 90 {
             do {
                 return try await PacketMovie.write(source: sourceURL, asset: asset, video: track, parts: parts,
                                                    clips: clips, work: work, session: sessionBox, progress: progressHandler)
@@ -1364,7 +1365,8 @@ actor MediaEngine {
                 if sessionBox.isCancelled || Task.isCancelled || isMediaInterruptionError(error) {
                     throw MediaEngineError.exportCancelled
                 }
-                // Reordered frames, complex edit lists and non-AAC audio need the composition path.
+                // The composition fallback only checks one source format.
+                guard formats.count == 1 else { return nil }
             }
         }
         let edgeCount = parts.filter { !$0.copy }.count

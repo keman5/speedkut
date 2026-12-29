@@ -7,8 +7,24 @@ struct ExportTimeline: Sendable {
     let audio: [CMTimeRange]
 
     static func range(start: Double, duration: Double) -> CMTimeRange {
-        CMTimeRange(start: CMTime(seconds: max(0, start), preferredTimescale: 600),
-                    duration: CMTime(seconds: max(0.05, duration), preferredTimescale: 600))
+        // CMTime(seconds:) truncates. Floating-point subtraction can put a
+        // cut just below an exact tick, creating a spurious trailing GOP.
+        func time(_ seconds: Double) -> CMTime {
+            let ticks = seconds * 600
+            if abs(ticks - ticks.rounded()) < 1e-7, let value = Int64(exactly: ticks.rounded()) {
+                return CMTime(value: value, timescale: 600)
+            }
+            return CMTime(seconds: seconds, preferredTimescale: 600)
+        }
+        let start = max(0, start)
+        let duration = max(0.05, duration)
+        let endTicks = (start + duration) * 600
+        if abs(endTicks - endTicks.rounded()) < 1e-7,
+           let first = Int64(exactly: (start * 600).rounded()), let last = Int64(exactly: endTicks.rounded()) {
+            // Anchor an exact end (especially EOF) independently of a fractional start.
+            return CMTimeRange(start: CMTime(value: first, timescale: 600), end: CMTime(value: last, timescale: 600))
+        }
+        return CMTimeRange(start: time(start), duration: time(duration))
     }
 
     static func full(duration: Double, video: Bool, audio: Bool) -> Self {
@@ -82,8 +98,9 @@ struct ExportTimeline: Sendable {
     static func smartParts(source: URL, track: AVAssetTrack, clips: [ClipSegment]) async -> [RenderPart]? {
         guard let segments = try? await track.load(.segments), segments.count == 1,
               let traits = try? await track.load(.mediaCharacteristics), !traits.contains(.containsHDRVideo),
-              let formats = try? await track.load(.formatDescriptions), formats.count == 1,
-              formats[0].mediaSubType == .h264 || formats[0].mediaSubType == .hevc,
+              let formats = try? await track.load(.formatDescriptions), !formats.isEmpty,
+              formats.allSatisfy({ $0.mediaSubType == .h264 }) ||
+                (formats.count == 1 && formats[0].mediaSubType == .hevc),
               let bounds = try? await track.load(.timeRange) else { return nil }
         let mapping = segments[0].timeMapping
         guard mapping.source.duration == mapping.target.duration else { return nil }

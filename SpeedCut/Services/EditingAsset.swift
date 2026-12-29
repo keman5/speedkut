@@ -56,44 +56,10 @@ private final class HEVCResourceLoader: NSObject, AVAssetResourceLoaderDelegate 
         let file = try FileHandle(forReadingFrom: url)
         let length = try file.seekToEnd()
         let path = ["moov", "trak", "mdia", "minf", "stbl", "stsd", "hev1"]
-        guard let offset = try Self.findTag(in: file, range: 0..<length, path: path[...]) else { return nil }
+        guard let offset = try MovieBoxes.find(in: file, range: 0..<length, path: path[...])?.tag else { return nil }
         self.file = file
         self.length = Int64(length)
         self.tagOffset = Int64(offset)
-    }
-
-    // Follow box boundaries, skipping mdat and sample tables regardless of their size.
-    private static func findTag(in file: FileHandle, range: Range<UInt64>,
-                                path: ArraySlice<String>) throws -> UInt64? {
-        var position = range.lowerBound
-        while range.upperBound - position >= 8 {
-            try file.seek(toOffset: position)
-            guard let header = try file.read(upToCount: 8), header.count == 8 else { return nil }
-            let remaining = range.upperBound - position
-            var size = header.prefix(4).reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
-            var headerSize: UInt64 = 8
-            if size == 1 {
-                guard let extended = try file.read(upToCount: 8), extended.count == 8 else { return nil }
-                size = extended.reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
-                headerSize = 16
-            } else if size == 0 {
-                size = remaining
-            }
-            guard size >= headerSize, size <= remaining else { return nil }
-            let type = String(decoding: header.suffix(4), as: UTF8.self)
-            if type == path.first {
-                if path.count == 1 { return position + 4 }
-                // stsd has version/flags and entry_count before the sample entries.
-                let prefix = headerSize + (type == "stsd" ? 8 : 0)
-                if size > prefix, let offset = try findTag(
-                    in: file, range: (position + prefix)..<(position + size), path: path.dropFirst()
-                ) {
-                    return offset
-                }
-            }
-            position += size
-        }
-        return nil
     }
 
     func resourceLoader(_ resourceLoader: AVAssetResourceLoader,
@@ -142,5 +108,73 @@ private final class HEVCResourceLoader: NSObject, AVAssetResourceLoaderDelegate 
             data.respond(with: bytes)
             start = next
         }
+    }
+}
+
+enum MovieBoxes {
+    // Follow box boundaries, skipping mdat and sample tables regardless of their size.
+    static func find(in file: FileHandle, range: Range<UInt64>,
+                                path: ArraySlice<String>) throws -> (tag: UInt64, body: Range<UInt64>)? {
+        var position = range.lowerBound
+        while range.upperBound - position >= 8 {
+            try file.seek(toOffset: position)
+            guard let header = try file.read(upToCount: 8), header.count == 8 else { return nil }
+            let remaining = range.upperBound - position
+            var size = header.prefix(4).reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+            var headerSize: UInt64 = 8
+            if size == 1 {
+                guard let extended = try file.read(upToCount: 8), extended.count == 8 else { return nil }
+                size = extended.reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+                headerSize = 16
+            } else if size == 0 {
+                size = remaining
+            }
+            guard size >= headerSize, size <= remaining else { return nil }
+            let type = String(decoding: header.suffix(4), as: UTF8.self)
+            if type == path.first {
+                let body = (position + headerSize)..<(position + size)
+                if path.count == 1 { return (position + 4, body) }
+                // stsd has version/flags and entry_count before the sample entries.
+                let prefix = headerSize + (type == "stsd" ? 8 : 0)
+                if size > prefix, let offset = try find(
+                    in: file, range: (position + prefix)..<(position + size), path: path.dropFirst()
+                ) {
+                    return offset
+                }
+            }
+            position += size
+        }
+        return nil
+    }
+
+    // QuickTime may manufacture a 2112-sample priming gap even though
+    // the stored first AAC edit starts at media time zero. Check the actual
+    // track ID, movie clock, edit duration and rate before undoing it.
+    static func hasZeroOriginEdit(_ url: URL, trackID: CMPersistentTrackID, duration: CMTime) throws -> Bool {
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        let length = try file.seekToEnd()
+        func words(_ range: Range<UInt64>, _ path: ArraySlice<String>, count: Int) throws -> [UInt32]? {
+            guard let body = try find(in: file, range: range, path: path)?.body,
+                  body.count >= count * 4 else { return nil }
+            try file.seek(toOffset: body.lowerBound)
+            guard let data = try file.read(upToCount: count * 4), data.count == count * 4,
+                  data.first == 0 else { return nil }
+            return (0..<count).map { i in
+                data[(i * 4)..<(i * 4 + 4)].reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+            }
+        }
+        guard let movie = try find(in: file, range: 0..<length, path: ["moov"])?.body,
+              let header = try words(movie, ["mvhd"], count: 4),
+              let scale = Int32(exactly: header[3]), scale > 0 else { return false }
+        var position = movie.lowerBound
+        while let track = try find(in: file, range: position..<movie.upperBound, path: ["trak"])?.body {
+            position = track.upperBound
+            guard let info = try words(track, ["tkhd"], count: 4), info[3] == trackID else { continue }
+            guard let edit = try words(track, ["edts", "elst"], count: 5),
+                  edit[1] > 0, edit[3] == 0, edit[4] == 0x10000 else { return false }
+            return CMTime(value: Int64(edit[2]), timescale: scale) == duration
+        }
+        return false
     }
 }

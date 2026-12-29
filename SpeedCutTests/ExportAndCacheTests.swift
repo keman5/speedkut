@@ -1646,6 +1646,7 @@ extension ExportAndCacheTests {
         job.forceReencode = true
         job.preferCheckpoints = true
         job.completedChunkIndices = [0]
+        job.mixedExportRevision = 2
         let dir = tempDir.appendingPathComponent("jobs").appendingPathComponent(job.id.uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let part = try await MediaEngine.exportSingleChunk(
@@ -1671,6 +1672,15 @@ extension ExportAndCacheTests {
 }
 
 extension ExportAndCacheTests {
+    func testHeadTrimKeepsExactLastTick() {
+        let start = 8.766666666666662
+        let range = ExportTimeline.range(start: start, duration: 2808.7966666666666 - start)
+        XCTAssertEqual(range.start, CMTime(value: 5260, timescale: 600))
+        XCTAssertEqual(range.end, CMTime(value: 1685278, timescale: 600))
+        let fractional = ExportTimeline.range(start: 2.8631797533237338, duration: 2808.7966666666666 - 2.8631797533237338)
+        XCTAssertEqual(fractional.end, range.end)
+    }
+
     func testPacketMoviePreservesCutsAndAudioEdits() async throws {
         let input = tempDir.appendingPathComponent("untrimmed.mp4")
         let source = tempDir.appendingPathComponent("ordered.mp4")
@@ -1701,6 +1711,13 @@ extension ExportAndCacheTests {
         let result = AVURLAsset(url: output)
         let audio = try await result.loadTracks(withMediaType: .audio)
         let edits = try await XCTUnwrap(audio.first).load(.segments)
+        let audioID = try XCTUnwrap(audio.first).trackID
+        let firstEdit = CMTime(value: 2970, timescale: 600)
+        XCTAssertFalse(try MovieBoxes.hasZeroOriginEdit(output, trackID: audioID, duration: firstEdit))
+        let originalAudio = try await asset.loadTracks(withMediaType: .audio)
+        let originalTrack = try XCTUnwrap(originalAudio.first)
+        let originalRange = try await originalTrack.load(.timeRange)
+        XCTAssertTrue(try MovieBoxes.hasZeroOriginEdit(source, trackID: originalTrack.trackID, duration: originalRange.duration))
         XCTAssertEqual(edits.count, 2)
         XCTAssertFalse(edits.contains(where: \.isEmpty))
         XCTAssertEqual(edits.first?.timeMapping.target.end.seconds ?? 0, 4.95, accuracy: 0.001)
@@ -1708,6 +1725,31 @@ extension ExportAndCacheTests {
         let duration = try await result.load(.duration)
         XCTAssertEqual(duration.seconds, 11.06, accuracy: 0.001)
         try runFFmpeg(["-xerror", "-i", output.path, "-map", "0:v", "-map", "0:a",
+                       "-fps_mode", "passthrough", "-enc_time_base:v", "demux", "-f", "null", "-"])
+
+        // Trim the already mixed MOV again. This crosses both H.264
+        // configuration switches and an existing, non-packet-aligned AAC edit.
+        let trim = [ClipSegment(id: ClipSegment.newID(), srcStart: 0.77, srcEnd: 11.06,
+                                markedDelete: false, tag: "")]
+        let tracks = try await result.loadTracks(withMediaType: .video)
+        let formats = try await XCTUnwrap(tracks.first).load(.formatDescriptions)
+        XCTAssertGreaterThan(formats.count, 1)
+        let nextDir = tempDir.appendingPathComponent("second")
+        let second = try await MediaEngine.exportMixed(sourceURL: output, asset: result, clips: trim,
+                                                      outputDir: nextDir, sessionBox: ActiveExportSessionBox(),
+                                                      progressHandler: { _ in })
+        let trimmed = try XCTUnwrap(second)
+        let expected = try await ExportTimeline.native(asset: result, clips: trim)
+        try await expected.validate(trimmed)
+        try await expected.validatePictures(trimmed, comparing: result, clips: trim)
+        let secondAsset = AVURLAsset(url: trimmed)
+        let sound = try await secondAsset.loadTracks(withMediaType: .audio)
+        let spans = try await XCTUnwrap(sound.first).load(.segments)
+        XCTAssertEqual(spans.count, 2)
+        XCTAssertFalse(spans.contains(where: \.isEmpty))
+        XCTAssertEqual(spans.first?.timeMapping.target.end.seconds ?? 0, 4.18, accuracy: 0.001)
+        XCTAssertEqual(spans.last?.timeMapping.target.end.seconds ?? 0, 10.29, accuracy: 0.001)
+        try runFFmpeg(["-xerror", "-i", trimmed.path, "-map", "0:v", "-map", "0:a",
                        "-fps_mode", "passthrough", "-enc_time_base:v", "demux", "-f", "null", "-"])
     }
 }

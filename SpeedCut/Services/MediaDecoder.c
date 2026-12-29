@@ -617,7 +617,8 @@ bool SCExtractWaveform(const char *path, double duration, int bins, float *outBi
                         NULL, NULL, shouldCancel, ctx);
 }
 
-// Keep edit list handling enabled. Accept only continuous decode-order media.
+// Read H.264 in presentation order. For AAC, PacketMovie projects the
+// original edit list onto the selected ranges and needs the raw media clock.
 struct SCPacketReader {
     AVFormatContext *file;
     AVPacket *packet;
@@ -636,7 +637,9 @@ SCPacketReader *SCOpenPackets(const char *path, bool audio) {
     SCPacketReader *r = av_mallocz(sizeof(*r));
     if (!r) return NULL;
     const AVInputFormat *mov = av_find_input_format("mov");
-    if (!mov || avformat_open_input(&r->file, path, mov, NULL) < 0 ||
+    AVDictionary *options = NULL;
+    if (!mov || (audio && av_dict_set(&options, "ignore_editlist", "1", 0) < 0) ||
+        avformat_open_input(&r->file, path, mov, &options) < 0 || options ||
         !(r->packet = av_packet_alloc())) goto fail;
     r->index = -1;
     for (unsigned i = 0; i < r->file->nb_streams; i++) {
@@ -652,6 +655,7 @@ SCPacketReader *SCOpenPackets(const char *path, bool audio) {
     }
     if (r->index >= 0) return r;
 fail:
+    av_dict_free(&options);
     SCFreePackets(r);
     return NULL;
 }
@@ -667,10 +671,19 @@ int SCReadPacket(SCPacketReader *r, SCMediaPacket *out) {
     }
     if (p->pts != p->dts || p->dts != r->next || p->duration <= 0 ||
         p->duration > INT64_MAX - r->next || p->size <= 0 || !p->data ||
-        (p->flags & (AV_PKT_FLAG_CORRUPT | AV_PKT_FLAG_DISCARD)) ||
-        av_packet_get_side_data(p, AV_PKT_DATA_NEW_EXTRADATA, NULL)) return -1;
+        (p->flags & (AV_PKT_FLAG_CORRUPT | AV_PKT_FLAG_DISCARD))) return -1;
+    AVStream *stream = r->file->streams[r->index];
+    size_t configSize = 0;
+    const uint8_t *config = av_packet_get_side_data(p, AV_PKT_DATA_NEW_EXTRADATA, &configSize);
+    if (config && (!(p->flags & AV_PKT_FLAG_KEY) || stream->codecpar->codec_id != AV_CODEC_ID_H264 ||
+                   !configSize)) return -1;
+    if (!config && !r->next && stream->codecpar->codec_id == AV_CODEC_ID_H264) {
+        if (stream->codecpar->extradata_size <= 0 || !stream->codecpar->extradata) return -1;
+        config = stream->codecpar->extradata;
+        configSize = stream->codecpar->extradata_size;
+    }
     r->next += p->duration;
     *out = (SCMediaPacket){p->data, p->size, p->dts, p->duration,
-        r->file->streams[r->index]->time_base.den, (p->flags & AV_PKT_FLAG_KEY) != 0};
+        stream->time_base.den, (p->flags & AV_PKT_FLAG_KEY) != 0, config, configSize};
     return 1;
 }
