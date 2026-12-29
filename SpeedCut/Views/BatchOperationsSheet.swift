@@ -264,6 +264,21 @@ struct BatchOperationsSheet: View {
                     .clipShape(Capsule())
             }
             .buttonStyle(.plain)
+
+            Button {
+                vm.deleteClip(id: clip.id)
+            } label: {
+                Image(systemName: "trash")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(ClipFlowTheme.iosRed)
+                    .frame(width: 32, height: 32)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(vm.clips.count <= 1)
+            .opacity(vm.clips.count > 1 ? 1 : 0.35)
+            .accessibilityLabel(L10n.t("toolbar.delete"))
+            .help(L10n.t("toolbar.delete"))
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
@@ -275,7 +290,7 @@ struct BatchOperationsSheet: View {
         .clipShape(RoundedRectangle(cornerRadius: 10))
         .contentShape(Rectangle())
         .onTapGesture {
-            vm.jumpToClip(at: index)
+            if vm.clips.indices.contains(index), vm.clips[index].id == clip.id { vm.jumpToClip(at: index) }
         }
     }
 

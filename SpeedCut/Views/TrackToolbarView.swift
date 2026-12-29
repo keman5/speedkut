@@ -11,12 +11,9 @@ struct TrackToolbarView: View {
     #endif
 
     var body: some View {
-        HStack(spacing: 8) {
-            cutButton
-            Spacer(minLength: 4)
-            rangeMarkButton
-            Spacer(minLength: 4)
-            rightExportControls
+        ViewThatFits(in: .horizontal) {
+            controls(compact: false)
+            controls(compact: true)
         }
         .padding(.horizontal, 12)
         .frame(height: isLandscape ? 42 : 48)
@@ -29,7 +26,63 @@ struct TrackToolbarView: View {
         .focusEffectDisabled()
     }
 
-    // MARK: - 居中核心按钮：一键区间标记 / 结束标记
+    private func controls(compact: Bool) -> some View {
+        HStack(spacing: compact ? 4 : 8) {
+            #if os(macOS)
+            Button { vm.toggleTimelineFit() } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "arrow.left.and.right.square")
+                    Text(L10n.t(vm.fitsTimeline ? "toolbar.fit.restore" : "toolbar.fit"))
+                    keycapBadge("⌘0", inverted: vm.fitsTimeline)
+                }
+                .font(.system(size: 12, weight: .semibold))
+                .padding(.horizontal, 10)
+                .frame(height: 30)
+                .foregroundStyle(vm.fitsTimeline ? .white : ClipFlowTheme.textPrimary)
+                .background(vm.fitsTimeline ? ClipFlowTheme.iosBlue : ClipFlowTheme.bgCard)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+            .help(L10n.t("toolbar.fit.help"))
+            #endif
+            cutButton(compact: compact)
+            deleteButton(compact: compact)
+            Spacer(minLength: 1)
+            rangeMarkButton
+            Spacer(minLength: 1)
+            exportProgressButton
+            exportButton(compact: compact)
+        }
+    }
+
+    private func deleteButton(compact: Bool) -> some View {
+        let title = L10n.t(vm.isMarkingRange ? "toolbar.delete.range" : "toolbar.delete")
+        return Button { vm.deleteImmediately() } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "trash")
+                if !compact { Text(title) }
+                #if os(macOS)
+                keycapBadge("⇧⌫", inverted: false)
+                #endif
+            }
+            .font(.system(size: 12, weight: .bold))
+            .foregroundStyle(ClipFlowTheme.iosRed)
+            .padding(.horizontal, compact ? 0 : 10)
+            .frame(minWidth: 36, minHeight: isLandscape ? 32 : 34)
+            .background(ClipFlowTheme.iosRed.opacity(0.13))
+            .clipShape(RoundedRectangle(cornerRadius: 9))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .disabled(!vm.canDeleteImmediately)
+        .opacity(vm.canDeleteImmediately ? 1 : 0.4)
+        .fixedSize()
+        #if os(macOS)
+        .help(L10n.t("toolbar.delete.help"))
+        #endif
+    }
 
     private var rangeMarkButton: some View {
         let isMarking = vm.isMarkingRange
@@ -71,34 +124,31 @@ struct TrackToolbarView: View {
         #endif
     }
 
-    private var rightExportControls: some View {
-        HStack(spacing: 6) {
-            exportProgressButton
-            exportButton
-        }
-    }
-
-    private var cutButton: some View {
+    private func cutButton(compact: Bool) -> some View {
         Button {
             vm.splitAtPlayhead(markSide: nil)
         } label: {
             HStack(spacing: 3) {
                 Image(systemName: "scissors")
                     .font(.system(size: 11, weight: .bold))
-                Text(L10n.t("toolbar.cut"))
-                    .font(.system(size: 11.5, weight: .heavy))
+                if !compact {
+                    Text(L10n.t("toolbar.cut"))
+                        .font(.system(size: 11.5, weight: .bold))
+                }
                 #if os(macOS)
                 keycapBadge(shortcutStore.key(for: .cut).displayLabel, inverted: true)
                 #endif
             }
             .foregroundStyle(.white)
-            .padding(.horizontal, isLandscape ? 10 : 12)
+            .padding(.horizontal, compact ? 0 : (isLandscape ? 10 : 12))
+            .frame(minWidth: 36)
             .frame(height: isLandscape ? 28 : 32)
             .background(ClipFlowTheme.cutGradient)
             .clipShape(RoundedRectangle(cornerRadius: 8))
             .shadow(color: ClipFlowTheme.accentOrange.opacity(0.45), radius: 8, y: 2)
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(L10n.t("toolbar.cut"))
         .fixedSize()
         #if os(macOS)
         .help("\(L10n.t("shortcut.action.cut")) (\(shortcutStore.key(for: .cut).displayLabel))")
@@ -116,7 +166,7 @@ struct TrackToolbarView: View {
         }
     }
 
-    private var exportButton: some View {
+    private func exportButton(compact: Bool) -> some View {
         let disabled = vm.keptCount == 0
         return Menu {
             if let folder = vm.sourceFolderURL {
@@ -139,11 +189,14 @@ struct TrackToolbarView: View {
             HStack(spacing: 4) {
                 Image(systemName: "square.and.arrow.up")
                     .font(.system(size: 11, weight: .bold))
-                Text(L10n.t("toolbar.export"))
-                    .font(.system(size: 11.5, weight: .bold))
+                if !compact {
+                    Text(L10n.t("toolbar.export"))
+                        .font(.system(size: 11.5, weight: .bold))
+                }
             }
             .foregroundStyle(.white)
-            .padding(.horizontal, isLandscape ? 10 : 12)
+            .padding(.horizontal, compact ? 0 : (isLandscape ? 10 : 12))
+            .frame(minWidth: 36)
             .frame(height: isLandscape ? 28 : 32)
             .background(ClipFlowTheme.batchGradient)
             .clipShape(RoundedRectangle(cornerRadius: 8))
@@ -153,6 +206,7 @@ struct TrackToolbarView: View {
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         #endif
+        .accessibilityLabel(L10n.t("toolbar.export"))
         .disabled(disabled)
         .opacity(disabled ? 0.35 : 1.0)
         .fixedSize()

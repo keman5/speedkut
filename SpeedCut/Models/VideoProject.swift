@@ -20,6 +20,10 @@ struct VideoProject: Identifiable, Codable, Hashable {
     var completed: Bool { isCompleted == true }
     var isDeleted: Bool { deletedAt != nil }
     var clipCount: Int { clips.count }
+    var hasEditedSpans: Bool {
+        guard let first = clips.first else { return false }
+        return clips.count > 1 || first.srcStart > 0.000001 || first.srcEnd < duration - 0.000001
+    }
     var markedCount: Int { clips.filter(\.markedDelete).count }
     var keptDuration: Double { clips.filter { !$0.markedDelete }.reduce(0) { $0 + $1.duration } }
 }

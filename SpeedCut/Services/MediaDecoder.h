@@ -52,6 +52,7 @@ bool SCReadVideo(SCDecoder *decoder, double seconds, uint8_t *bgra, int width, i
 bool SCReadVideoFast(SCDecoder *decoder, double seconds, uint8_t *bgra, int width, int height, int stride);
 bool SCReadVideoBiPlanar(SCDecoder *decoder, double seconds, bool hdr, uint8_t *yPlane, int yStride, uint8_t *uvPlane, int uvStride, int width, int height);
 bool SCReadAudio(SCDecoder *decoder, int64_t firstSample, int frames, uint8_t *stereoPCM);
+bool SCReadMonoAudio(SCDecoder *decoder, int64_t firstSample, int frames, float *monoPCM);
 bool SCExtractWaveform(const char *path, double duration, int bins, float *outBins, bool (*shouldCancel)(void *ctx), void *ctx);
 bool SCExtractPCMIntoMappedBuffer(
     const char *path,

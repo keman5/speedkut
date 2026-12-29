@@ -178,7 +178,8 @@ final class DecoderAndLoaderTests: XCTestCase {
         XCTAssertGreaterThan(updates, 5)
         XCTAssertFalse(vm.isLoadingVideo)
         XCTAssertTrue(vm.isAnalyzingWave)
-        XCTAssertFalse(vm.waveform.isEmpty)
+        XCTAssertFalse(vm.wavePreview.segments.isEmpty)
+        XCTAssertTrue(vm.waveform.isEmpty)
         XCTAssertNil(MediaEngine.loadCachedWaveform(cacheDir: cache, sourceURL: url, bins: MediaEngine.waveformBins(duration: 65)))
 
         preview.show(30, in: clip, asset: asset) { _ in XCTFail("Cancelled preview") }
@@ -548,12 +549,24 @@ extension DecoderAndLoaderTests {
         let vm = EditorViewModel(project: project, videoURL: url, source: EditorSource(asset: AVURLAsset(url: url),
                                  decoder: decoder), cacheDir: cache, persist: { _ in })
         defer { vm.teardown() }
-        for _ in 0..<100 where vm.waveform.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
-        XCTAssertFalse(vm.waveform.isEmpty)
-        XCTAssertLessThan(vm.waveform.count, vm.waveformBinCount)
-        XCTAssertEqual(vm.waveform.max(), 0)
+        for _ in 0..<100 where vm.isLoadingVideo { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertFalse(vm.isLoadingVideo)
+        XCTAssertEqual(vm.wavePreview.segments[0]?.max(), 0)
+        XCTAssertTrue(vm.waveform.isEmpty)
         vm.currentTime = 31
         XCTAssertTrue(vm.isLoadingVideo)
+        for _ in 0..<100 where vm.isLoadingVideo {
+            InteractionGate.shared.markActive()
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertFalse(vm.isLoadingVideo)
+        let preview = vm.wavePreview
+        let key = preview.index(at: 31)
+        let segment = try XCTUnwrap(preview.segments[key])
+        let bin = Int(31.08 * preview.binsPerSecond) - key * preview.segmentSize
+        XCTAssertGreaterThan(segment[bin], 0.08)
+        XCTAssertEqual(segment[bin - 100], 0)
+        XCTAssertTrue(vm.waveform.isEmpty)
         XCTAssertFalse(vm.canSmartMark)
         vm.smartMarkWaste()
         XCTAssertEqual(vm.clips, [original])
@@ -564,6 +577,131 @@ extension DecoderAndLoaderTests {
         vm.smartMarkWaste()
         XCTAssertTrue(vm.clips.contains(where: { $0.markedDelete }))
         XCTAssertTrue(vm.clips.contains { !$0.markedDelete && $0.srcStart <= 31.0 && $0.srcEnd >= 31.16 })
+    }
+
+    @MainActor
+    private func captureTimeline(_ vm: EditorViewModel, name: String, toolbar: Bool = false) throws -> NSBitmapImageRep {
+        // ImageRenderer can't capture a live Canvas. Host it offscreen.
+        let size = CGSize(width: toolbar ? 860 : 520, height: toolbar ? 174 : 132)
+        let host = NSHostingView(rootView: VStack(spacing: 0) {
+            TimelineTrackView(vm: vm, clock: vm.clock)
+            if toolbar {
+                TrackToolbarView(vm: vm, isLandscape: true, onCloseEditor: {})
+            }
+        }.frame(width: size.width, height: size.height))
+        let window = NSWindow(contentRect: CGRect(origin: .zero, size: size),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        host.displayIfNeeded()
+        let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        let attachment = XCTAttachment(data: try XCTUnwrap(bitmap.representation(using: .png, properties: [:])),
+                                       uniformTypeIdentifier: "public.png")
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+
+        return bitmap
+    }
+
+    @MainActor
+    func testFitAndDeleteRenderAndExportOnlyRetainedSpans() async throws {
+        let url = tempDir.appendingPathComponent("fit.mp4")
+        try runFFmpeg(["-f", "lavfi", "-i", "testsrc2=size=160x90:rate=10:duration=12",
+                       "-f", "lavfi", "-i", "aevalsrc='sin(2*PI*440*t)*(0.5+0.4*sin(10*t))':s=48000:d=12",
+                       "-c:v", "libx264", "-g", "10", "-preset", "ultrafast", "-c:a", "aac", url.path])
+        let original = try Data(contentsOf: url)
+        let project = VideoProject(id: UUID(), title: "fit", videoFileName: url.lastPathComponent,
+                                   duration: 12, createdAt: Date(), updatedAt: Date(), clips: [])
+        var saved: [ClipSegment] = []
+        let vm = EditorViewModel(project: project, videoURL: url,
+                                 source: EditorSource(asset: AVURLAsset(url: url), decoder: nil),
+                                 cacheDir: tempDir.appendingPathComponent("cache"), persist: { saved = $0 })
+        defer { vm.teardown() }
+        for _ in 0..<200 where vm.isAnalyzingWave { try await Task.sleep(for: .milliseconds(15)) }
+        vm.toggleTimelineFit()
+        vm.currentTime = 2
+        vm.toggleRangeMark()
+        vm.currentTime = 6
+        vm.deleteImmediately()
+        vm.flushPersist()
+        XCTAssertEqual(saved.map(\.srcStart), [0, 6])
+        XCTAssertEqual(saved.map(\.srcEnd), [2, 12])
+        let frame = try captureTimeline(vm, name: "Fit after ripple deletion", toolbar: true)
+        let pixel = try XCTUnwrap(frame.colorAt(x: frame.pixelsWide / 4, y: frame.pixelsHigh / 2)?.usingColorSpace(.sRGB))
+        XCTAssertGreaterThan(pixel.redComponent, 0.8)
+        let output = try await MediaEngine.exportDirectPassthrough(sourceURL: url, keptClips: saved, outputDir: tempDir,
+                                                                  sessionBox: ActiveExportSessionBox()) { _ in }
+        let exported = AVURLAsset(url: try XCTUnwrap(output))
+        let length = try await exported.load(.duration)
+        XCTAssertEqual(length.seconds, 8, accuracy: 0.1)
+        XCTAssertEqual(try Data(contentsOf: url), original)
+    }
+
+    @MainActor
+    func testTenMinutePreviewPrioritizesTrimAndLatestSeekWhileFullAnalysisYields() async throws {
+        let url = tempDir.appendingPathComponent("priority.mp4")
+        try runFFmpeg(["-f", "lavfi", "-i", "color=size=96x54:rate=2:duration=600",
+                       "-f", "lavfi", "-i", "aevalsrc='sin(2*PI*440*t)*(between(t,301,301.3)+between(t,580,580.2))':s=16000:d=600",
+                       "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", url.path])
+        let clips = [ClipSegment(id: "end", srcStart: 580, srcEnd: 590, markedDelete: false, tag: ""),
+                     ClipSegment(id: "middle", srcStart: 200, srcEnd: 540, markedDelete: false, tag: "")]
+        let project = VideoProject(id: UUID(), title: "seek", videoFileName: url.lastPathComponent,
+                                   duration: 600, createdAt: Date(), updatedAt: Date(), clips: clips)
+        let cache = tempDir.appendingPathComponent("cache")
+        InteractionGate.shared.markActive(duration: 0.5)
+        let start = ContinuousClock.now
+        let vm = EditorViewModel(project: project, videoURL: url,
+                                 source: EditorSource(asset: AVURLAsset(url: url), decoder: nil),
+                                 cacheDir: cache, persist: { _ in })
+        defer { vm.teardown() }
+        let preview = vm.wavePreview
+        func waitForCenter() async throws {
+            for _ in 0..<200 where vm.isLoadingVideo {
+                InteractionGate.shared.markActive()
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            XCTAssertFalse(vm.isLoadingVideo)
+            XCTAssertTrue(vm.isAnalyzingWave)
+            XCTAssertFalse(vm.canSmartMark)
+            XCTAssertTrue(vm.waveform.isEmpty)
+        }
+        try await waitForCenter()
+        let initial = start.duration(to: .now)
+        let end = try XCTUnwrap(preview.segments[preview.index(at: 580)])
+        XCTAssertGreaterThan(end.max() ?? 0, 0.5)
+        let jump = ContinuousClock.now
+        for time in [35.0, 310, 52, 220, 111.1] { vm.currentTime = time }
+        try await waitForCenter()
+        let seek = jump.duration(to: .now)
+        let key = preview.index(at: 301.1)
+        let middle = try XCTUnwrap(preview.segments[key])
+        let peak = Int(301.1 * preview.binsPerSecond) - key * preview.segmentSize
+        XCTAssertGreaterThan(middle[peak], 0.5)
+        XCTAssertLessThan(middle[peak - 80], 0.01)
+        XCTAssertLessThan(middle[peak + 80], 0.01)
+        XCTAssertNil(MediaEngine.loadCachedWaveform(cacheDir: cache, sourceURL: url, bins: vm.waveformBinCount))
+        vm.zoom = 8
+        let bitmap = try captureTimeline(vm, name: "Waveform before full analysis")
+        func blue(at point: Int) throws -> CGFloat {
+            let color = try XCTUnwrap(bitmap.colorAt(x: point * bitmap.pixelsWide / 520,
+                                                     y: bitmap.pixelsHigh * 55 / 132)?.usingColorSpace(.sRGB))
+            return color.blueComponent
+        }
+        // At 160 pt/s the 300 ms burst runs from x=244 to 292.
+        XCTAssertGreaterThan(try blue(at: 278), 0.5)
+        XCTAssertLessThan(try blue(at: 220), 0.3)
+        XCTAssertLessThan(try blue(at: 318), 0.3)
+        vm.currentTime = 0
+        XCTAssertFalse(vm.isLoadingVideo, "Returning to a recent segment must not require another seek")
+        let timing = XCTAttachment(string: "10 min MP4, first visible segment at 580s: \(initial), jump to 301s: \(seek)")
+        timing.name = "Segment latency"
+        timing.lifetime = .keepAlways
+        add(timing)
+        vm.teardown()
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertTrue(preview.segments.isEmpty)
     }
 
     func testTenMinuteAudioPreservesIsolatedBurstsWithoutInterpolation() throws {
@@ -613,21 +751,7 @@ extension DecoderAndLoaderTests {
         }
         vm.currentTime = 3
         vm.zoom = 4
-        // ImageRenderer can't capture a live Canvas. Host it offscreen.
-        let host = NSHostingView(rootView: TimelineTrackView(vm: vm, clock: vm.clock)
-            .frame(width: 520, height: 132))
-        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 520, height: 132),
-                              styleMask: .borderless, backing: .buffered, defer: false)
-        window.contentView = host
-        host.layoutSubtreeIfNeeded()
-        host.displayIfNeeded()
-        let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
-        host.cacheDisplay(in: host.bounds, to: bitmap)
-        let attachment = XCTAttachment(data: try XCTUnwrap(bitmap.representation(using: .png, properties: [:])),
-                                       uniformTypeIdentifier: "public.png")
-        attachment.name = "Waveform after trim"
-        attachment.lifetime = .keepAlways
-        add(attachment)
+        _ = try captureTimeline(vm, name: "Waveform after trim")
 
         // Rebuild the display cache from completed PCM, not from an old preview.
         let fp = MediaEngine.sourceFingerprint(for: url)

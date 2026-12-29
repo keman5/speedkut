@@ -1,4 +1,5 @@
 import SwiftUI
+import Accelerate
 #if os(iOS)
 import UIKit
 import UIKit.UIGestureRecognizerSubclass
@@ -8,7 +9,7 @@ import UIKit.UIGestureRecognizerSubclass
 /// audio represented by a column. Never join two clips across a cut.
 enum TimelineWaveform {
     static func path(peaks: [Float], binsPerSecond: Double, sourceStart: Double,
-                     clipX: CGFloat, pointsPerSecond: CGFloat, visible: CGRect) -> CGPath {
+                     clipX: CGFloat, pointsPerSecond: CGFloat, visible: CGRect, gain: Float = 1) -> CGPath {
         let path = CGMutablePath()
         guard !peaks.isEmpty, binsPerSecond > 0, pointsPerSecond > 0, visible.width > 0 else { return path }
         let center = visible.midY
@@ -29,14 +30,25 @@ enum TimelineWaveform {
                 // Peak preserves brief attacks. RMS over the same bins shows
                 // sustained sound without letting one spike fill the column.
                 var peak: Float = 0
-                var power: Float = 0
-                for i in first..<end {
-                    let value = peaks[i]
-                    peak = max(peak, value)
-                    power += value * value
+                var rms: Float = 0
+                if end - first > 32 {
+                    // A single column may span seconds or minutes in overview.
+                    peaks.withUnsafeBufferPointer { buffer in
+                        guard let samples = buffer.baseAddress?.advanced(by: first) else { return }
+                        let count = vDSP_Length(end - first)
+                        vDSP_maxv(samples, 1, &peak, count)
+                        vDSP_rmsqv(samples, 1, &rms, count)
+                    }
+                } else {
+                    var power: Float = 0
+                    for i in first..<end {
+                        let value = peaks[i]
+                        peak = max(peak, value)
+                        power += value * value
+                    }
+                    rms = sqrt(power / Float(end - first))
                 }
-                let rms = sqrt(power / Float(end - first))
-                let level = min(1, CGFloat(0.4 * peak + 0.6 * rms))
+                let level = min(1, CGFloat((0.4 * peak + 0.6 * rms) * gain))
                 points.append(CGPoint(x: (x + right) / 2, y: height * level))
             }
             x += step
@@ -63,10 +75,37 @@ enum TimelineWaveform {
     }
 }
 
+struct TimelineLayout {
+    let width: CGFloat
+    let offset: CGFloat
+    let playhead: CGFloat
+
+    init(viewport: CGFloat, manualWidth: CGFloat, duration: Double, time: Double, fit: Bool) {
+        width = fit ? viewport : manualWidth
+        let progress = min(1, max(0, time / duration))
+        playhead = fit ? progress * width : viewport / 2
+        offset = fit ? 0 : playhead - progress * width
+    }
+
+    static func rulerStep(pointsPerSecond: Double) -> Double {
+        let minimum = 76 / pointsPerSecond
+        let steps = [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600]
+        return steps.first(where: { $0 >= minimum }) ?? ceil(minimum / 3600) * 3600
+    }
+}
+
 struct TimelineTrackView: View {
     @ObservedObject var vm: EditorViewModel
     @ObservedObject var clock: PlayheadClock
+    @ObservedObject private var preview: WaveformPreview
 
+    init(vm: EditorViewModel, clock: PlayheadClock) {
+        self.vm = vm
+        self.clock = clock
+        self.preview = vm.wavePreview
+    }
+
+    @State private var showWaveProgress = false
     @State private var isTouchActive = false
     @State private var isDraggingTrack = false
     @State private var wasCoastingOnTouchDown = false
@@ -92,9 +131,12 @@ struct TimelineTrackView: View {
         GeometryReader { geo in
             let viewportW = max(1, geo.size.width)
             let total = vm.totalDuration
-            let trackW = CGFloat(vm.trackWidthPt)
             let curTime = clock.currentTime
-            let offsetX = viewportW / 2 - CGFloat(curTime / total) * trackW
+            let loadingWave = vm.isLoadingVideo
+            let layout = TimelineLayout(viewport: viewportW, manualWidth: vm.trackWidthPt,
+                                        duration: total, time: curTime, fit: vm.fitsTimeline)
+            let trackW = layout.width
+            let offsetX = layout.offset
             let contentTop: CGFloat = 18
             let contentBottom: CGFloat = 16
             let trackH = max(48, geo.size.height - contentTop - contentBottom)
@@ -179,15 +221,12 @@ struct TimelineTrackView: View {
                 )
                 #endif
 
-                // 仅挂载可见范围内的连续切分点拖拽手柄
-                visibleSplitHandles(
-                    viewportW: viewportW,
-                    offsetX: offsetX,
-                    trackW: trackW,
-                    contentTop: contentTop,
-                    trackH: trackH,
-                    total: total
-                )
+                // In overview, handles can overlap entire short clips. Keep
+                // the full waveform available for direct pointer positioning.
+                if !vm.fitsTimeline {
+                    visibleSplitHandles(viewportW: viewportW, offsetX: offsetX, trackW: trackW,
+                                        contentTop: contentTop, trackH: trackH, total: total)
+                }
 
                 // 切割白光闪烁
                 Rectangle()
@@ -195,12 +234,11 @@ struct TimelineTrackView: View {
                     .frame(width: 4, height: geo.size.height)
                     .scaleEffect(x: cutFlashScaleX, y: 1)
                     .opacity(cutFlashOpacity)
-                    .position(x: viewportW / 2, y: geo.size.height / 2)
+                    .position(x: layout.playhead, y: geo.size.height / 2)
                     .allowsHitTesting(false)
 
-                // 固定居中红白播放头 + 底部可点击小剪刀圆点
-                playheadView(height: geo.size.height)
-                    .position(x: viewportW / 2, y: geo.size.height / 2)
+                playheadView(height: geo.size.height, x: layout.playhead, viewport: viewportW)
+                    .position(x: layout.playhead, y: geo.size.height / 2)
 
                 // 当待删区域（实时区间标记或已标删片段）超出屏幕左/右侧时，在屏幕最左/最右边缘提供一键跳转至开始/结束位置
                 offscreenMarkedJumpButtons(
@@ -214,7 +252,7 @@ struct TimelineTrackView: View {
                 )
 
                 // 初始化波形分析提示（居中悬浮在滑轨波形区，不拦截搓轨手势）
-                if vm.isLoadingVideo {
+                if loadingWave && showWaveProgress {
                     HStack(spacing: 6) {
                         ProgressView()
                             .scaleEffect(0.65)
@@ -259,6 +297,19 @@ struct TimelineTrackView: View {
                 }
             }
             .clipped()
+            .task(id: loadingWave) {
+                // Avoid flashing a spinner over the playhead for fast segment reads.
+                showWaveProgress = false
+                guard loadingWave else { return }
+                try? await Task.sleep(for: .milliseconds(180))
+                if !Task.isCancelled { showWaveProgress = true }
+            }
+            .onChange(of: viewportW, initial: true) { _, width in
+                vm.requestVisibleWaveform(width: width)
+            }
+            .onChange(of: Int(curTime)) { _, _ in
+                vm.requestVisibleWaveform()
+            }
             .onChange(of: vm.cutFlashToken) { _, _ in
                 triggerCutFlash()
             }
@@ -286,7 +337,10 @@ struct TimelineTrackView: View {
         // 1. 刻度尺（仅绘制可见时间范围）
         let majorStep: Double
         let minorStep: Double
-        if vm.zoom >= 6.0 { majorStep = 0.5; minorStep = 0.1 }
+        if vm.fitsTimeline {
+            majorStep = TimelineLayout.rulerStep(pointsPerSecond: safeTrackW / safeTotal)
+            minorStep = majorStep / 5
+        } else if vm.zoom >= 6.0 { majorStep = 0.5; minorStep = 0.1 }
         else if vm.zoom >= 4.0 { majorStep = 1.0; minorStep = 0.5 }
         else if vm.zoom >= 2.0 { majorStep = 2.0; minorStep = 0.5 }
         else if vm.zoom >= 0.9 { majorStep = 5.0; minorStep = 1.0 }
@@ -304,6 +358,7 @@ struct TimelineTrackView: View {
             let ratio = sec / majorStep
             let isMajor = abs(ratio - ratio.rounded()) < 0.01
             if isMajor {
+                if vm.fitsTimeline && x > viewportW - 58 { continue }
                 let labelText = Self.formatRulerLabel(sec: sec, majorStep: majorStep)
                 let t = Text(labelText)
                     .font(ClipFlowTheme.mono(9, weight: .medium))
@@ -360,10 +415,27 @@ struct TimelineTrackView: View {
 
                 let visRect = CGRect(x: visStart, y: contentTop, width: visW, height: trackH)
 
-                let envelope = TimelineWaveform.path(peaks: vm.waveform, binsPerSecond: binsPerSecond,
-                                                      sourceStart: clip.srcStart, clipX: clipStartX,
-                                                      pointsPerSecond: pointsPerSecond, visible: visRect)
-                layerCtx.fill(Path(envelope), with: .color(ClipFlowTheme.waveKeep))
+                if !vm.waveform.isEmpty {
+                    let envelope = TimelineWaveform.path(peaks: vm.waveform, binsPerSecond: binsPerSecond,
+                                                          sourceStart: clip.srcStart, clipX: clipStartX,
+                                                          pointsPerSecond: pointsPerSecond, visible: visRect)
+                    layerCtx.fill(Path(envelope), with: .color(ClipFlowTheme.waveKeep))
+                } else if vm.isAnalyzingWave {
+                    let first = preview.index(at: clip.srcStart + (visStart - clipStartX) / pointsPerSecond)
+                    let last = preview.index(at: clip.srcStart + (visEnd - clipStartX) / pointsPerSecond)
+                    for key in first...last {
+                        guard let peaks = preview.segments[key] else { continue }
+                        let start = Double(key * preview.segmentSize) / binsPerSecond
+                        let x = clipStartX + (start - clip.srcStart) * pointsPerSecond
+                        let left = max(x, visStart)
+                        guard left < visEnd else { continue }
+                        let rect = CGRect(x: left, y: contentTop, width: visEnd - left, height: trackH)
+                        let envelope = TimelineWaveform.path(peaks: peaks, binsPerSecond: binsPerSecond,
+                                                              sourceStart: 0, clipX: x, pointsPerSecond: pointsPerSecond,
+                                                              visible: rect, gain: preview.gain)
+                        layerCtx.fill(Path(envelope), with: .color(ClipFlowTheme.waveKeep))
+                    }
+                }
 
                 if clip.markedDelete {
                     var segCtx = layerCtx
@@ -671,10 +743,10 @@ struct TimelineTrackView: View {
         )
     }
 
-    // MARK: - 固定居中红白播放头
+    // MARK: - 播放头
 
-    private func playheadView(height: CGFloat) -> some View {
-        VStack(spacing: 0) {
+    private func playheadView(height: CGFloat, x: CGFloat, viewport: CGFloat) -> some View {
+        return VStack(spacing: 0) {
             Text(clock.formattedTime)
                 .font(ClipFlowTheme.mono(9, weight: .heavy))
                 .foregroundStyle(.white)
@@ -682,11 +754,14 @@ struct TimelineTrackView: View {
                 .padding(.vertical, 2)
                 .background(ClipFlowTheme.playheadRed)
                 .clipShape(RoundedRectangle(cornerRadius: 4))
+                .offset(x: min(viewport - 38, max(38, x)) - x)
+                .allowsHitTesting(false)
 
             Rectangle()
                 .fill(Color.white)
                 .frame(width: 2)
                 .frame(maxHeight: .infinity)
+                .allowsHitTesting(false)
 
             Button {
                 vm.splitAtPlayhead(markSide: nil)
@@ -699,6 +774,7 @@ struct TimelineTrackView: View {
                     .overlay(Circle().stroke(Color.white, lineWidth: 2))
                     .clipShape(Circle())
             }
+            .offset(x: min(viewport - 13, max(13, x)) - x)
             .padding(.bottom, 1)
             .buttonStyle(.plain)
         }
@@ -850,6 +926,17 @@ struct TimelineTrackView: View {
                     maxTouchTravel = travel
                 }
 
+                if vm.fitsTimeline {
+                    if !isDraggingTrack && abs(dx) >= 1.5 {
+                        isDraggingTrack = true
+                        vm.beginScrub(initialDx: Double(dx))
+                    }
+                    if isDraggingTrack {
+                        vm.scrubTo((value.location.x - offsetX) / trackW * total)
+                    }
+                    return
+                }
+
                 // 仅需 1.5pt 微小位移即进入平滑搓轨，过滤点击抖动同时保证慢速微移 1:1 跟手
                 if !isDraggingTrack && abs(dx) >= 1.5 {
                     isDraggingTrack = true
@@ -899,6 +986,17 @@ struct TimelineTrackView: View {
                     #endif
                 }
                 guard !isPinching, activeBoundaryIndex == nil else { return }
+
+                if vm.fitsTimeline {
+                    let target = (value.location.x - offsetX) / trackW * total
+                    if isDraggingTrack {
+                        vm.scrubTo(target)
+                        vm.endScrub()
+                    } else if maxTouchTravel < 6 {
+                        vm.jumpToTimelineTime(target)
+                    }
+                    return
+                }
 
                 if isDraggingTrack {
                     let timeSinceLastMove = CFAbsoluteTimeGetCurrent() - lastTouchTimestamp
@@ -997,7 +1095,7 @@ struct TimelineTrackView: View {
         } else if isHoveringHandle || activeBoundaryIndex != nil {
             NSCursor.resizeLeftRight.set()
         } else if isHoveringTrack {
-            NSCursor.openHand.set()
+            (vm.fitsTimeline ? NSCursor.crosshair : NSCursor.openHand).set()
         } else {
             NSCursor.arrow.set()
         }

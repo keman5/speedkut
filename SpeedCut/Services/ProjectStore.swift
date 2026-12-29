@@ -638,7 +638,7 @@ final class ProjectStore: ObservableObject {
 
         // 优先 2：项目自身已有分割/删段记录
         let ownKept = project.clips.filter { !$0.markedDelete }
-        if project.clips.count > 1 && !ownKept.isEmpty {
+        if project.hasEditedSpans && !ownKept.isEmpty {
             MediaEngine.writeSplitPointsJSON(
                 forExportedVideoURL: videoFile,
                 sourceFileName: project.videoFileName,
@@ -654,7 +654,7 @@ final class ProjectStore: ObservableObject {
         let projectBase = project.originalBaseName ?? videoFile.deletingPathExtension().lastPathComponent
         if let trashed = trashedProjects.first(where: {
             ($0.videoFileName == project.videoFileName || $0.originalBaseName == projectBase)
-                && $0.clips.count > 1
+                && $0.hasEditedSpans
         }) {
             let trashedKept = trashed.clips.filter { !$0.markedDelete }
             if !trashedKept.isEmpty {

@@ -125,6 +125,105 @@ final class TimelineAndPlaybackTests: XCTestCase {
         XCTAssertEqual(vm.clips.filter(\.markedDelete).count, 1)
     }
 
+    func testRippleDeletionKeepsOtherMarksAndUndoRestoresPlayhead() throws {
+        let clips = [
+            ClipSegment(id: "a", srcStart: 0, srcEnd: 10, markedDelete: true, tag: "a"),
+            ClipSegment(id: "b", srcStart: 10, srcEnd: 20, markedDelete: false, tag: "b"),
+            ClipSegment(id: "c", srcStart: 20, srcEnd: 30, markedDelete: false, tag: "c")
+        ]
+        let vm = try makeViewModel(clips: clips)
+        defer { vm.teardown(); try? FileManager.default.removeItem(at: vm.videoURL.deletingLastPathComponent()) }
+        vm.currentTime = 15
+        vm.deleteImmediately()
+        XCTAssertEqual(vm.clips, [clips[0], clips[2]])
+        XCTAssertEqual(vm.totalDuration, 20)
+        XCTAssertEqual(vm.currentTime, 10)
+        XCTAssertEqual(vm.currentResolution?.srcTime, 20)
+        XCTAssertEqual(vm.markedDeleteCount, 1)
+        vm.mergeAdjacentClips(at: 0)
+        vm.trimBoundary(at: 0, to: 12)
+        XCTAssertEqual(vm.clips, [clips[0], clips[2]])
+        vm.undo()
+        XCTAssertEqual(vm.clips, clips)
+        XCTAssertEqual(vm.currentTime, 15)
+        vm.redo()
+        vm.currentTime = 14
+        vm.executeBatchDelete()
+        XCTAssertEqual(vm.currentTime, 4)
+        XCTAssertEqual(vm.currentResolution?.srcTime, 24)
+        XCTAssertFalse(vm.canDeleteImmediately)
+        vm.deleteImmediately()
+        XCTAssertEqual(vm.clips, [clips[2]])
+        XCTAssertEqual(EditorViewModel.markSilence(in: vm.clips, silence: [(0, 22)]).first?.srcStart, 20)
+    }
+
+    func testReverseRangeDeletePreservesExistingGapsAndRefusesEmptyTimeline() throws {
+        let clips = [
+            ClipSegment(id: "a", srcStart: 0, srcEnd: 10, markedDelete: false, tag: ""),
+            ClipSegment(id: "b", srcStart: 20, srcEnd: 30, markedDelete: false, tag: "")
+        ]
+        let vm = try makeViewModel(clips: clips)
+        defer { vm.teardown(); try? FileManager.default.removeItem(at: vm.videoURL.deletingLastPathComponent()) }
+        vm.currentTime = 13
+        vm.toggleRangeMark()
+        vm.currentTime = 6
+        vm.deleteImmediately()
+        XCTAssertEqual(vm.clips.map(\.srcStart), [0, 23])
+        XCTAssertEqual(vm.clips.map(\.srcEnd), [6, 30])
+        XCTAssertEqual(vm.totalDuration, 13)
+        XCTAssertEqual(vm.currentResolution?.srcTime, 23)
+        XCTAssertFalse(vm.isMarkingRange)
+        vm.undo()
+        XCTAssertEqual(vm.clips, clips)
+        vm.currentTime = 0
+        vm.toggleRangeMark()
+        vm.currentTime = vm.totalDuration
+        vm.deleteImmediately()
+        XCTAssertEqual(vm.clips, clips)
+        XCTAssertFalse(vm.canUndo)
+        vm.cancelRangeMark()
+        vm.deleteClip(id: "b")
+        XCTAssertEqual(vm.currentTime, 10)
+        vm.currentTime = 2
+        vm.toggleRangeMark()
+        vm.currentTime = 9
+        vm.deleteImmediately()
+        XCTAssertEqual(vm.clips.map(\.srcStart), [0, 9])
+        XCTAssertEqual(vm.clips.map(\.srcEnd), [2, 10])
+        XCTAssertNotEqual(vm.clips[0].id, vm.clips[1].id)
+    }
+
+    func testFitFollowsResizingAndDeletionWithoutMovingThePlayhead() throws {
+        let vm = try makeViewModel(clips: [
+            ClipSegment(id: "a", srcStart: 0, srcEnd: 120, markedDelete: false, tag: ""),
+            ClipSegment(id: "b", srcStart: 120, srcEnd: 600, markedDelete: false, tag: "")
+        ], duration: 600)
+        defer { vm.teardown(); try? FileManager.default.removeItem(at: vm.videoURL.deletingLastPathComponent()) }
+        vm.setZoom(2)
+        vm.currentTime = 150
+        vm.requestVisibleWaveform(width: 1000)
+        vm.toggleTimelineFit()
+        XCTAssertEqual(vm.trackWidthPt, 1000)
+        for width: CGFloat in [860, 1180, 1920] {
+            vm.requestVisibleWaveform(width: width)
+            let layout = TimelineLayout(viewport: width, manualWidth: 24000, duration: vm.totalDuration,
+                                        time: vm.currentTime, fit: vm.fitsTimeline)
+            XCTAssertEqual(layout.width, width)
+            XCTAssertEqual(layout.offset, 0)
+            XCTAssertEqual(layout.playhead, width / 4)
+            XCTAssertGreaterThanOrEqual(TimelineLayout.rulerStep(pointsPerSecond: width / 600) * width / 600, 76)
+        }
+        vm.deleteClip(id: "a")
+        XCTAssertEqual(vm.currentTime, 30)
+        XCTAssertEqual(vm.currentResolution?.srcTime, 150)
+        XCTAssertEqual(vm.trackWidthPt, 1920)
+        vm.toggleTimelineFit()
+        XCTAssertEqual(vm.trackWidthPt, 480 * 40)
+        vm.toggleTimelineFit()
+        vm.setZoom(3)
+        XCTAssertFalse(vm.fitsTimeline)
+    }
+
     func testFlywheelComboAccelerationAndReverseReset() throws {
         let clips = [
             ClipSegment(id: "c0", srcStart: 0, srcEnd: 600, markedDelete: false, tag: ""),

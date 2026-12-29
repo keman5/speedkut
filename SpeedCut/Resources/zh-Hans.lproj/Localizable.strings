@@ -99,6 +99,14 @@
 "toolbar.unmark.full" = "取消标删";
 "toolbar.mark.short" = "标记删除";
 "toolbar.mark.full" = "标记删除";
+"toolbar.fit" = "适应窗口";
+"toolbar.fit.restore" = "恢复缩放";
+"toolbar.fit.help" = "全览时间线，点击或拖动定位。再次按 ⌘0 恢复缩放";
+"toolbar.delete" = "删除";
+"toolbar.delete.range" = "删除选区";
+"toolbar.delete.help" = "删除播放头所在片段或标记中的选区，自动拼接前后片段（⇧⌫）";
+"toast.delete.done" = "已删除 %.1f 秒并拼接，可撤销";
+"toast.delete.short_remainder" = "剩余片段不足 0.1 秒，请调整选区边界";
 "toolbar.cut" = "切割";
 "toolbar.export" = "导出";
 "timeline.badge.delete_dur" = "🗑 待删 · %@";

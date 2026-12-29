@@ -544,34 +544,37 @@ actor MediaEngine {
         }
     }
 
-    // Only read the immutable, atomically published prefix. Never stretch it
-    // across the rest of the timeline or rescan earlier audio for each update.
-    nonisolated static func appendPeaks(to peaks: inout [Float], context: PCMStreamContext,
-                                        duration: Double, bins: Int, finished: Bool) {
-        let valid = min(context.validSampleCount, context.mapped.samples.count)
-        guard duration.isFinite, duration > 0, bins > 0, valid > 1,
-              let base = context.mapped.samples.baseAddress else { return }
-        let count = Int(ceil(duration * 48_000))
-        let limit = finished ? bins : min(bins, valid * bins / count)
-        guard limit > peaks.count else { return }
-        for bin in peaks.count..<limit {
-            if Task.isCancelled { return }
-            let start = bin * count / bins
-            let end = min(valid, (bin + 1) * count / bins)
+    // Use absolute bin boundaries for both random-access previews and the
+    // final scan. Rounding each segment independently would shift the joins.
+    nonisolated static func waveformPeaks(samples: UnsafeBufferPointer<Float>, firstSample: Int,
+                                          totalSamples: Int, bins: Int, range: Range<Int>) -> [Float]? {
+        guard let base = samples.baseAddress, bins > 0, totalSamples > 0,
+              range.lowerBound >= 0, range.upperBound <= bins,
+              firstSample <= range.lowerBound * totalSamples / bins else { return nil }
+        var peaks = [Float]()
+        peaks.reserveCapacity(range.count)
+        for bin in range {
+            if Task.isCancelled { return nil }
+            let start = bin * totalSamples / bins - firstSample
+            let end = min(samples.count, (bin + 1) * totalSamples / bins - firstSample)
             var peak: Float = 0
             if end > start {
                 vDSP_maxmgv(base.advanced(by: start), 1, &peak, vDSP_Length(end - start))
             }
             peaks.append(peak.isFinite ? peak : 0)
         }
+        return peaks
     }
 
     nonisolated static func fullWaveform(context: PCMStreamContext, duration: Double,
                                          bins: Int, cacheFile: URL?) -> [Float]? {
-        var peaks = [Float]()
-        peaks.reserveCapacity(bins)
-        appendPeaks(to: &peaks, context: context, duration: duration, bins: bins, finished: true)
-        guard !Task.isCancelled, peaks.count == bins, !peaks.isEmpty else { return nil }
+        let valid = min(context.validSampleCount, context.mapped.samples.count)
+        guard duration.isFinite, duration > 0, valid > 1, bins > 0 else { return nil }
+        let samples = UnsafeBufferPointer(rebasing: context.mapped.samples.prefix(valid))
+        guard let peaks = withExtendedLifetime(context, {
+            waveformPeaks(samples: samples, firstSample: 0, totalSamples: Int(ceil(duration * 48_000)),
+                          bins: bins, range: 0..<bins)
+        }), !Task.isCancelled else { return nil }
         let normalized = normalizedPeaks(peaks)
         if let cacheFile, let encoded = try? JSONEncoder().encode(normalized), !Task.isCancelled {
             try? encoded.write(to: cacheFile, options: [.atomic])

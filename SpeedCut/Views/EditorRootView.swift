@@ -317,6 +317,10 @@ private struct EditorContentView: View {
 
         // 保留 ⌘Z / ⇧⌘Z 桌面撤销重做习惯
         let mods = key.modifierFlags.intersection([.command, .shift, .alternate, .control])
+        if mods == [.shift], key.keyCode == .keyboardDeleteOrBackspace || key.keyCode == .keyboardDeleteForward {
+            if !vm.showBatchModal && !showExportTasks { vm.deleteImmediately() }
+            return true
+        }
         if mods == [.command], key.keyCode == .keyboardZ {
             vm.undo()
             return true
@@ -354,6 +358,14 @@ private struct EditorContentView: View {
 
         // 保留 ⌘Z / ⇧⌘Z 桌面撤销重做习惯（兼容中文输入法物理 keyCode == 6）
         let mods = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        if mods == [.command], event.keyCode == 29 {
+            if !event.isARepeat && !vm.showBatchModal && !showExportTasks { vm.toggleTimelineFit() }
+            return true
+        }
+        if mods == [.shift], event.keyCode == 51 || event.keyCode == 117 {
+            if !event.isARepeat && !vm.showBatchModal && !showExportTasks { vm.deleteImmediately() }
+            return true
+        }
         let isZKey = event.keyCode == 6 || event.charactersIgnoringModifiers?.lowercased() == "z"
         if mods == [.command], isZKey {
             vm.undo()

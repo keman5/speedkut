@@ -85,10 +85,17 @@ final class EditorViewModel: ObservableObject {
     }
     private var scrubFrameClock = ScrubFrameClock()
     @Published private(set) var isUsingProxy: Bool = false
-    @Published private(set) var waveform: [Float] = []
+    let wavePreview: WaveformPreview
+    private var waveformViewport: Double = 400
+    private var requestedSecond: Int?
+    @Published private(set) var waveform: [Float] = [] {
+        didSet { if !waveform.isEmpty { wavePreview.finish() } }
+    }
     var waveformBinCount: Int { MediaEngine.waveformBins(duration: sourceDuration) }
     @Published var videoAspectRatio: CGFloat = 16.0 / 9.0
-    @Published var isAnalyzingWave: Bool = false
+    @Published private(set) var isAnalyzingWave: Bool = false {
+        didSet { if !isAnalyzingWave { wavePreview.finish() } }
+    }
     @Published private(set) var canSmartMark = false
     let player = AVPlayer()
 
@@ -98,6 +105,7 @@ final class EditorViewModel: ObservableObject {
         set {
             clock.set(newValue)
             syncActiveClipState()
+            requestVisibleWaveform()
         }
     }
 
@@ -107,10 +115,14 @@ final class EditorViewModel: ObservableObject {
         didSet { updateDisplayLinkRunning() }
     }
     @Published var skipMarked: Bool = true
-    @Published var zoom: Double = 1.0
+    @Published private(set) var fitsTimeline = false
+    @Published var zoom: Double = 1.0 {
+        didSet { requestVisibleWaveform(force: true) }
+    }
     @Published var clips: [ClipSegment] {
         didSet {
             syncActiveClipState()
+            requestVisibleWaveform(force: true)
             if !isTrimmingBoundary {
                 schedulePersist()
                 schedulePreExport()
@@ -180,10 +192,20 @@ final class EditorViewModel: ObservableObject {
     private let preExport = PreExportCoordinator()
 
     var isLoadingVideo: Bool {
-        guard isAnalyzingWave else { return false }
-        if waveform.isEmpty { return true }
-        guard waveform.count < waveformBinCount, let playhead = currentResolution else { return false }
-        return playhead.srcTime >= Double(waveform.count) * sourceDuration / Double(waveformBinCount)
+        guard isAnalyzingWave, waveform.isEmpty, let playhead = currentResolution else { return false }
+        return wavePreview.segments[wavePreview.index(at: playhead.srcTime)] == nil
+    }
+
+    func requestVisibleWaveform(width: Double? = nil, force: Bool = false) {
+        if let width { waveformViewport = width }
+        guard !isTornDown, isAnalyzingWave, waveform.isEmpty else { return }
+        let second = Int(currentTime)
+        guard force || width != nil || second != requestedSecond else { return }
+        requestedSecond = second
+        // Even in overview, keep the priority reader near the playhead. The
+        // sequential reader is already covering the rest of a long source.
+        let visible = fitsTimeline ? min(60, totalDuration) : waveformViewport / pxPerSec
+        wavePreview.request(clips: clips, center: currentTime, width: visible)
     }
 
     init(
@@ -199,6 +221,7 @@ final class EditorViewModel: ObservableObject {
     ) {
         self.project = project
         self.videoURL = videoURL
+        self.wavePreview = WaveformPreview(url: videoURL, duration: max(0.5, project.duration))
         self.scrubAudio = ScrubAudioEngine(sourceURL: videoURL)
         self.sourceFolderURL = sourceFolderURL
         self.cacheDir = cacheDir
@@ -242,6 +265,7 @@ final class EditorViewModel: ObservableObject {
         self.clock.set(0)
         syncActiveClipState()
         setupDisplayLink()
+        if let first = clips.first, first.srcStart > 0 { seekExactNow() }
         loadMedia(decodedInfo: source.decoder?.info)
     }
 
@@ -305,6 +329,7 @@ final class EditorViewModel: ObservableObject {
 
         canSmartMark = false
         isAnalyzingWave = true
+        if decodedInfo?.hasAudio != false { requestVisibleWaveform() }
         loadWaveTask?.cancel()
         loadProxyTask?.cancel()
 
@@ -370,30 +395,11 @@ final class EditorViewModel: ObservableObject {
             let waveFile = MediaEngine.waveURL(in: cache, fingerprint: fp, bins: waveBins)
             let attached = await MainActor.run { [weak self] () -> Bool in
                 guard let self, !self.isTornDown, !Task.isCancelled else { return false }
+                self.wavePreview.pcm = context
                 return self.scrubAudio.loadStreaming(context: context) != nil
             }
             guard !Task.isCancelled else { return }
 
-            // Both readers publish immutable PCM in timeline order. A partial
-            // envelope is display-only and is never written to the cache.
-            let preview = Task.detached(priority: .utility) { [weak self] in
-                guard cachedWave == nil else { return }
-                var peaks = [Float]()
-                while !Task.isCancelled {
-                    let previous = peaks.count
-                    MediaEngine.appendPeaks(to: &peaks, context: context, duration: duration,
-                                            bins: waveBins, finished: false)
-                    if peaks.count > previous {
-                        let values = MediaEngine.normalizedPeaks(peaks)
-                        await MainActor.run { [weak self] in
-                            guard let self, !self.isTornDown, self.isAnalyzingWave, !Task.isCancelled else { return }
-                            self.waveform = values
-                        }
-                    }
-                    try? await Task.sleep(for: .milliseconds(peaks.isEmpty ? 40 : 250))
-                }
-            }
-            defer { preview.cancel() }
             let completed: Bool
             let wave: [Float]
             if decodedInfo != nil {
@@ -407,7 +413,6 @@ final class EditorViewModel: ObservableObject {
                     for: url, duration: duration, bins: waveBins, context: context,
                     waveFile: waveFile, readyMarkerURL: readyURL, fingerprint: fp)
             }
-            preview.cancel()
             guard !Task.isCancelled else { return }
             let result = completed ? wave : cachedWave ?? MediaEngine.uncachedWaveform(
                 for: url, duration: duration, bins: waveBins)
@@ -492,6 +497,7 @@ final class EditorViewModel: ObservableObject {
     func teardown() {
         guard !isTornDown else { return }
         isTornDown = true
+        wavePreview.finish()
         flushPersist()
         preExport.teardown()
         displayLink?.invalidate()
@@ -535,12 +541,21 @@ final class EditorViewModel: ObservableObject {
 
     var totalDuration: Double {
         let sum = clips.reduce(0.0) { $0 + $1.duration }
-        return max(0.5, sum)
+        return max(0.1, sum)
     }
 
     var pxPerSec: Double { basePxPerSec * zoom }
 
-    var trackWidthPt: Double { max(80, totalDuration * pxPerSec) }
+    var trackWidthPt: Double { fitsTimeline ? waveformViewport : max(80, totalDuration * pxPerSec) }
+
+    #if os(macOS)
+    func toggleTimelineFit() {
+        cancelInertia()
+        showZoomHud = false
+        fitsTimeline.toggle()
+        requestVisibleWaveform(force: true)
+    }
+    #endif
 
     var markedDeleteCount: Int { clips.filter { $0.markedDelete }.count }
 
@@ -616,6 +631,8 @@ final class EditorViewModel: ObservableObject {
 
     func undo() {
         guard let snap = undoStack.popLast() else { return }
+        pause()
+        cancelInertia()
         markRangeAnchor = nil
         redoStack.append(HistorySnapshot(clips: clips, currentTime: currentTime))
         clips = snap.clips
@@ -627,6 +644,8 @@ final class EditorViewModel: ObservableObject {
 
     func redo() {
         guard let snap = redoStack.popLast() else { return }
+        pause()
+        cancelInertia()
         markRangeAnchor = nil
         undoStack.append(HistorySnapshot(clips: clips, currentTime: currentTime))
         clips = snap.clips
@@ -655,6 +674,7 @@ final class EditorViewModel: ObservableObject {
 
     func setZoom(_ newZoom: Double, showHud: Bool = false) {
         InteractionGate.shared.markActive()
+        fitsTimeline = false
         var clamped = max(minZoom, min(maxZoom, newZoom))
         clamped = (clamped * 20).rounded() / 20
         zoom = clamped
@@ -856,7 +876,12 @@ final class EditorViewModel: ObservableObject {
             effectiveStepPx = carryPx + deltaDx * dragBoost
         }
 
-        currentTime = max(0, min(total, currentTime - (effectiveStepPx / max(1, trackW)) * total))
+        scrubTo(currentTime - (effectiveStepPx / max(1, trackW)) * total)
+    }
+
+    func scrubTo(_ time: Double) {
+        InteractionGate.shared.markActive()
+        currentTime = max(0, min(totalDuration, time))
         if let resolution = currentResolution {
             scrubAudio.setScrubTarget(seconds: resolution.srcTime)
             showScrubFrame(resolution)
@@ -1209,8 +1234,10 @@ final class EditorViewModel: ObservableObject {
     /// 显式离散动作（±0.1s 微调、撤销/重做、片段跳转）：精确落帧并同步音频播放头
     private func seekExactNow() {
         guard let res = currentResolution else { return }
-        scrubAudio.jumpTo(seconds: res.srcTime)
-        showVideoFrame(at: res.srcTime)
+        // The source end is exclusive, especially after removing the tail.
+        let time = min(res.srcTime, max(res.clip.srcStart, res.clip.srcEnd - 1.0 / 600))
+        scrubAudio.jumpTo(seconds: time)
+        showVideoFrame(at: time)
     }
 
     // MARK: - 核心剪辑操作
@@ -1335,7 +1362,7 @@ final class EditorViewModel: ObservableObject {
         }
 
         pushHistory()
-        let splitSrc = (res.srcTime * 100).rounded() / 100
+        let splitSrc = res.srcTime
         let orig = res.clip
 
         let leftClip = ClipSegment(
@@ -1354,6 +1381,7 @@ final class EditorViewModel: ObservableObject {
         )
 
         clips.replaceSubrange(res.index...res.index, with: [leftClip, rightClip])
+        currentTime = timelineStart(forClipAt: res.index + 1)
         cutFlashToken += 1
         haptics.medium()
 
@@ -1367,7 +1395,8 @@ final class EditorViewModel: ObservableObject {
     }
 
     func mergeAdjacentClips(at index: Int) {
-        guard index >= 0 && index < clips.count - 1 else { return }
+        guard index >= 0 && index < clips.count - 1,
+              abs(clips[index].srcEnd - clips[index + 1].srcStart) < 0.000001 else { return }
         markRangeAnchor = nil
         pushHistory()
         clips[index].srcEnd = clips[index + 1].srcEnd
@@ -1388,8 +1417,10 @@ final class EditorViewModel: ObservableObject {
         guard boundaryIndex >= 0 && boundaryIndex < clips.count - 1 else { return }
         let left = clips[boundaryIndex]
         let right = clips[boundaryIndex + 1]
+        guard abs(left.srcEnd - right.srcStart) < 0.000001 else { return }
         let minSrc = left.srcStart + 0.5
         let maxSrc = right.srcEnd - 0.5
+        guard maxSrc >= minSrc else { return }
         let clamped = (max(minSrc, min(maxSrc, newSrc)) * 100).rounded() / 100
         guard abs(clamped - left.srcEnd) > 0.0001 || abs(clamped - right.srcStart) > 0.0001 else {
             return
@@ -1517,6 +1548,25 @@ final class EditorViewModel: ObservableObject {
         return clips
     }
 
+    nonisolated static func markSilence(in clips: [ClipSegment], silence: [(Double, Double)]) -> [ClipSegment] {
+        clips.flatMap { clip -> [ClipSegment] in
+            guard !clip.markedDelete else { return [clip] }
+            let local = silence.compactMap { start, end -> (Double, Double)? in
+                guard start < clip.srcEnd, end > clip.srcStart else { return nil }
+                return (max(0, start - clip.srcStart), min(clip.duration, end - clip.srcStart))
+            }
+            guard !local.isEmpty else { return [clip] }
+            var parts = smartSegments(duration: clip.duration, silence: local)
+            guard parts.contains(where: { $0.markedDelete }) else { return [clip] }
+            for i in parts.indices {
+                parts[i].srcStart += clip.srcStart
+                parts[i].srcEnd += clip.srcStart
+            }
+            parts[0].id = clip.id
+            return parts
+        }
+    }
+
     func smartMarkWaste() {
         guard canSmartMark, !isAnalyzingWave, !waveform.isEmpty else {
             toast(L10n.t("toast.wave.analyzing"))
@@ -1530,20 +1580,26 @@ final class EditorViewModel: ObservableObject {
             return
         }
 
-        let newClips = Self.smartSegments(duration: duration, silence: silentRanges)
-        guard newClips.contains(where: { $0.markedDelete }),
+        // Work only inside retained source spans. Rebuilding the original
+        // timeline here would resurrect every previous ripple deletion.
+        let previouslyMarked = deletedDuration
+        let originalCount = markedDeleteCount
+        let newClips = Self.markSilence(in: clips, silence: silentRanges)
+        guard newClips != clips, newClips.contains(where: { $0.markedDelete }),
               newClips.contains(where: { !$0.markedDelete }) else {
             toast(L10n.t("toast.smart.none"))
             return
         }
+        pause()
+        cancelInertia()
         markRangeAnchor = nil
         pushHistory()
         clips = newClips
         currentTime = min(currentTime, totalDuration)
         seekExactNow()
-        let saved = newClips.filter { $0.markedDelete }.reduce(0.0) { $0 + $1.duration }
+        let saved = deletedDuration - previouslyMarked
         haptics.notifySuccess()
-        toast(L10n.f("toast.smart.done", silentRanges.count, saved))
+        toast(L10n.f("toast.smart.done", markedDeleteCount - originalCount, saved))
     }
 
     func invertAllMarks() {
@@ -1571,6 +1627,9 @@ final class EditorViewModel: ObservableObject {
             toast(L10n.t("toast.reset_cuts.none"))
             return
         }
+        pause()
+        cancelInertia()
+        markRangeAnchor = nil
         let keepSrc = currentResolution?.srcTime ?? 0
         pushHistory()
         clips = [
@@ -1588,27 +1647,104 @@ final class EditorViewModel: ObservableObject {
         toast(L10n.t("toast.reset_cuts.done"))
     }
 
+    var canDeleteImmediately: Bool {
+        !isExporting && !isTrimmingBoundary && (isMarkingRange || clips.count > 1)
+    }
+
+    func deleteImmediately() {
+        guard !isExporting, !isTrimmingBoundary else { return }
+        guard let anchor = markRangeAnchor else {
+            if let clip = currentResolution?.clip { deleteClip(id: clip.id) }
+            return
+        }
+
+        let lower = min(anchor, currentTime)
+        let upper = max(anchor, currentTime)
+        guard upper - lower >= 0.15 else {
+            toast(L10n.t("toast.range.too_short"))
+            return
+        }
+        var kept: [ClipSegment] = []
+        var start = 0.0
+        for clip in clips {
+            let end = start + clip.duration
+            defer { start = end }
+            guard lower < end, upper > start else {
+                kept.append(clip)
+                continue
+            }
+            let left = max(0, lower - start)
+            let right = max(0, end - upper)
+            // A shorter remainder would be inflated by ClipSegment.duration.
+            // Never silently delete material outside the selected range.
+            guard ![left, right].contains(where: { $0 > 0.000001 && $0 < 0.1 - 0.000001 }) else {
+                toast(L10n.t("toast.delete.short_remainder"))
+                return
+            }
+            if left > 0.000001 {
+                var part = clip
+                part.srcEnd = clip.srcStart + left
+                kept.append(part)
+            }
+            if right > 0.000001 {
+                var part = clip
+                if left > 0.000001 { part.id = ClipSegment.newID() }
+                part.srcStart = clip.srcEnd - right
+                kept.append(part)
+            }
+        }
+        applyDeletion(keeping: kept, playhead: lower)
+    }
+
+    func deleteClip(id: String) {
+        guard !isExporting, !isTrimmingBoundary,
+              let index = clips.firstIndex(where: { $0.id == id }) else { return }
+        removeClips(at: IndexSet(integer: index))
+    }
+
     func executeBatchDelete() {
-        let delClips = clips.filter { $0.markedDelete }
-        let keptClips = clips.filter { !$0.markedDelete }
-        guard !delClips.isEmpty else {
+        let indices = IndexSet(clips.indices.filter { clips[$0].markedDelete })
+        guard !indices.isEmpty else {
             toast(L10n.t("toast.batch.none_marked"))
             return
         }
-        guard !keptClips.isEmpty else {
+        removeClips(at: indices, batch: true)
+    }
+
+    private func removeClips(at indices: IndexSet, batch: Bool = false) {
+        guard let current = currentResolution else { return }
+        var kept = [ClipSegment]()
+        var playhead = 0.0
+        for (index, clip) in clips.enumerated() where !indices.contains(index) {
+            if index < current.index { playhead += clip.duration }
+            if index == current.index { playhead += current.localOffset }
+            kept.append(clip)
+        }
+        applyDeletion(keeping: kept, playhead: playhead, batchCount: batch ? indices.count : nil)
+    }
+
+    private func applyDeletion(keeping kept: [ClipSegment], playhead: Double, batchCount: Int? = nil) {
+        guard !kept.isEmpty else {
             toast(L10n.t("toast.keep_at_least_one"))
             haptics.notifyWarning()
             return
         }
-        let delDur = delClips.reduce(0.0) { $0 + $1.duration }
+        let previousDuration = totalDuration
+        pause()
+        cancelInertia()
         markRangeAnchor = nil
         pushHistory()
-        clips = keptClips
-        currentTime = min(currentTime, totalDuration)
-        showBatchModal = false
+        clips = kept
+        currentTime = min(playhead, totalDuration)
         seekExactNow()
         haptics.notifySuccess()
-        toast(L10n.f("toast.batch.deleted", delClips.count, delDur))
+        let removed = previousDuration - totalDuration
+        if let batchCount {
+            showBatchModal = false
+            toast(L10n.f("toast.batch.deleted", batchCount, removed))
+        } else {
+            toast(L10n.f("toast.delete.done", removed))
+        }
     }
 
     func jumpToClip(at index: Int) {

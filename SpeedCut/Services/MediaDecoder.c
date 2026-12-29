@@ -64,6 +64,7 @@ struct SCDecoder {
     bool scrubOnly;
     bool draining;
     uint8_t *audio;
+    bool monoOutput;
     int64_t audioStart;
     int audioFrames;
 };
@@ -397,7 +398,7 @@ static int decodeAudio(SCDecoder *d) {
     int status = nextFrame(d);
     if (status < 0) return status;
     AVFrame *f = d->frame;
-    if (!prepareResampler(d, false)) return AVERROR_INVALIDDATA;
+    if (!prepareResampler(d, d->monoOutput)) return AVERROR_INVALIDDATA;
     int capacity = swr_get_out_samples(d->resample, f->nb_samples);
     if (capacity <= 0 || av_reallocp(&d->audio, (size_t)capacity * 4) < 0) return AVERROR(ENOMEM);
     int64_t start = llround(d->position * 48000);
@@ -409,7 +410,12 @@ static int decodeAudio(SCDecoder *d) {
     return d->audioFrames;
 }
 
-bool SCReadAudio(SCDecoder *d, int64_t first, int frames, uint8_t *output) {
+// Stereo Int16 and mono Float32 both occupy four bytes per frame.
+// Each consumer owns a separate decoder with a fixed output format.
+static bool readAudio(SCDecoder *d, int64_t first, int frames, uint8_t *output, bool mono) {
+    if (!d || !output || first < 0 || frames <= 0 || first > INT64_MAX - frames) return false;
+    if (d->resample && d->monoOutput != mono) return false;
+    d->monoOutput = mono;
     memset(output, 0, (size_t)frames * 4);
     if (first < d->audioStart || first > d->audioStart + d->audioFrames + 48000) {
         if (!seekTo(d, fmax(0, first / 48000.0 - 0.5))) return false;
@@ -440,6 +446,14 @@ bool SCReadAudio(SCDecoder *d, int64_t first, int frames, uint8_t *output) {
         first = to;
     }
     return true;
+}
+
+bool SCReadAudio(SCDecoder *d, int64_t first, int frames, uint8_t *output) {
+    return readAudio(d, first, frames, output, false);
+}
+
+bool SCReadMonoAudio(SCDecoder *d, int64_t first, int frames, float *output) {
+    return readAudio(d, first, frames, (uint8_t *)output, true);
 }
 
 // A failed mmap must not bring back a sparse or interpolated waveform.
