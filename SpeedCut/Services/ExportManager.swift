@@ -66,6 +66,8 @@ struct ExportJob: Identifiable, Codable, Equatable {
     var renderedFile: ExportFileStamp? = nil
     var preferCheckpoints: Bool? = nil
     var forceReencode: Bool? = nil
+    static let currentMixedRevision = 2
+    var mixedExportRevision: Int? = nil
     var chunkModes: [Int: ExportEncodingMode]? = nil
     var checkpoints: [Int: ExportCheckpoint]? = nil
     var deliveredOutputPath: String? = nil
@@ -154,6 +156,25 @@ struct ExportJob: Identifiable, Codable, Equatable {
 
     var isIncomplete: Bool {
         status == .queued || status == .running || status == .paused
+    }
+
+    // A pre-fix mixed export may already be encoding the entire movie. Give
+    // the corrected edge path one attempt without losing its usable chunks.
+    var shouldRetryMixedExport: Bool {
+        forceReencode == true && preferCheckpoints == true && (mixedExportRevision ?? 0) < Self.currentMixedRevision &&
+        deliveryState == .pending && renderedFile == nil && completedChunkIndices.count < chunks.count
+    }
+}
+
+/// If a fast attempt falls back, distribute the remaining work over the
+/// unused portion of the bar. Only verified files count as resumable work.
+struct ExportRenderProgress: Sendable {
+    let completed: Double
+    let displayed: Double
+
+    func map(_ value: Double) -> Double {
+        guard completed < displayed, displayed < 0.96 else { return value }
+        return displayed + (0.96 - displayed) * max(0, value - completed) / (0.96 - completed)
     }
 }
 
@@ -275,52 +296,55 @@ final class ExportManager: ObservableObject {
         resumeBackgroundPausedJobs()
     }
 
-    /// 查询某导出文件对应的已完成导出任务片段（供已替换原文件的已完成项目补齐精确分割点）
-    func completedExportClips(
-        forOutputFileName fileName: String,
-        inFolderPath folderPath: String
-    ) -> (clips: [ClipSegment], sourceFileName: String, exportedAt: Date)? {
-        guard let job = jobs.first(where: {
-            $0.status == .completed
-                && $0.isToFolder
-                && $0.destinationFolderPath == folderPath
-                && $0.outputFileName == fileName
-        }) else {
-            return nil
-        }
-        let clips = job.keptClips ?? MediaEngine.reconstructClips(from: job.chunks)
-        guard !clips.isEmpty else { return nil }
-        let srcName = URL(fileURLWithPath: job.sourceFilePath).lastPathComponent
-        return (clips, srcName, job.updatedAt)
+    private func exportClips(for job: ExportJob) -> [ClipSegment] {
+        if let clips = job.keptClips, !clips.isEmpty { return clips }
+        let original = store?.trashedProjects.first { $0.id == job.projectID }
+        return MediaEngine.reconstructClips(from: job.chunks, expectedCount: job.keptClipCount,
+                                            originalClips: original?.clips ?? [])
     }
 
-    /// 为所有已完成的文件夹导出任务补齐缺失的同名分割点 `.json` 文件（与导出文件同路径）
-    func backfillCompletedSplitPointsJSON() {
-        for job in jobs where job.status == .completed && job.isToFolder {
-            guard let folderPath = job.destinationFolderPath,
-                  let outputName = job.outputFileName,
-                  !outputName.isEmpty else {
-                continue
-            }
-            let folderURL = URL(fileURLWithPath: folderPath)
-            let exportedURL = folderURL.appendingPathComponent(outputName)
-            guard fileManager.fileExists(atPath: exportedURL.path) else { continue }
-
-            let jsonURL = MediaEngine.splitPointsURL(for: exportedURL)
-            guard !fileManager.fileExists(atPath: jsonURL.path) else { continue }
-
-            let clips = job.keptClips ?? MediaEngine.reconstructClips(from: job.chunks)
-            guard !clips.isEmpty else { continue }
-
-            let srcName = URL(fileURLWithPath: job.sourceFilePath).lastPathComponent
+    /// Match only the latest delivery at a path. Never replace an existing
+    /// sidecar or write a stale result if the video changed during the read.
+    @discardableResult
+    func backfillExportJSON(at url: URL, title: String? = nil) -> Bool {
+        guard let job = jobs.filter({ job in
+            job.status == .completed && job.isToFolder &&
+            job.outputFileName == url.lastPathComponent &&
+            job.destinationFolderPath == url.deletingLastPathComponent().path
+        }).max(by: { $0.updatedAt < $1.updatedAt }),
+            let stamp = ExportFileStamp(url),
+            job.deliveredOutputFileSize.map({ $0 == stamp.size }) ?? true else { return false }
+        let clips = exportClips(for: job)
+        guard !clips.isEmpty else { return false }
+        guard pendingSplitFiles.insert(url).inserted else { return true }
+        Task {
+            defer { pendingSplitFiles.remove(url) }
+            let timing = await ExportSplitTiming.read(url)
+            guard ExportFileStamp(url) == stamp else { return }
             MediaEngine.writeSplitPointsJSON(
-                forExportedVideoURL: exportedURL,
-                sourceFileName: srcName,
-                title: job.title,
+                forExportedVideoURL: url,
+                sourceFileName: URL(fileURLWithPath: job.sourceFilePath).lastPathComponent,
+                title: title ?? job.title,
                 keptClips: clips,
+                timing: timing,
+                chunks: job.chunks,
                 exportedAt: job.updatedAt,
                 overwrite: false
             )
+        }
+        return true
+    }
+
+    private var pendingSplitFiles = Set<URL>()
+
+    func backfillCompletedSplitPointsJSON() {
+        for job in jobs where job.status == .completed && job.isToFolder {
+            guard let folderPath = job.destinationFolderPath,
+                  let name = job.outputFileName, !name.isEmpty else { continue }
+            let url = URL(fileURLWithPath: folderPath).appendingPathComponent(name)
+            guard fileManager.fileExists(atPath: url.path),
+                  !fileManager.fileExists(atPath: MediaEngine.splitPointsURL(for: url).path) else { continue }
+            backfillExportJSON(at: url)
         }
     }
 
@@ -486,6 +510,7 @@ final class ExportManager: ObservableObject {
             jobs[idx].checkpoints = nil
             jobs[idx].preferCheckpoints = nil
             jobs[idx].forceReencode = nil
+            jobs[idx].mixedExportRevision = nil
             jobs[idx].encodingMode = .pending
             jobs[idx].usedPassthrough = nil
             jobs[idx].renderedFile = nil
@@ -1046,7 +1071,7 @@ final class ExportManager: ObservableObject {
         }
         defer { sourceScopedHandle?.stop() }
 
-        let keptClips = snapshot.keptClips ?? MediaEngine.reconstructClips(from: snapshot.chunks)
+        let keptClips = exportClips(for: snapshot)
         let sourceAsset = await AVURLAsset.editingAsset(for: sourceURL)
         defer { withExtendedLifetime(sourceAsset) {} }
         let supportsEditing = await sourceAsset.supportsEditing
@@ -1070,7 +1095,7 @@ final class ExportManager: ObservableObject {
         guard isCurrentRun(jobID: jobID, runToken: runToken) else { return }
 
         var needsEdges = false
-        if supportsEditing, snapshot.forceReencode != true,
+        if supportsEditing, snapshot.forceReencode != true || snapshot.shouldRetryMixedExport,
            let track = try? await sourceAsset.loadTracks(withMediaType: .video).first {
             needsEdges = !(await ExportTimeline.canCopyVideo(source: sourceURL, track: track, ranges: keptClips.map {
                 ExportTimeline.range(start: $0.srcStart, duration: $0.duration)
@@ -1080,12 +1105,14 @@ final class ExportManager: ObservableObject {
         while isCurrentRun(jobID: jobID, runToken: runToken),
               let plan = jobs.first(where: { $0.id == jobID }), plan.status == .running {
             let checkpoints = validCheckpoints(for: plan)
+            let retryMixed = needsEdges && plan.shouldRetryMixedExport
+            let firstAttempt = plan.forceReencode != true && checkpoints.isEmpty && plan.preferCheckpoints != true
             let rendered: URL
             let mode: ExportEncodingMode
             if let cached = renderedURL(for: plan) {
                 rendered = cached
                 mode = plan.resolvedEncodingMode
-            } else if supportsEditing, plan.forceReencode != true, checkpoints.isEmpty, plan.preferCheckpoints != true,
+            } else if supportsEditing, firstAttempt || retryMixed,
                       let direct = await tryDirectExport(plan, sourceURL: sourceURL, keptClips: keptClips,
                                                          mixedAsset: needsEdges ? sourceAsset : nil,
                                                          runToken: runToken, sessionBox: sessionBox) {
@@ -1127,42 +1154,50 @@ final class ExportManager: ObservableObject {
             } catch {
                 if handleInterruptionOrPause(jobID: jobID, runToken: runToken, error: error) { return }
                 // A rejected render must never be served again, even after a restart.
-                guard resetForEncoding(jobID, runToken: runToken) else { return }
-                if plan.forceReencode != true && mode != .reencode { continue }
+                let rejectedRetry = retryMixed && mode == .mixed
+                guard resetForEncoding(jobID, runToken: runToken, keepCheckpoints: rejectedRetry) else { return }
+                if rejectedRetry || (plan.forceReencode != true && mode != .reencode) { continue }
                 markFailed(jobID: jobID, runToken: runToken, message: error.localizedDescription)
                 return
             }
             guard isCurrentRun(jobID: jobID, runToken: runToken) else { return }
             updateJob(jobID, runToken: runToken) { job in
                 job.deliveryState = .verified
+                if mode == .mixed { job.forceReencode = nil }
                 job.progress = 0.97
                 job.updatedAt = Date()
             }
             saveManifest()
-            await deliver(plan, sourceURL: sourceURL, rendered: rendered, mode: mode, runToken: runToken)
+            let timing = plan.isToFolder ? await ExportSplitTiming.read(rendered) : nil
+            await deliver(plan, sourceURL: sourceURL, rendered: rendered, mode: mode,
+                          clips: keptClips, timing: timing, runToken: runToken)
             didCompleteSuccessfully = jobs.first(where: { $0.id == jobID })?.status == .completed
             return
         }
     }
 
-    private func resetForEncoding(_ id: UUID, runToken: UInt64) -> Bool {
+    private func resetForEncoding(_ id: UUID, runToken: UInt64, keepCheckpoints: Bool = false) -> Bool {
         guard isCurrentRun(jobID: id, runToken: runToken) else { return false }
         updateJob(id, runToken: runToken) { job in
             job.forceReencode = true
+            job.mixedExportRevision = ExportJob.currentMixedRevision
             job.renderedFile = nil
-            job.checkpoints = nil
-            job.completedChunkIndices = []
-            job.chunkModes = nil
+            if !keepCheckpoints {
+                job.checkpoints = nil
+                job.completedChunkIndices = []
+                job.chunkModes = nil
+            }
             job.encodingMode = .pending
             job.usedPassthrough = nil
             job.deliveryState = .pending
-            job.progress = 0
+            // A rejected finished file no longer represents completed work.
+            if job.progress >= 0.96 { job.progress = 0 }
         }
         guard saveManifest() else {
             markFailed(jobID: id, runToken: runToken, message: L10n.t("export.error.save_manifest"))
             return false
         }
-        cleanupJobDirectory(id)
+        if !keepCheckpoints { cleanupJobDirectory(id) }
         return true
     }
 
@@ -1170,28 +1205,34 @@ final class ExportManager: ObservableObject {
                                  mixedAsset: AVURLAsset?, runToken: UInt64, sessionBox: ActiveExportSessionBox) async -> URL? {
         let jobID = snapshot.id
         let jobDir = directoryForJob(jobID)
-        let directStage = L10n.t(mixedAsset == nil ? "export.stage.direct_passthrough" : "export.mode.mixed")
+        let mixed = mixedAsset != nil
+        let directStage = L10n.t(mixed ? "export.stage.edges" : "export.stage.direct_passthrough")
+        let muxStage = L10n.t("export.stage.mux")
         updateJob(jobID, runToken: runToken) { job in
             job.stageDetail = directStage
             job.encodingMode = .pending
+            if mixedAsset != nil { job.mixedExportRevision = ExportJob.currentMixedRevision }
             // An interrupted long direct export has no partial file. Retry in resumable chunks.
             job.preferCheckpoints = snapshot.chunks.count > 1
         }
         saveManifest()
         #if os(iOS)
-        continuedTask.update(for: runToken, title: snapshot.title, subtitle: directStage, progress: 0)
+        continuedTask.update(for: runToken, title: snapshot.title, subtitle: directStage, progress: snapshot.progress)
         #endif
         do {
             let progress: @Sendable (Double) -> Void = { [weak self] prog in
                 Task { @MainActor [weak self] in
                     guard let self, self.isCurrentRun(jobID: jobID, runToken: runToken) else { return }
                     let mapped = min(0.95, max(0.0, prog * 0.95))
+                    guard let job = self.jobs.first(where: { $0.id == jobID }), job.status == .running,
+                          job.stageDetail == directStage || job.stageDetail == muxStage, mapped >= job.progress else { return }
+                    let stage = mixed && prog >= 0.5 ? muxStage : directStage
                     self.updateJob(jobID, runToken: runToken) { job in
-                        guard job.status == .running, mapped >= job.progress else { return }
+                        job.stageDetail = stage
                         job.progress = mapped
                     }
                     #if os(iOS)
-                    self.continuedTask.update(for: runToken, title: snapshot.title, subtitle: directStage, progress: mapped)
+                    self.continuedTask.update(for: runToken, title: snapshot.title, subtitle: stage, progress: mapped)
                     #endif
                 }
             }
@@ -1237,19 +1278,19 @@ final class ExportManager: ObservableObject {
             }
         }
 
-        let chunkWeight = Self.chunkWeight(count: snapshot.chunks.count)
+        let chunkWeight = Self.chunkWeight(for: snapshot)
+        let completedProgress = Self.computeProgress(chunks: snapshot.chunks, completed: completedSet,
+                                                     activeChunkIndex: nil, activeChunkProgress: 0,
+                                                     chunkWeight: chunkWeight)
+        let prior = jobs.first { $0.id == jobID }?.progress ?? 0
+        let progress = ExportRenderProgress(completed: completedProgress, displayed: prior)
         updateJob(jobID, runToken: runToken) { job in
             job.completedChunkIndices = completedSet.sorted()
             job.chunkModes = modes
             job.checkpoints = checkpoints
             job.encodingMode = .pending
-            job.progress = Self.computeProgress(
-                chunks: job.chunks,
-                completed: completedSet,
-                activeChunkIndex: nil,
-                activeChunkProgress: 0,
-                chunkWeight: chunkWeight
-            )
+            job.stageDetail = nil
+            job.progress = progress.map(completedProgress)
         }
         saveManifest()
 
@@ -1278,7 +1319,8 @@ final class ExportManager: ObservableObject {
                 return nil
             }
 
-            let stageText = L10n.f("export.stage.chunk", completedSet.count + 1, totalChunks)
+            let stageKey = snapshot.forceReencode == true ? "export.stage.reencode_chunk" : "export.stage.chunk"
+            let stageText = L10n.f(stageKey, completedSet.count + 1, totalChunks)
             updateJob(jobID, runToken: runToken) { job in
                 job.stageDetail = stageText
             }
@@ -1299,13 +1341,13 @@ final class ExportManager: ObservableObject {
                 ) { [weak self] chunkProg in
                     Task { @MainActor [weak self] in
                         guard let self, self.isCurrentRun(jobID: jobID, runToken: runToken) else { return }
-                        let mapped = Self.computeProgress(
+                        let mapped = progress.map(Self.computeProgress(
                             chunks: snapshot.chunks,
                             completed: finishedBeforeChunk,
                             activeChunkIndex: chunk.index,
                             activeChunkProgress: chunkProg,
                             chunkWeight: chunkWeight
-                        )
+                        ))
                         self.updateJob(jobID, runToken: runToken) { job in
                             guard job.status == .running, mapped >= job.progress else { return }
                             job.progress = mapped
@@ -1334,7 +1376,7 @@ final class ExportManager: ObservableObject {
                     job.completedChunkIndices = completedSet.sorted()
                     job.chunkModes = modes
                     job.checkpoints = checkpoints
-                    job.progress = doneProgress
+                    job.progress = progress.map(doneProgress)
                     job.updatedAt = Date()
                 }
                 saveManifest()
@@ -1376,7 +1418,7 @@ final class ExportManager: ObservableObject {
                 stageProgressHandler: { [weak self] batchIdx, totalBatches, stitchProg in
                     Task { @MainActor [weak self] in
                         guard let self, self.isCurrentRun(jobID: jobID, runToken: runToken) else { return }
-                        let mapped = chunkWeight + (0.96 - chunkWeight) * min(1.0, max(0.0, stitchProg))
+                        let mapped = progress.map(chunkWeight + (0.96 - chunkWeight) * min(1.0, max(0.0, stitchProg)))
                         let stageText = L10n.f("export.stage.stitch", batchIdx, totalBatches)
                         self.updateJob(jobID, runToken: runToken) { job in
                             guard job.status == .running, mapped >= job.progress else { return }
@@ -1412,7 +1454,8 @@ final class ExportManager: ObservableObject {
     }
 
     private func deliver(_ snapshot: ExportJob, sourceURL: URL, rendered deliveredSourceURL: URL,
-                         mode finalEncodingMode: ExportEncodingMode, runToken: UInt64) async {
+                         mode finalEncodingMode: ExportEncodingMode, clips: [ClipSegment],
+                         timing: ExportSplitTiming?, runToken: UInt64) async {
         let jobID = snapshot.id
         // 阶段 4：交付前再次检查身份与状态，后台执行权限到期或原片变更时禁止替换文件
         if !isCurrentRun(jobID: jobID, runToken: runToken) || cancelledJobIDs.contains(jobID) { return }
@@ -1541,12 +1584,13 @@ final class ExportManager: ObservableObject {
             retriedInterruptions.remove(jobID)
 
             if isToFolder {
-                let exportClips = snapshot.keptClips ?? MediaEngine.reconstructClips(from: snapshot.chunks)
                 MediaEngine.writeSplitPointsJSON(
                     forExportedVideoURL: deliveredURL,
                     sourceFileName: sourceURL.lastPathComponent,
                     title: snapshot.title,
-                    keptClips: exportClips,
+                    keptClips: clips,
+                    timing: timing,
+                    chunks: snapshot.chunks,
                     exportedAt: finishedAt,
                     overwrite: true
                 )
@@ -1697,9 +1741,11 @@ final class ExportManager: ObservableObject {
         return ExportFileStamp(url) == stamp ? url : nil
     }
 
-    // One pass for the chunks, then one per level of the 24-way merge.
-    private static func chunkWeight(count: Int) -> Double {
+    private static func chunkWeight(for job: ExportJob) -> Double {
+        let count = job.chunks.count
         guard count > 1 else { return 0.95 }
+        // Full encoding is much slower than joining copies of the encoded chunks.
+        if job.forceReencode == true { return 0.90 }
         var width = count, passes = 1
         repeat {
             width = (width + MediaEngine.stitchBatchSize - 1) / MediaEngine.stitchBatchSize
@@ -1761,7 +1807,7 @@ final class ExportManager: ObservableObject {
                     decoded[idx].progress = 0.96
                     continue
                 }
-                let weight = Self.chunkWeight(count: decoded[idx].chunks.count)
+                let weight = Self.chunkWeight(for: decoded[idx])
                 decoded[idx].progress = Self.computeProgress(
                     chunks: decoded[idx].chunks,
                     completed: Set(validIndices),

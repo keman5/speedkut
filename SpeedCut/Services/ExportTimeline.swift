@@ -68,6 +68,17 @@ struct ExportTimeline: Sendable {
         let copy: Bool
     }
 
+    /// MP4 can round a re-encoded edge down when writing its track timebase.
+    /// Accept at most one track tick, capped at 1 ms even for coarse timebases.
+    static func encodedEdgeRange(_ available: CMTimeRange, requested: CMTime) -> CMTimeRange? {
+        guard available.isValid, available.start.isNumeric, available.duration.isNumeric,
+              requested.isNumeric, available.duration > .zero, requested > .zero else { return nil }
+        let duration = CMTimeMinimum(available.duration, requested)
+        let tick = CMTime(value: 1, timescale: max(1000, available.duration.timescale))
+        guard requested - duration <= tick else { return nil }
+        return CMTimeRange(start: available.start, duration: duration)
+    }
+
     static func smartParts(source: URL, track: AVAssetTrack, clips: [ClipSegment]) async -> [RenderPart]? {
         guard let segments = try? await track.load(.segments), segments.count == 1,
               let traits = try? await track.load(.mediaCharacteristics), !traits.contains(.containsHDRVideo),
@@ -219,5 +230,84 @@ struct ExportTimeline: Sendable {
             let required = expected.reduce(0.0) { $0 + $1.duration.seconds }
             guard required > 0, missing < required, missing <= tolerance else { throw Self.invalid }
         }
+    }
+}
+
+extension ExportChunk {
+    /// Match every source interval before trusting a project snapshot or a video edit list.
+    static func endIndices(of clips: [ClipSegment], in ordered: [ExportChunk]) -> [Int]? {
+        var result = [Int]()
+        var index = 0
+        let epsilon = 0.000001
+        for clip in clips {
+            var cursor = clip.srcStart
+            let first = index
+            while index < ordered.count && cursor < clip.srcEnd - epsilon {
+                let chunk = ordered[index]
+                guard abs(chunk.srcStart - cursor) < epsilon, chunk.srcEnd > cursor else { return nil }
+                cursor = chunk.srcEnd
+                index += 1
+            }
+            guard index > first, abs(cursor - clip.srcEnd) < epsilon else { return nil }
+            result.append(index - 1)
+        }
+        return index == ordered.count ? result : nil
+    }
+}
+
+/// The movie's presentation timeline can drift from the requested source ranges
+/// as independently encoded chunks are rounded to frame boundaries.
+struct ExportSplitTiming {
+    let duration: Double
+    let editEnds: [Double]
+
+    static func read(_ url: URL) async -> Self? {
+        let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+        guard let track = try? await asset.loadTracks(withMediaType: .video).first,
+              let range = try? await track.load(.timeRange),
+              range.start == .zero, range.duration.seconds.isFinite, range.duration.seconds > 0 else { return nil }
+        let edits = (try? await track.load(.segments)) ?? []
+        return Self(duration: range.end.seconds,
+                    editEnds: edits.filter { !$0.isEmpty }.map { $0.timeMapping.target.end.seconds })
+    }
+
+    func boundaries(clips: [ClipSegment], chunks: [ExportChunk]) -> [Double]? {
+        let lengths = clips.map { $0.srcEnd - $0.srcStart }
+        let total = lengths.reduce(0, +)
+        guard !clips.isEmpty, lengths.allSatisfy({ $0 > 0 }),
+              abs(duration - total) <= min(0.5, total * 0.1) else { return nil }
+
+        // Only accept an ordered match of the whole plan. An arbitrary nearby
+        // edit may be a codec checkpoint rather than a user cut.
+        func matches(_ expected: [Double]) -> Bool {
+            guard editEnds.count == expected.count, let end = editEnds.last,
+                  abs(end - duration) < 0.001 else { return false }
+            var previous = 0.0
+            for (index, edge) in editEnds.enumerated() {
+                let length = edge - previous
+                guard length > 0, abs(length - expected[index]) <= min(0.05, expected[index] * 0.25)
+                else { return false }
+                previous = edge
+            }
+            return true
+        }
+
+        if matches(lengths) { return editEnds }
+        let ordered = chunks.sorted { $0.index < $1.index }
+        if matches(ordered.map { $0.srcEnd - $0.srcStart }),
+           let indices = ExportChunk.endIndices(of: clips, in: ordered) {
+            return indices.map { editEnds[$0] }
+        }
+
+        // A flattened re-encode has no internal edit map. Keep the planned
+        // cuts and only use the measured end if the last clip still exists.
+        var cursor = 0.0
+        var ends = lengths.dropLast().map { length in
+            cursor += length
+            return cursor
+        }
+        guard duration > cursor else { return nil }
+        ends.append(duration)
+        return ends
     }
 }

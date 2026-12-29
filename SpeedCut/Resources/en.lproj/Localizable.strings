@@ -273,7 +273,10 @@
 "export.mode.mixed" = "Mixed";
 "export.tasks.elapsed" = "%@";
 "export.status.needs_reauth" = "Needs Re-link";
+"export.stage.edges" = "Processing cut points…";
+"export.stage.mux" = "Packaging video and audio…";
 "export.stage.direct_passthrough" = "Lossless export…";
+"export.stage.reencode_chunk" = "Re-encoding chunk %d / %d";
 "export.stage.chunk" = "Exporting chunk %d / %d";
 "export.stage.stitch" = "Stitching batch %d / %d";
 "export.stage.verifying" = "Verifying output…";

@@ -616,3 +616,61 @@ bool SCExtractWaveform(const char *path, double duration, int bins, float *outBi
     return extractAudio(outBins, bins, path, NULL, (int64_t)ceil(duration * 48000),
                         NULL, NULL, shouldCancel, ctx);
 }
+
+// Keep edit list handling enabled. Accept only continuous decode-order media.
+struct SCPacketReader {
+    AVFormatContext *file;
+    AVPacket *packet;
+    int index;
+    int64_t next;
+};
+
+void SCFreePackets(SCPacketReader *r) {
+    if (!r) return;
+    av_packet_free(&r->packet);
+    avformat_close_input(&r->file);
+    av_free(r);
+}
+
+SCPacketReader *SCOpenPackets(const char *path, bool audio) {
+    SCPacketReader *r = av_mallocz(sizeof(*r));
+    if (!r) return NULL;
+    const AVInputFormat *mov = av_find_input_format("mov");
+    if (!mov || avformat_open_input(&r->file, path, mov, NULL) < 0 ||
+        !(r->packet = av_packet_alloc())) goto fail;
+    r->index = -1;
+    for (unsigned i = 0; i < r->file->nb_streams; i++) {
+        AVStream *stream = r->file->streams[i];
+        if (stream->codecpar->codec_type != (audio ? AVMEDIA_TYPE_AUDIO : AVMEDIA_TYPE_VIDEO)) {
+            stream->discard = AVDISCARD_ALL;
+            continue;
+        }
+        if (r->index >= 0 || stream->codecpar->codec_id != (audio ? AV_CODEC_ID_AAC : AV_CODEC_ID_H264) ||
+            stream->time_base.num != 1 || stream->time_base.den <= 0 || stream->codecpar->video_delay ||
+            (stream->disposition & AV_DISPOSITION_ATTACHED_PIC)) goto fail;
+        r->index = i;
+    }
+    if (r->index >= 0) return r;
+fail:
+    SCFreePackets(r);
+    return NULL;
+}
+
+int SCReadPacket(SCPacketReader *r, SCMediaPacket *out) {
+    AVPacket *p = r->packet;
+    for (;;) {
+        av_packet_unref(p);
+        int result = av_read_frame(r->file, p);
+        if (result == AVERROR_EOF) return 0;
+        if (result < 0) return -1;
+        if (p->stream_index == r->index) break;
+    }
+    if (p->pts != p->dts || p->dts != r->next || p->duration <= 0 ||
+        p->duration > INT64_MAX - r->next || p->size <= 0 || !p->data ||
+        (p->flags & (AV_PKT_FLAG_CORRUPT | AV_PKT_FLAG_DISCARD)) ||
+        av_packet_get_side_data(p, AV_PKT_DATA_NEW_EXTRADATA, NULL)) return -1;
+    r->next += p->duration;
+    *out = (SCMediaPacket){p->data, p->size, p->dts, p->duration,
+        r->file->streams[r->index]->time_base.den, (p->flags & AV_PKT_FLAG_KEY) != 0};
+    return 1;
+}

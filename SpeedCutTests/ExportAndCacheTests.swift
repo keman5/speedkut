@@ -863,6 +863,13 @@ extension ExportAndCacheTests {
         XCTAssertEqual(result.encodingMode, .passthrough)
         XCTAssertNil(result.chunkModes, "The direct path must not write separate chunks")
         XCTAssertEqual(result.outputFileName, source.lastPathComponent)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let sidecar = try Data(contentsOf: MediaEngine.splitPointsURL(for: source))
+        let doc = try decoder.decode(ExportSplitPointsDocument.self, from: sidecar)
+        XCTAssertEqual(doc.segmentCount, clips.count)
+        XCTAssertEqual(doc.splitPoints, doc.segments.dropLast().map(\.end))
+        XCTAssertEqual(doc.totalDuration, 705.12, accuracy: 0.001)
         XCTAssertEqual(store.trashedProjects.first?.id, project.id)
         XCTAssertEqual(try Data(contentsOf: store.trashedVideoURL(for: project)), original)
         XCTAssertTrue(try isExcludedFromBackup(store.trashedVideoURL(for: project)))
@@ -1544,5 +1551,163 @@ extension ExportAndCacheTests {
         XCTAssertEqual(result.encodingMode, .reencode)
         XCTAssertEqual(result.chunkModes, [0: .reencode, 1: .reencode])
         XCTAssertEqual(try Data(contentsOf: source), bytes)
+    }
+}
+
+extension ExportAndCacheTests {
+    func testLegacySplitRecoveryDistinguishesCheckpointsAndAdjacentCuts() {
+        for size in [12.0, 30.0, 90.0] {
+            let chunks = [
+                ExportChunk(index: 0, srcStart: 0, srcEnd: size),
+                ExportChunk(index: 1, srcStart: size, srcEnd: size + 3),
+                ExportChunk(index: 2, srcStart: size + 3, srcEnd: size + 5),
+                ExportChunk(index: 3, srcStart: size + 5.01, srcEnd: size + 8)
+            ]
+            let clips = MediaEngine.reconstructClips(from: chunks.reversed(), expectedCount: 3)
+            XCTAssertEqual(clips.map(\.srcEnd), [size + 3, size + 5, size + 8])
+            XCTAssertEqual(clips.last?.srcStart, size + 5.01)
+            XCTAssertEqual(MediaEngine.reconstructClips(from: chunks, expectedCount: 4).count, 4)
+        }
+    }
+
+    func testLegacySplitRecoveryRequiresExactProjectCoverage() {
+        let chunks = (0..<3).map { ExportChunk(index: $0, srcStart: Double($0 * 12), srcEnd: Double($0 * 12 + 12)) }
+        let original = [
+            ClipSegment(id: "1", srcStart: 0, srcEnd: 12, markedDelete: false, tag: "A"),
+            ClipSegment(id: "2", srcStart: 12, srcEnd: 36, markedDelete: false, tag: "B")
+        ]
+        XCTAssertEqual(MediaEngine.reconstructClips(from: chunks, expectedCount: 2, originalClips: original), original)
+        var unrelated = original
+        unrelated[0].srcStart = 1
+        let ambiguous = MediaEngine.reconstructClips(from: chunks, expectedCount: 2, originalClips: unrelated)
+        XCTAssertEqual(ambiguous.map(\.srcStart), [0])
+        XCTAssertEqual(ambiguous.map(\.srcEnd), [36])
+    }
+
+    func testSplitJSONUsesMeasuredChunkEndsAndPreservesSourceTimes() throws {
+        let chunks = [ExportChunk(index: 0, srcStart: 2, srcEnd: 14),
+                      ExportChunk(index: 1, srcStart: 14, srcEnd: 17),
+                      ExportChunk(index: 2, srcStart: 17, srcEnd: 19)]
+        let clips = MediaEngine.reconstructClips(from: chunks, expectedCount: 2)
+        let timing = ExportSplitTiming(duration: 17.0736, editEnds: [12.033, 15.0614, 17.0736])
+        let video = tempDir.appendingPathComponent("output.mp4")
+        let url = try XCTUnwrap(MediaEngine.writeSplitPointsJSON(
+            forExportedVideoURL: video, sourceFileName: "source.mp4", title: "test",
+            keptClips: clips, timing: timing, chunks: chunks))
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let doc = try decoder.decode(ExportSplitPointsDocument.self, from: Data(contentsOf: url))
+        XCTAssertEqual(doc.splitPoints, [15.061])
+        XCTAssertEqual(doc.segments.map(\.sourceEnd), [17, 19])
+        XCTAssertEqual(doc.segments[1].start, doc.segments[0].end)
+        XCTAssertEqual(doc.segments[1].duration, 2.013)
+        XCTAssertEqual(doc.totalDuration, 17.074)
+        let flat = ExportSplitTiming(duration: 17.01, editEnds: [17.01])
+        XCTAssertEqual(flat.boundaries(clips: clips, chunks: chunks), [15, 17.01])
+        let stale = ExportSplitTiming(duration: 18, editEnds: [15, 18])
+        XCTAssertNil(stale.boundaries(clips: clips, chunks: chunks))
+    }
+}
+
+extension ExportAndCacheTests {
+    func testMixedEdgeAllowsOnlyTimebaseRounding() throws {
+        let requested = CMTime(value: 29056, timescale: 76800)
+        let actual = CMTime(value: 5811, timescale: 15360)
+        let start = CMTime(value: 3, timescale: 15360)
+        let range = CMTimeRange(start: start, duration: actual)
+        XCTAssertEqual(ExportTimeline.encodedEdgeRange(range, requested: requested), range)
+        let shorter = CMTimeRange(start: start, duration: CMTime(value: 5810, timescale: 15360))
+        XCTAssertNil(ExportTimeline.encodedEdgeRange(shorter, requested: requested))
+        let coarse = CMTimeRange(start: .zero, duration: CMTime(value: 21, timescale: 60))
+        XCTAssertNil(ExportTimeline.encodedEdgeRange(coarse, requested: requested))
+        XCTAssertNil(ExportTimeline.encodedEdgeRange(.invalid, requested: requested))
+        XCTAssertNil(ExportTimeline.encodedEdgeRange(range, requested: .zero))
+        let shorterCut = CMTime(value: 1, timescale: 4)
+        XCTAssertEqual(ExportTimeline.encodedEdgeRange(range, requested: shorterCut),
+                       CMTimeRange(start: start, duration: shorterCut))
+    }
+
+    func testCheckpointProgressAfterMixedFallback() {
+        let progress = ExportRenderProgress(completed: 0.02, displayed: 0.38)
+        XCTAssertEqual(progress.map(0.02), 0.38)
+        XCTAssertGreaterThan(progress.map(0.03), 0.38)
+        XCTAssertEqual(progress.map(0.96), 0.96, accuracy: 0.000001)
+        XCTAssertEqual(ExportRenderProgress(completed: 0.2, displayed: 0).map(0.21), 0.21)
+    }
+
+    @MainActor
+    func testLegacyReencodeRetriesMixedOnceWithoutDiscardingCheckpoint() async throws {
+        let (store, project, url) = try await reviewSource(video: 30, audio: 30)
+        let clips = [reviewClip(0.37, 12.5), reviewClip(15.25, 29.74)]
+        let (first, initial) = try reviewEnqueue(store, project, url, clips: clips, replace: false)
+        first.pauseJob(initial.id)
+        var job = initial
+        job.status = .running
+        job.forceReencode = true
+        job.preferCheckpoints = true
+        job.completedChunkIndices = [0]
+        let dir = tempDir.appendingPathComponent("jobs").appendingPathComponent(job.id.uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let part = try await MediaEngine.exportSingleChunk(
+            sourceURL: url, chunk: job.chunks[0], outputURL: dir.appendingPathComponent("chunk_0.mp4"),
+            sessionBox: ActiveExportSessionBox(), forceReencode: true, progressHandler: { _ in })
+        job.checkpoints = [0: try XCTUnwrap(ExportCheckpoint(job.chunks[0], at: part.outputURL))]
+        job.chunkModes = [0: .reencode]
+        let manager = try reopenQueue(with: job)
+        let loaded = try XCTUnwrap(manager.jobs.first)
+        XCTAssertEqual(loaded.completedChunkIndices, [0])
+        XCTAssertTrue(loaded.shouldRetryMixedExport)
+        job.mixedExportRevision = ExportJob.currentMixedRevision
+        XCTAssertFalse(job.shouldRetryMixedExport)
+        manager.attachStore(store)
+        let result = try await waitForExport(manager)
+        XCTAssertEqual(result.id, job.id)
+        XCTAssertEqual(result.status, .completed, result.errorMessage ?? "")
+        XCTAssertEqual(result.encodingMode, .mixed)
+        XCTAssertEqual(result.mixedExportRevision, ExportJob.currentMixedRevision)
+        XCTAssertNotEqual(result.forceReencode, true)
+        XCTAssertEqual(result.chunkModes, [0: .reencode])
+    }
+}
+
+extension ExportAndCacheTests {
+    func testPacketMoviePreservesCutsAndAudioEdits() async throws {
+        let input = tempDir.appendingPathComponent("untrimmed.mp4")
+        let source = tempDir.appendingPathComponent("ordered.mp4")
+        try runFFmpeg([
+            "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=60:duration=13",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=13",
+            "-c:v", "libx264", "-bf", "0", "-g", "120", "-c:a", "aac", "-use_editlist", "0", input.path
+        ])
+        // Write an explicit zero-origin edit on each track. AVFoundation
+        // synthesizes a nonzero AAC priming offset on files without edits.
+        try runFFmpeg(["-i", input.path, "-c", "copy", "-use_editlist", "1", source.path])
+        let asset = AVURLAsset(url: source)
+        let video = try await asset.loadTracks(withMediaType: .video)
+        let track = try XCTUnwrap(video.first)
+        let clips = [(0.0, 4.95), (6.37, 12.48)].map {
+            ClipSegment(id: ClipSegment.newID(), srcStart: $0.0, srcEnd: $0.1, markedDelete: false, tag: "")
+        }
+        let plan = await ExportTimeline.smartParts(source: source, track: track, clips: clips)
+        let parts = try XCTUnwrap(plan)
+        let work = tempDir.appendingPathComponent("edges")
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        let output = try await PacketMovie.write(source: source, asset: asset, video: track, parts: parts,
+                                                 clips: clips, work: work, session: ActiveExportSessionBox(),
+                                                 progress: { _ in })
+        let timeline = try await ExportTimeline.native(asset: asset, clips: clips)
+        try await timeline.validate(output)
+        try await timeline.validatePictures(output, comparing: asset, clips: clips)
+        let result = AVURLAsset(url: output)
+        let audio = try await result.loadTracks(withMediaType: .audio)
+        let edits = try await XCTUnwrap(audio.first).load(.segments)
+        XCTAssertEqual(edits.count, 2)
+        XCTAssertFalse(edits.contains(where: \.isEmpty))
+        XCTAssertEqual(edits.first?.timeMapping.target.end.seconds ?? 0, 4.95, accuracy: 0.001)
+        XCTAssertEqual(edits.last?.timeMapping.target.start.seconds ?? 0, 4.95, accuracy: 0.001)
+        let duration = try await result.load(.duration)
+        XCTAssertEqual(duration.seconds, 11.06, accuracy: 0.001)
+        try runFFmpeg(["-xerror", "-i", output.path, "-map", "0:v", "-map", "0:a",
+                       "-fps_mode", "passthrough", "-enc_time_base:v", "demux", "-f", "null", "-"])
     }
 }

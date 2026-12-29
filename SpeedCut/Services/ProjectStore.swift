@@ -621,18 +621,7 @@ final class ProjectStore: ObservableObject {
         }
 
         // 优先 1：匹配 ExportManager 中已完成的导出任务（导出并删原文件场景下可保留最精确分割点）
-        if let jobInfo = ExportManager.shared.completedExportClips(
-            forOutputFileName: project.videoFileName,
-            inFolderPath: folderURL.path
-        ) {
-            MediaEngine.writeSplitPointsJSON(
-                forExportedVideoURL: videoFile,
-                sourceFileName: jobInfo.sourceFileName,
-                title: project.title,
-                keptClips: jobInfo.clips,
-                exportedAt: jobInfo.exportedAt,
-                overwrite: overwrite
-            )
+        if !overwrite && ExportManager.shared.backfillExportJSON(at: videoFile, title: project.title) {
             return
         }
 

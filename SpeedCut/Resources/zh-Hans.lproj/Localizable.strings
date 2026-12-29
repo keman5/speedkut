@@ -273,7 +273,10 @@
 "export.mode.mixed" = "混合编码";
 "export.tasks.elapsed" = "耗时 %@";
 "export.status.needs_reauth" = "需重新关联";
+"export.stage.edges" = "正在处理切点…";
+"export.stage.mux" = "正在封装音视频…";
 "export.stage.direct_passthrough" = "无损直出中…";
+"export.stage.reencode_chunk" = "正在重编码分片 %d / %d";
 "export.stage.chunk" = "正在导出分片 %d / %d";
 "export.stage.stitch" = "正在拼接 第 %d / %d 批";
 "export.stage.verifying" = "正在校验成品…";

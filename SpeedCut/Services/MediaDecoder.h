@@ -63,5 +63,17 @@ bool SCExtractPCMIntoMappedBuffer(
     bool (*shouldCancel)(void *ctx),
     void *ctx
 );
+typedef struct SCPacketReader SCPacketReader;
+typedef struct {
+    uint8_t *bytes; // Borrowed until the next read or close.
+    int size;
+    int64_t start, duration;
+    int timescale;
+    bool sync;
+} SCMediaPacket;
+SCPacketReader *SCOpenPackets(const char *path, bool audio);
+void SCFreePackets(SCPacketReader *reader);
+// Returns 1 for a packet, 0 at EOF, -1 on failure or unsupported timing.
+int SCReadPacket(SCPacketReader *reader, SCMediaPacket *packet);
 #endif
 

@@ -1058,8 +1058,14 @@ actor MediaEngine {
             defer { try? FileManager.default.removeItem(at: output) }
             try await DecodedExport.write(source: sourceURL, clips: keptClips, output: output,
                                           session: ActiveExportSessionBox(), progress: progressHandler)
-            return try await Self.deliverExportedFile(stitchedURL: output, baseFileName: baseFileName,
-                                                       destination: destination, beforeWriteToFolder: beforeWriteToFolder)
+            let delivered = try await Self.deliverExportedFile(stitchedURL: output, baseFileName: baseFileName,
+                                                               destination: destination, beforeWriteToFolder: beforeWriteToFolder)
+            if case .originalFolder = destination {
+                Self.writeSplitPointsJSON(forExportedVideoURL: delivered, sourceFileName: sourceURL.lastPathComponent,
+                                          title: baseFileName, keptClips: keptClips,
+                                          timing: await ExportSplitTiming.read(delivered))
+            }
+            return delivered
         }
         // Composition tracks do not retain their source asset's resource loader.
         defer { withExtendedLifetime(asset) {} }
@@ -1145,7 +1151,8 @@ actor MediaEngine {
                         forExportedVideoURL: destURL,
                         sourceFileName: sourceURL.lastPathComponent,
                         title: baseFileName,
-                        keptClips: keptClips
+                        keptClips: keptClips,
+                        timing: await ExportSplitTiming.read(destURL)
                     )
                     return destURL
                 } catch {
@@ -1349,6 +1356,17 @@ actor MediaEngine {
         let work = outputDir.appendingPathComponent("edges-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: work) }
+        if codec == .h264, clips.reduce(0.0, { $0 + $1.duration }) > 90 {
+            do {
+                return try await PacketMovie.write(source: sourceURL, asset: asset, video: track, parts: parts,
+                                                   clips: clips, work: work, session: sessionBox, progress: progressHandler)
+            } catch {
+                if sessionBox.isCancelled || Task.isCancelled || isMediaInterruptionError(error) {
+                    throw MediaEngineError.exportCancelled
+                }
+                // Reordered frames, complex edit lists and non-AAC audio need the composition path.
+            }
+        }
         let edgeCount = parts.filter { !$0.copy }.count
         var completed = 0
         var cursor = CMTime.zero
@@ -1369,8 +1387,14 @@ actor MediaEngine {
                 guard let encoded = try await piece.loadTracks(withMediaType: .video).first,
                       try await encoded.load(.naturalSize) == size,
                       try await encoded.load(.formatDescriptions).first?.mediaSubType == codec,
-                      try await encoded.load(.timeRange).duration >= range.duration else { return nil }
-                try video.insertTimeRange(CMTimeRange(start: .zero, duration: range.duration), of: encoded, at: cursor)
+                      let available = ExportTimeline.encodedEdgeRange(try await encoded.load(.timeRange),
+                                                                     requested: range.duration) else { return nil }
+                try video.insertTimeRange(available, of: encoded, at: cursor)
+                if available.duration < range.duration {
+                    // Restore only the rounding loss. Keep the next cut and audio on the original clock.
+                    video.scaleTimeRange(CMTimeRange(start: cursor, duration: available.duration),
+                                         toDuration: range.duration)
+                }
                 completed += 1
             }
             cursor = cursor + range.duration
@@ -2078,27 +2102,39 @@ actor MediaEngine {
         videoURL.deletingPathExtension().appendingPathExtension("json")
     }
 
-    /// 从历史分片列表还原保留片段（合并仅因 12s 编码分片产生的连续边界，保留真实删段分割点）
-    nonisolated static func reconstructClips(from chunks: [ExportChunk]) -> [ClipSegment] {
-        guard !chunks.isEmpty else { return [] }
-        let sorted = chunks.sorted { $0.index < $1.index }
-        var merged: [(Double, Double)] = []
-        for chunk in sorted {
-            if let last = merged.last, abs(last.1 - chunk.srcStart) < 0.02 {
-                merged[merged.count - 1].1 = max(last.1, chunk.srcEnd)
-            } else {
-                merged.append((chunk.srcStart, chunk.srcEnd))
+    /// Old manifests only stored codec chunks. A short final chunk followed
+    /// by continuous source time can still be a deliberate user split.
+    nonisolated static func reconstructClips(from chunks: [ExportChunk], expectedCount: Int,
+                                            originalClips: [ClipSegment] = []) -> [ClipSegment] {
+        let ordered = chunks.sorted { $0.index < $1.index }
+        let epsilon = 0.000001
+        let original = originalClips.filter { !$0.markedDelete }
+        if original.count == expectedCount, !original.isEmpty,
+           ExportChunk.endIndices(of: original, in: ordered) != nil {
+            return original
+        }
+
+        func group(checkpoint: Double?) -> [ClipSegment] {
+            var result = [ClipSegment]()
+            for (index, chunk) in ordered.enumerated() {
+                if index > 0, expectedCount != ordered.count,
+                   abs(ordered[index - 1].srcEnd - chunk.srcStart) < epsilon,
+                   checkpoint.map({ abs(ordered[index - 1].duration - $0) < epsilon }) ?? true {
+                    result[result.count - 1].srcEnd = chunk.srcEnd
+                } else {
+                    result.append(ClipSegment(id: ClipSegment.newID(), srcStart: chunk.srcStart,
+                                              srcEnd: chunk.srcEnd, markedDelete: false, tag: ""))
+                }
             }
+            return result
         }
-        return merged.map { start, end in
-            ClipSegment(
-                id: ClipSegment.newID(),
-                srcStart: start,
-                srcEnd: max(start + 0.05, end),
-                markedDelete: false,
-                tag: ""
-            )
-        }
+
+        let spans = group(checkpoint: nil)
+        guard spans.count < expectedCount else { return spans }
+        let candidates = [12.0, 30.0, 90.0].map { group(checkpoint: $0) }
+            .filter { $0.count == expectedCount }
+        // Do not invent a cut if multiple historical checkpoint sizes fit.
+        return candidates.count == 1 ? candidates[0] : spans
     }
 
     /// 在导出视频同路径生成同名分割点 `.json` 文件
@@ -2108,6 +2144,8 @@ actor MediaEngine {
         sourceFileName: String,
         title: String,
         keptClips: [ClipSegment],
+        timing: ExportSplitTiming? = nil,
+        chunks: [ExportChunk] = [],
         exportedAt: Date = Date(),
         overwrite: Bool = true
     ) -> URL? {
@@ -2121,22 +2159,23 @@ actor MediaEngine {
             (value * 1000.0).rounded() / 1000.0
         }
 
+        let measured = timing?.boundaries(clips: keptClips, chunks: chunks)
         var cursor = 0.0
         var segments: [ExportSplitPointsSegment] = []
         var splitPoints: [Double] = []
 
         for (idx, clip) in keptClips.enumerated() {
-            let dur = max(0.05, clip.srcEnd - clip.srcStart)
             let segStart = round3(cursor)
-            cursor += dur
+            cursor = measured?[idx] ?? (cursor + (clip.srcEnd - clip.srcStart))
             let segEnd = round3(cursor)
+            guard segEnd > segStart else { return nil }
 
             segments.append(
                 ExportSplitPointsSegment(
                     index: idx,
                     start: segStart,
                     end: segEnd,
-                    duration: round3(dur),
+                    duration: round3(segEnd - segStart),
                     sourceStart: round3(clip.srcStart),
                     sourceEnd: round3(clip.srcEnd),
                     tag: clip.tag.isEmpty ? nil : clip.tag

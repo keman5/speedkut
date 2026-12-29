@@ -124,12 +124,15 @@ final class EditorViewModel: ObservableObject {
             syncActiveClipState()
             requestVisibleWaveform(force: true)
             if !isTrimmingBoundary {
+                if !selectedDeleteIDs.isEmpty { selectedDeleteIDs = [] }
                 schedulePersist()
                 schedulePreExport()
             }
         }
     }
-    private var isTrimmingBoundary: Bool = false
+    @Published private var isTrimmingBoundary = false
+    // A single selection can span several discontinuous source intervals.
+    @Published private(set) var selectedDeleteIDs: Set<String> = []
 
     // UI 反馈与弹窗状态
     @Published private(set) var markRangeAnchor: Double?
@@ -623,8 +626,12 @@ final class EditorViewModel: ObservableObject {
 
     // MARK: - 历史记录
 
+    private var historySnapshot: HistorySnapshot {
+        HistorySnapshot(clips: clips, currentTime: currentTime, selectedDeleteIDs: selectedDeleteIDs)
+    }
+
     private func pushHistory() {
-        undoStack.append(HistorySnapshot(clips: clips, currentTime: currentTime))
+        undoStack.append(historySnapshot)
         if undoStack.count > 40 { undoStack.removeFirst() }
         redoStack.removeAll()
     }
@@ -634,8 +641,9 @@ final class EditorViewModel: ObservableObject {
         pause()
         cancelInertia()
         markRangeAnchor = nil
-        redoStack.append(HistorySnapshot(clips: clips, currentTime: currentTime))
+        redoStack.append(historySnapshot)
         clips = snap.clips
+        selectedDeleteIDs = snap.selectedDeleteIDs
         currentTime = min(snap.currentTime, totalDuration)
         seekExactNow()
         haptics.light()
@@ -647,8 +655,9 @@ final class EditorViewModel: ObservableObject {
         pause()
         cancelInertia()
         markRangeAnchor = nil
-        undoStack.append(HistorySnapshot(clips: clips, currentTime: currentTime))
+        undoStack.append(historySnapshot)
         clips = snap.clips
+        selectedDeleteIDs = snap.selectedDeleteIDs
         currentTime = min(snap.currentTime, totalDuration)
         seekExactNow()
         haptics.light()
@@ -1262,6 +1271,7 @@ final class EditorViewModel: ObservableObject {
             }
             applyMarkDeleteRange(startTl: startTl, endTl: endTl)
         } else {
+            selectedDeleteIDs = []
             markRangeAnchor = currentTime
             haptics.medium()
             toast(L10n.f("toast.range.started", ClipFlowTheme.fmtShort(currentTime)))
@@ -1276,8 +1286,8 @@ final class EditorViewModel: ObservableObject {
     }
 
     private func applyMarkDeleteRange(startTl: Double, endTl: Double) {
-        let minSliver = 0.15
         var splitClips: [ClipSegment] = []
+        var selected = Set<String>()
         var acc = 0.0
 
         for clip in clips {
@@ -1294,8 +1304,12 @@ final class EditorViewModel: ObservableObject {
             let leftDur = max(cStart, startTl) - cStart
             let rightDur = cEnd - min(cEnd, endTl)
 
-            let midStart = leftDur < minSliver ? clip.srcStart : clip.srcStart + leftDur
-            let midEnd = rightDur < minSliver ? clip.srcEnd : clip.srcEnd - rightDur
+            guard ![leftDur, rightDur].contains(where: { $0 > 0.000001 && $0 < 0.1 - 0.000001 }) else {
+                toast(L10n.t("toast.delete.short_remainder"))
+                return
+            }
+            let midStart = leftDur < 0.000001 ? clip.srcStart : clip.srcStart + leftDur
+            let midEnd = rightDur < 0.000001 ? clip.srcEnd : clip.srcEnd - rightDur
             guard midEnd - midStart >= 0.1 else {
                 splitClips.append(clip)
                 continue
@@ -1311,13 +1325,17 @@ final class EditorViewModel: ObservableObject {
                 ))
             }
 
-            splitClips.append(ClipSegment(
-                id: ClipSegment.newID(),
-                srcStart: midStart,
-                srcEnd: midEnd,
-                markedDelete: true,
-                tag: ""
-            ))
+            // Merge only within this selection. Older adjacent marks must
+            // survive deletion, as must gaps from previous ripple edits.
+            if let last = splitClips.last, selected.contains(last.id),
+               abs(last.srcEnd - midStart) < 0.000001 {
+                splitClips[splitClips.count - 1].srcEnd = midEnd
+            } else {
+                let id = ClipSegment.newID()
+                selected.insert(id)
+                splitClips.append(ClipSegment(id: id, srcStart: midStart, srcEnd: midEnd,
+                                              markedDelete: true, tag: ""))
+            }
 
             if midEnd < clip.srcEnd {
                 splitClips.append(ClipSegment(
@@ -1330,22 +1348,10 @@ final class EditorViewModel: ObservableObject {
             }
         }
 
-        // 合并相邻连续的「已标记删除」片段
-        var merged: [ClipSegment] = []
-        for seg in splitClips {
-            if var last = merged.last,
-               last.markedDelete && seg.markedDelete && abs(last.srcEnd - seg.srcStart) < 0.05 {
-                last.srcEnd = seg.srcEnd
-                last.tag = ""
-                merged[merged.count - 1] = last
-            } else {
-                merged.append(seg)
-            }
-        }
-
-        guard !merged.isEmpty else { return }
+        guard !selected.isEmpty else { return }
         pushHistory()
-        clips = merged
+        clips = splitClips
+        selectedDeleteIDs = selected
         currentTime = min(currentTime, totalDuration)
         cutFlashToken += 1
         haptics.notifySuccess()
@@ -1381,6 +1387,7 @@ final class EditorViewModel: ObservableObject {
         )
 
         clips.replaceSubrange(res.index...res.index, with: [leftClip, rightClip])
+        if let markSide { selectedDeleteIDs = [markSide == .left ? leftClip.id : rightClip.id] }
         currentTime = timelineStart(forClipAt: res.index + 1)
         cutFlashToken += 1
         haptics.medium()
@@ -1441,6 +1448,7 @@ final class EditorViewModel: ObservableObject {
         guard index >= 0 && index < clips.count else { return }
         pushHistory()
         clips[index].markedDelete.toggle()
+        if clips[index].markedDelete { selectedDeleteIDs = [clips[index].id] }
         syncActiveClipState()
         haptics.light()
         let msgKey = clips[index].markedDelete ? "toast.clip.marked" : "toast.clip.unmarked"
@@ -1515,6 +1523,7 @@ final class EditorViewModel: ObservableObject {
 
         guard let idx = targetIdx, idx >= 0, idx < clips.count else { return }
         clips[idx].markedDelete.toggle()
+        if clips[idx].markedDelete { selectedDeleteIDs = [clips[idx].id] }
         syncActiveClipState()
         if didSplit {
             cutFlashToken += 1
@@ -1648,13 +1657,18 @@ final class EditorViewModel: ObservableObject {
     }
 
     var canDeleteImmediately: Bool {
-        !isExporting && !isTrimmingBoundary && (isMarkingRange || clips.count > 1)
+        !isExporting && !isTrimmingBoundary &&
+            (isMarkingRange || (!selectedDeleteIDs.isEmpty && selectedDeleteIDs.count < clips.count))
     }
 
     func deleteImmediately() {
-        guard !isExporting, !isTrimmingBoundary else { return }
+        guard canDeleteImmediately else { return }
         guard let anchor = markRangeAnchor else {
-            if let clip = currentResolution?.clip { deleteClip(id: clip.id) }
+            let indices = IndexSet(clips.indices.filter {
+                clips[$0].markedDelete && selectedDeleteIDs.contains(clips[$0].id)
+            })
+            guard indices.count == selectedDeleteIDs.count else { return }
+            removeClips(at: indices)
             return
         }
 
@@ -1749,6 +1763,7 @@ final class EditorViewModel: ObservableObject {
 
     func jumpToClip(at index: Int) {
         guard index >= 0 && index < clips.count else { return }
+        selectedDeleteIDs = clips[index].markedDelete ? [clips[index].id] : []
         let start = timelineStart(forClipAt: index)
         let dur = clips[index].duration
         currentTime = start + min(0.2, dur / 2)

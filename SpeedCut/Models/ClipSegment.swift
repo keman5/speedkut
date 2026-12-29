@@ -29,4 +29,5 @@ struct TimelineResolution {
 struct HistorySnapshot: Codable {
     let clips: [ClipSegment]
     let currentTime: Double
+    let selectedDeleteIDs: Set<String>
 }
