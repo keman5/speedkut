@@ -145,7 +145,7 @@ final class ExportAndCacheTests: XCTestCase {
 
     @MainActor
     func testProjectStoreUsesLibraryCachesExcludedFromBackup() {
-        let store = ProjectStore()
+        let store = makeIsolatedStore()
         XCTAssertTrue(store.cacheDir.path.contains("/Caches/"), "cacheDir must live in Library/Caches, got \(store.cacheDir.path)")
         let vals = try? store.cacheDir.resourceValues(forKeys: [.isExcludedFromBackupKey])
         XCTAssertEqual(vals?.isExcludedFromBackup, true, "cacheDir must be excluded from backup")
@@ -863,6 +863,8 @@ extension ExportAndCacheTests {
         XCTAssertEqual(result.outputFileName, source.lastPathComponent)
         XCTAssertEqual(store.trashedProjects.first?.id, project.id)
         XCTAssertEqual(try Data(contentsOf: store.trashedVideoURL(for: project)), original)
+        XCTAssertTrue(try isExcludedFromBackup(store.trashedVideoURL(for: project)))
+        XCTAssertFalse(try isExcludedFromBackup(source))
         try await MediaEngine.validateExportedVideo(at: source, expectedDuration: 705.12, expectVideo: true, expectAudio: true)
     }
 
@@ -1114,6 +1116,7 @@ extension ExportAndCacheTests {
         let pending = await store.backupOriginalToTrash(sourceURL: url, projectID: project.id)
         let backup = try XCTUnwrap(pending)
         XCTAssertEqual(try Data(contentsOf: backup), before)
+        XCTAssertFalse(try isExcludedFromBackup(url))
         let next = makeIsolatedStore()
         try await next.selectFolder(url.deletingLastPathComponent())
         let item = try XCTUnwrap(next.projects.first)
@@ -1204,6 +1207,74 @@ extension ExportAndCacheTests {
         XCTAssertTrue(FileManager.default.fileExists(atPath: source.path))
     }
 
+    private func isExcludedFromBackup(_ url: URL) throws -> Bool {
+        try URL(fileURLWithPath: url.path).resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true
+    }
+
+    func testExistingTrashFilesExcludedWithoutChangingProjectsOrVideos() throws {
+        let root = tempDir.appendingPathComponent("Documents/ClipFlow", isDirectory: true)
+        let videos = root.appendingPathComponent("Videos", isDirectory: true)
+        let trash = root.appendingPathComponent("Trash", isDirectory: true)
+        let fm = FileManager.default
+        try fm.createDirectory(at: videos, withIntermediateDirectories: true)
+        try fm.createDirectory(at: trash, withIntermediateDirectories: true)
+        let original = videos.appendingPathComponent("source.mp4")
+        let index = root.appendingPathComponent("projects.json")
+        try Data("original".utf8).write(to: original)
+        try Data("[]".utf8).write(to: index)
+        var files = [URL]()
+        for i in 0..<40 {
+            let url = trash.appendingPathComponent("\(UUID().uuidString)_clip_\(i).mp4")
+            try Data([UInt8(i)]).write(to: url)
+            files.append(url)
+        }
+        for _ in 0..<2 {
+            let store = makeIsolatedStore()
+            XCTAssertEqual(store.trashDir.path, trash.path)
+            XCTAssertEqual(store.trashedProjects.count, files.count)
+            XCTAssertTrue(try isExcludedFromBackup(trash))
+            XCTAssertTrue(try isExcludedFromBackup(root.appendingPathComponent("trash.json")))
+            XCTAssertEqual(try files.filter { try isExcludedFromBackup($0) }.count, files.count)
+            for (i, url) in files.enumerated() {
+                XCTAssertEqual(try Data(contentsOf: url), Data([UInt8(i)]))
+            }
+            for url in [root, videos, original, index] {
+                XCTAssertFalse(try isExcludedFromBackup(url))
+            }
+        }
+    }
+
+    func testTrashBackupExclusionDoesNotFollowSharedFiles() throws {
+        let root = tempDir.appendingPathComponent("Documents/ClipFlow", isDirectory: true)
+        let trash = root.appendingPathComponent("Trash", isDirectory: true)
+        let fm = FileManager.default
+        try fm.createDirectory(at: trash, withIntermediateDirectories: true)
+        let source = root.appendingPathComponent("active.mp4")
+        let other = root.appendingPathComponent("other.mp4")
+        try Data([1]).write(to: source)
+        try Data([2]).write(to: other)
+        try fm.linkItem(at: source, to: trash.appendingPathComponent("shared.mp4"))
+        try fm.createSymbolicLink(at: trash.appendingPathComponent("alias.mp4"), withDestinationURL: other)
+        let store = makeIsolatedStore()
+        XCTAssertTrue(try isExcludedFromBackup(store.trashDir))
+        XCTAssertFalse(try isExcludedFromBackup(source))
+        XCTAssertFalse(try isExcludedFromBackup(other))
+    }
+
+    func testTrashMigrationDoesNotFollowDirectoryLinkToVideos() throws {
+        let root = tempDir.appendingPathComponent("Documents/ClipFlow", isDirectory: true)
+        let videos = root.appendingPathComponent("Videos", isDirectory: true)
+        let fm = FileManager.default
+        try fm.createDirectory(at: videos, withIntermediateDirectories: true)
+        let source = videos.appendingPathComponent("\(UUID().uuidString)_active.mp4")
+        try Data([1]).write(to: source)
+        try fm.createSymbolicLink(at: root.appendingPathComponent("Trash"), withDestinationURL: videos)
+        let store = makeIsolatedStore()
+        XCTAssertTrue(store.trashedProjects.isEmpty)
+        XCTAssertFalse(try isExcludedFromBackup(videos))
+        XCTAssertFalse(try isExcludedFromBackup(source))
+    }
+
     func testBackgroundTrashMoveAndRestorePreserveBytes() async throws {
         let (store, project, url) = try await reviewSource(video: 2, audio: 2)
         let original = try Data(contentsOf: url)
@@ -1211,9 +1282,12 @@ extension ExportAndCacheTests {
         XCTAssertTrue(moved)
         XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
         XCTAssertEqual(try Data(contentsOf: store.trashedVideoURL(for: project)), original)
+        XCTAssertTrue(try isExcludedFromBackup(store.trashedVideoURL(for: project)))
+        XCTAssertTrue(try isExcludedFromBackup(store.rootDir.appendingPathComponent("trash.json")))
         let restored = await store.restoreFromTrash(project.id)
         XCTAssertTrue(restored)
         XCTAssertTrue(store.trashedProjects.isEmpty)
+        XCTAssertFalse(try isExcludedFromBackup(url))
         XCTAssertEqual(try Data(contentsOf: url), original)
     }
 

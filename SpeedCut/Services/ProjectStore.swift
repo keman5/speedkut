@@ -115,10 +115,29 @@ final class ProjectStore: ObservableObject {
         try? fileManager.createDirectory(at: coversDir, withIntermediateDirectories: true)
         try? fileManager.createDirectory(at: cacheDir, withIntermediateDirectories: true)
         try? fileManager.createDirectory(at: trashDir, withIntermediateDirectories: true)
-        var mutableCacheURL = cacheDir
-        var resourceValues = URLResourceValues()
-        resourceValues.isExcludedFromBackup = true
-        try? mutableCacheURL.setResourceValues(resourceValues)
+        Self.setBackupExclusion(true, for: cacheDir)
+        // Trash must survive cache eviction but should stay local to this device.
+        Self.setBackupExclusion(true, for: trashDir)
+    }
+
+    private nonisolated static func setBackupExclusion(_ excluded: Bool, for item: URL) {
+        // A staged backup may still share its inode with a live original. The
+        // directory exclusion covers it until the replace/unlink has completed.
+        do {
+            var url = item
+            url.removeAllCachedResourceValues()
+            let values = try url.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey,
+                                                         .isDirectoryKey, .linkCountKey, .isExcludedFromBackupKey])
+            guard values.isSymbolicLink == false,
+                  values.isDirectory == true || (values.isRegularFile == true && values.linkCount == 1),
+                  values.isExcludedFromBackup != excluded else { return }
+            var flags = URLResourceValues()
+            flags.isExcludedFromBackup = excluded
+            try url.setResourceValues(flags)
+        } catch {
+            // A metadata failure must not remove a recoverable file. Retry on next load.
+            NSLog("ClipFlow: could not update backup policy (%ld)", (error as NSError).code)
+        }
     }
 
     private func loadSavedIndex() {
@@ -144,8 +163,15 @@ final class ProjectStore: ObservableObject {
         try? data.write(to: indexURL, options: [.atomic])
     }
 
+    private var hasLocalTrashDirectory: Bool {
+        let values = try? trashDir.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        return values?.isDirectory == true && values?.isSymbolicLink == false
+    }
+
     private func loadTrashIndex() {
+        guard hasLocalTrashDirectory else { return }
         let data = try? Data(contentsOf: trashIndexURL)
+        if data != nil { Self.setBackupExclusion(true, for: trashIndexURL) }
         let records = data.flatMap { try? decoder.decode([VideoProject].self, from: $0) } ?? []
         // A pending entry is durable before copying starts. Only the completed copy
         // has the final name, so a restart never exposes an interrupted partial copy.
@@ -166,6 +192,8 @@ final class ProjectStore: ObservableObject {
         let files = (try? fileManager.contentsOfDirectory(at: trashDir, includingPropertiesForKeys: nil,
                                                           options: .skipsHiddenFiles)) ?? []
         for url in files {
+            // Include indexed and legacy files, without copying or renaming any videos.
+            Self.setBackupExclusion(true, for: url)
             let parts = url.lastPathComponent.split(separator: "_", maxSplits: 1)
             guard parts.count == 2, let id = UUID(uuidString: String(parts[0])), !known.contains(id),
                   Self.isVideoFile(url), let stamp = ExportFileStamp(url) else { continue }
@@ -188,6 +216,8 @@ final class ProjectStore: ObservableObject {
         do {
             let data = try encoder.encode(trashedProjects + Array(pendingTrash.values))
             try data.write(to: trashIndexURL, options: [.atomic])
+            // Atomic writes create a new file outside the excluded Trash directory.
+            Self.setBackupExclusion(true, for: trashIndexURL)
             return true
         } catch {
             return false
@@ -712,6 +742,7 @@ final class ProjectStore: ObservableObject {
         guard var backup = originalForExport(sourceURL: sourceURL, projectID: projectID),
               pendingTrash[projectID] == nil else { return nil }
         ensureDirectories()
+        guard hasLocalTrashDirectory else { return nil }
         if trashedProjects.contains(where: { $0.id == projectID }) || trashedVideoExists(backup) {
             backup.id = UUID()
             backup.coverFileName = nil
@@ -735,6 +766,7 @@ final class ProjectStore: ObservableObject {
                 guard ExportFileStamp(temporary)?.size == before.size,
                       ExportFileStamp(sourceURL) == before else { return false }
                 try fm.moveItem(at: temporary, to: destination)
+                Self.setBackupExclusion(true, for: destination)
                 return true
             } catch {
                 return false
@@ -788,6 +820,7 @@ final class ProjectStore: ObservableObject {
 
     func commitTrashedOriginal(_ original: VideoProject, sourceURL: URL) {
         guard var backup = pendingTrash.removeValue(forKey: original.id) else { return }
+        Self.setBackupExclusion(true, for: trashedVideoURL(for: backup))
         removeOriginalFromIndex(original, sourceURL: sourceURL)
         backup.trashBackupPending = nil
         trashedProjects.insert(backup, at: 0)
@@ -807,6 +840,7 @@ final class ProjectStore: ObservableObject {
         }.value
         pendingTrash.removeValue(forKey: projectID)
         if !discarded {
+            Self.setBackupExclusion(true, for: url)
             item.trashBackupPending = nil
             trashedProjects.insert(item, at: 0)
         }
@@ -845,9 +879,13 @@ final class ProjectStore: ObservableObject {
         }
         do {
             try await Task.detached(priority: .utility) {
+                // Clear the file flag while the directory still excludes it. A move
+                // across volumes can copy metadata to a provider we cannot edit.
+                Self.setBackupExclusion(false, for: srcURL)
                 try FileManager.default.moveItem(at: srcURL, to: targetURL)
             }.value
         } catch {
+            Self.setBackupExclusion(true, for: srcURL)
             return false
         }
         trashedProjects.removeAll { $0.id == id }

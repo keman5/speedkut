@@ -75,7 +75,7 @@ echo "PASS: 静态红线扫描通过"
 echo "=== [2/5] 生成 Xcode 工程 ==="
 xcodegen generate --spec project.yml
 
-echo "=== [3/5] 后台运行 SpeedCutMacTests（含搓轨音调、未缓存试听、长 GOP 反滑预览、松手定位、音画同步、iOS 波形、低电量实时解码、跨页正反拖动像素对比、冷启动松手落帧） ==="
+echo "=== [3/5] 后台运行 SpeedCutMacTests（含回收站备份排除与恢复、搓轨音调、未缓存试听、长 GOP 反滑预览、松手定位、音画同步、iOS 波形、低电量实时解码、跨页正反拖动像素对比、冷启动松手落帧） ==="
 test_host_settings=(GENERATE_INFOPLIST_FILE=YES INFOPLIST_KEY_LSBackgroundOnly=YES)
 TEST_DD="$ROOT/Build/VerifyTests"
 xcodebuild -quiet -project SpeedCut.xcodeproj \
