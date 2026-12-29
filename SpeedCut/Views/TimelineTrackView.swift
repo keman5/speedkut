@@ -459,10 +459,11 @@ struct TimelineTrackView: View {
                     segCtx.fill(stripePath, with: .color(ClipFlowTheme.iosRed.opacity(0.42)))
 
                     let fullClipRect = CGRect(x: clipStartX, y: contentTop, width: max(2, clipEndX - clipStartX), height: trackH)
+                    let selected = !vm.isMarkingRange && vm.selectedDeleteIDs.contains(clip.id)
                     layerCtx.stroke(
                         Path(fullClipRect.insetBy(dx: 0.75, dy: 0.75)),
-                        with: .color(ClipFlowTheme.iosRed.opacity(0.92)),
-                        style: StrokeStyle(lineWidth: 1.5, dash: [4, 3])
+                        with: .color(selected ? .white : ClipFlowTheme.iosRed.opacity(0.92)),
+                        style: selected ? StrokeStyle(lineWidth: 2) : StrokeStyle(lineWidth: 1.5, dash: [4, 3])
                     )
                 } else {
                     layerCtx.fill(

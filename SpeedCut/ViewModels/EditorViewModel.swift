@@ -1296,7 +1296,7 @@ final class EditorViewModel: ObservableObject {
             let cEnd = acc + dur
             acc = cEnd
 
-            if cEnd <= startTl + 0.001 || cStart >= endTl - 0.001 {
+            if cEnd <= startTl + 0.000001 || cStart >= endTl - 0.000001 {
                 splitClips.append(clip)
                 continue
             }
@@ -1310,10 +1310,6 @@ final class EditorViewModel: ObservableObject {
             }
             let midStart = leftDur < 0.000001 ? clip.srcStart : clip.srcStart + leftDur
             let midEnd = rightDur < 0.000001 ? clip.srcEnd : clip.srcEnd - rightDur
-            guard midEnd - midStart >= 0.1 else {
-                splitClips.append(clip)
-                continue
-            }
 
             if midStart > clip.srcStart {
                 splitClips.append(ClipSegment(
@@ -1348,7 +1344,14 @@ final class EditorViewModel: ObservableObject {
             }
         }
 
-        guard !selected.isEmpty else { return }
+        // A short overlap at a cut may join the next selected piece. Check
+        // only after merging so we never silently skip part of the selection.
+        guard !selected.isEmpty, splitClips.allSatisfy({
+            !selected.contains($0.id) || $0.srcEnd - $0.srcStart >= 0.1 - 0.000001
+        }) else {
+            toast(L10n.t("toast.range.too_short"))
+            return
+        }
         pushHistory()
         clips = splitClips
         selectedDeleteIDs = selected

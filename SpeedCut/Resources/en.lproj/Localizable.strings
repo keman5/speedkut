@@ -104,7 +104,7 @@
 "toolbar.fit.help" = "Fit the full timeline and click or drag to seek. Press ⌘0 again to restore zoom.";
 "toolbar.delete" = "Delete";
 "toolbar.delete.range" = "Delete Range";
-"toolbar.delete.help" = "Delete the clip at the playhead or the active range and close the gap (⇧⌫)";
+"toolbar.delete.help" = "Delete only the selected range and close the gap (⇧⌫)";
 "toast.delete.done" = "Removed %.1f s and closed the gap. You can undo this.";
 "toast.delete.short_remainder" = "Adjust the range to leave at least 0.1 s in each remaining clip.";
 "toolbar.cut" = "Split";

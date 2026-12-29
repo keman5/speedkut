@@ -134,6 +134,13 @@ final class TimelineAndPlaybackTests: XCTestCase {
         let vm = try makeViewModel(clips: clips)
         defer { vm.teardown(); try? FileManager.default.removeItem(at: vm.videoURL.deletingLastPathComponent()) }
         vm.currentTime = 15
+        XCTAssertFalse(vm.canDeleteImmediately)
+        vm.deleteImmediately()
+        XCTAssertEqual(vm.clips, clips)
+        XCTAssertFalse(vm.canUndo)
+        vm.handleTapOnTrack(at: 15)
+        let marked = vm.clips
+        XCTAssertTrue(vm.canDeleteImmediately)
         vm.deleteImmediately()
         XCTAssertEqual(vm.clips, [clips[0], clips[2]])
         XCTAssertEqual(vm.totalDuration, 20)
@@ -144,7 +151,8 @@ final class TimelineAndPlaybackTests: XCTestCase {
         vm.trimBoundary(at: 0, to: 12)
         XCTAssertEqual(vm.clips, [clips[0], clips[2]])
         vm.undo()
-        XCTAssertEqual(vm.clips, clips)
+        XCTAssertEqual(vm.clips, marked)
+        XCTAssertTrue(vm.canDeleteImmediately)
         XCTAssertEqual(vm.currentTime, 15)
         vm.redo()
         vm.currentTime = 14
@@ -155,6 +163,97 @@ final class TimelineAndPlaybackTests: XCTestCase {
         vm.deleteImmediately()
         XCTAssertEqual(vm.clips, [clips[2]])
         XCTAssertEqual(EditorViewModel.markSilence(in: vm.clips, silence: [(0, 22)]).first?.srcStart, 20)
+    }
+
+    func testFinishedRangeDeletesOnlyLatestSelectionEvenAtNextClipBoundary() throws {
+        let vm = try makeViewModel(clips: [
+            ClipSegment(id: "all", srcStart: 0, srcEnd: 30, markedDelete: false, tag: "")
+        ])
+        defer { vm.teardown(); try? FileManager.default.removeItem(at: vm.videoURL.deletingLastPathComponent()) }
+        for (start, end) in [(2.0, 5.0), (5.0, 12.0)] {
+            vm.currentTime = start
+            vm.toggleRangeMark()
+            vm.currentTime = end
+            vm.toggleRangeMark()
+        }
+        XCTAssertEqual(vm.currentResolution?.clip.srcStart, 12)
+        XCTAssertTrue(vm.canDeleteImmediately)
+        vm.deleteImmediately()
+        XCTAssertEqual(vm.clips.map(\.srcStart), [0, 2, 12])
+        XCTAssertEqual(vm.clips.map(\.srcEnd), [2, 5, 30])
+        XCTAssertEqual(vm.clips.map(\.markedDelete), [false, true, false])
+        XCTAssertEqual(vm.currentTime, 5)
+        XCTAssertFalse(vm.canDeleteImmediately)
+        vm.deleteImmediately()
+        XCTAssertEqual(vm.totalDuration, 23)
+        vm.undo()
+        vm.currentTime = 25
+        vm.deleteImmediately()
+        XCTAssertEqual(vm.currentTime, 18)
+        XCTAssertEqual(vm.currentResolution?.srcTime, 25)
+        XCTAssertEqual(vm.totalDuration, 23)
+    }
+
+    func testSelectionIncludesShortOverlapAcrossCutWithoutDeletingOlderMarks() throws {
+        let vm = try makeViewModel(clips: [
+            ClipSegment(id: "a", srcStart: 0, srcEnd: 10, markedDelete: true, tag: ""),
+            ClipSegment(id: "b", srcStart: 10, srcEnd: 30, markedDelete: false, tag: "")
+        ])
+        defer { vm.teardown(); try? FileManager.default.removeItem(at: vm.videoURL.deletingLastPathComponent()) }
+        vm.currentTime = 9.95
+        vm.toggleRangeMark()
+        vm.currentTime = 15
+        vm.toggleRangeMark()
+        vm.deleteImmediately()
+        XCTAssertEqual(vm.clips.map(\.srcStart), [0, 15])
+        XCTAssertEqual(vm.clips.map(\.srcEnd), [9.95, 30])
+        XCTAssertEqual(vm.clips.map(\.markedDelete), [true, false])
+    }
+
+    func testFinishedReverseRangeAcrossGapDeletesAllSelectedPieces() throws {
+        let vm = try makeViewModel(clips: [
+            ClipSegment(id: "a", srcStart: 0, srcEnd: 10, markedDelete: false, tag: ""),
+            ClipSegment(id: "b", srcStart: 20, srcEnd: 30, markedDelete: false, tag: "")
+        ])
+        defer { vm.teardown(); try? FileManager.default.removeItem(at: vm.videoURL.deletingLastPathComponent()) }
+        vm.currentTime = 13
+        vm.toggleRangeMark()
+        vm.currentTime = 6
+        vm.toggleRangeMark()
+        XCTAssertEqual(vm.selectedDeleteIDs.count, 2)
+        vm.currentTime = 1
+        vm.deleteImmediately()
+        XCTAssertEqual(vm.clips.map(\.srcStart), [0, 23])
+        XCTAssertEqual(vm.clips.map(\.srcEnd), [6, 30])
+        XCTAssertEqual(vm.currentTime, 1)
+    }
+
+    func testTapAndSplitSelectMarkedSideAndUnmarkClearsDeleteTarget() throws {
+        let vm = try makeViewModel(clips: [
+            ClipSegment(id: "a", srcStart: 0, srcEnd: 10, markedDelete: false, tag: ""),
+            ClipSegment(id: "b", srcStart: 10, srcEnd: 30, markedDelete: false, tag: "")
+        ])
+        defer { vm.teardown(); try? FileManager.default.removeItem(at: vm.videoURL.deletingLastPathComponent()) }
+        vm.currentTime = 18
+        vm.handleTapOnTrack(at: 2)
+        vm.deleteImmediately()
+        XCTAssertEqual(vm.clips.map(\.id), ["b"])
+        XCTAssertEqual(vm.currentTime, 8)
+        vm.splitAtPlayhead(markSide: .left)
+        vm.deleteImmediately()
+        XCTAssertEqual(vm.clips.map(\.srcStart), [18])
+        vm.undo()
+        vm.handleTapOnTrack(at: 2)
+        XCTAssertFalse(vm.canDeleteImmediately)
+        vm.deleteImmediately()
+        XCTAssertEqual(vm.totalDuration, 20)
+        vm.currentTime = 12
+        vm.toggleRangeMark()
+        vm.handleTapOnTrack(at: 16)
+        vm.currentTime = 3
+        vm.deleteImmediately()
+        XCTAssertEqual(vm.clips.map(\.srcEnd), [18, 22])
+        XCTAssertEqual(vm.currentTime, 3)
     }
 
     func testReverseRangeDeletePreservesExistingGapsAndRefusesEmptyTimeline() throws {

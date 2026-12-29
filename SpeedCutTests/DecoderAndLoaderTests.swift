@@ -624,7 +624,11 @@ extension DecoderAndLoaderTests {
         vm.currentTime = 2
         vm.toggleRangeMark()
         vm.currentTime = 6
+        vm.toggleRangeMark()
+        XCTAssertTrue(vm.canDeleteImmediately)
+        _ = try captureTimeline(vm, name: "Selected mark at right boundary", toolbar: true)
         vm.deleteImmediately()
+        XCTAssertFalse(vm.canDeleteImmediately)
         vm.flushPersist()
         XCTAssertEqual(saved.map(\.srcStart), [0, 6])
         XCTAssertEqual(saved.map(\.srcEnd), [2, 12])
