@@ -292,6 +292,39 @@ final class TimelineAndPlaybackTests: XCTestCase {
         XCTAssertNotEqual(vm.clips[0].id, vm.clips[1].id)
     }
 
+    func testLongTimelineZoomReachesOverviewAndZoomsBackFromActualScale() throws {
+        let duration = 3.0 * 3600
+        let vm = try makeViewModel(clips: [
+            ClipSegment(id: "long", srcStart: 0, srcEnd: duration, markedDelete: false, tag: "")
+        ], duration: duration)
+        defer { vm.teardown(); try? FileManager.default.removeItem(at: vm.videoURL.deletingLastPathComponent()) }
+        vm.requestVisibleWaveform(width: 390)
+        vm.currentTime = duration / 4
+        vm.setZoom(0.0037)
+        XCTAssertEqual(vm.zoom, 0.0037, accuracy: 1e-10)
+        XCTAssertFalse(vm.fitsTimeline)
+        XCTAssertGreaterThanOrEqual(TimelineLayout.rulerStep(pointsPerSecond: vm.pxPerSec) * vm.pxPerSec, 76)
+        for _ in 0..<10 { vm.setZoom(vm.zoom / 1.2) }
+        XCTAssertTrue(vm.fitsTimeline)
+        for width in [390.0, 844.0, 1440.0] {
+            vm.requestVisibleWaveform(width: width)
+            XCTAssertEqual(vm.zoom * vm.basePxPerSec * duration, width, accuracy: 1e-8)
+            for time in [0, vm.currentTime, duration] {
+                let layout = TimelineLayout(viewport: width, manualWidth: vm.trackWidthPt,
+                                            duration: duration, time: time, fit: vm.fitsTimeline)
+                XCTAssertEqual(layout.offset, 0)
+                XCTAssertEqual(layout.width, width)
+                XCTAssertEqual(layout.playhead, width * time / duration, accuracy: 1e-8)
+            }
+        }
+        vm.setZoom(vm.zoom * 1.2)
+        XCTAssertFalse(vm.fitsTimeline)
+        XCTAssertEqual(vm.trackWidthPt, 1440 * 1.2, accuracy: 1e-8)
+        XCTAssertEqual(vm.currentTime, duration / 4)
+        vm.setZoom(100)
+        XCTAssertEqual(vm.zoom, 8)
+    }
+
     func testFitFollowsResizingAndDeletionWithoutMovingThePlayhead() throws {
         let vm = try makeViewModel(clips: [
             ClipSegment(id: "a", srcStart: 0, srcEnd: 120, markedDelete: false, tag: ""),

@@ -306,7 +306,7 @@ struct TimelineTrackView: View {
                 // 缩放毛玻璃悬浮 HUD
                 if vm.showZoomHud {
                     HStack(spacing: 4) {
-                        Text("🤏 \(String(format: "%.1fx", vm.zoom)) · \(vm.zoomLabel)")
+                        Text("🤏 \(String(format: "%.3gx", vm.zoom)) · \(vm.zoomLabel)")
                             .font(ClipFlowTheme.mono(10, weight: .bold))
                             .foregroundStyle(.white)
                     }
@@ -375,7 +375,7 @@ struct TimelineTrackView: View {
         // 1. 刻度尺（仅绘制可见时间范围）
         let majorStep: Double
         let minorStep: Double
-        if vm.fitsTimeline {
+        if vm.fitsTimeline || vm.zoom < 0.5 {
             majorStep = TimelineLayout.rulerStep(pointsPerSecond: safeTrackW / safeTotal)
             minorStep = majorStep / 5
         } else if vm.zoom >= 6.0 { majorStep = 0.5; minorStep = 0.1 }

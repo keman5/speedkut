@@ -45,7 +45,6 @@ struct TrackToolbarView: View {
             .fixedSize()
             .help(L10n.t("toolbar.fit.help"))
             #endif
-            cutButton(compact: compact)
             deleteButton(compact: compact)
             Spacer(minLength: 1)
             rangeMarkButton
@@ -120,37 +119,6 @@ struct TrackToolbarView: View {
         .fixedSize()
         #if os(macOS)
         .help("\(L10n.t("shortcut.action.range_mark")) (\(shortcutStore.key(for: .rangeMark).displayLabel))")
-        #endif
-    }
-
-    private func cutButton(compact: Bool) -> some View {
-        Button {
-            vm.splitAtPlayhead(markSide: nil)
-        } label: {
-            HStack(spacing: 3) {
-                Image(systemName: "scissors")
-                    .font(.system(size: 11, weight: .bold))
-                if !compact {
-                    Text(L10n.t("toolbar.cut"))
-                        .font(.system(size: 11.5, weight: .bold))
-                }
-                #if os(macOS)
-                keycapBadge(shortcutStore.key(for: .cut).displayLabel, inverted: true)
-                #endif
-            }
-            .foregroundStyle(.white)
-            .padding(.horizontal, compact ? 0 : (isLandscape ? 10 : 12))
-            .frame(minWidth: 36)
-            .frame(height: isLandscape ? 28 : 32)
-            .background(ClipFlowTheme.cutGradient)
-            .clipShape(RoundedRectangle(cornerRadius: 8))
-            .shadow(color: ClipFlowTheme.accentOrange.opacity(0.45), radius: 8, y: 2)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(L10n.t("toolbar.cut"))
-        .fixedSize()
-        #if os(macOS)
-        .help("\(L10n.t("shortcut.action.cut")) (\(shortcutStore.key(for: .cut).displayLabel))")
         #endif
     }
 

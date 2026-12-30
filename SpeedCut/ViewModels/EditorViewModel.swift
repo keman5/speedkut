@@ -49,9 +49,8 @@ struct ScrubFrameClock {
 @MainActor
 final class EditorViewModel: ObservableObject {
     // 常量（对齐原型参数）
-    let minZoom: Double = 0.5
     let maxZoom: Double = 8.0
-    let basePxPerSec: Double = 20.0 // 0.5x=10pt/s, 8.0x=160pt/s
+    let basePxPerSec: Double = 20.0
 
     // 项目与持久化
     let project: VideoProject
@@ -117,8 +116,11 @@ final class EditorViewModel: ObservableObject {
     }
     @Published var skipMarked: Bool = true
     @Published private(set) var fitsTimeline = false
-    @Published var zoom: Double = 1.0 {
-        didSet { requestVisibleWaveform(force: true) }
+    @Published private var manualZoom = 1.0
+    private var fitZoom: Double { waveformViewport / (totalDuration * basePxPerSec) }
+    var zoom: Double {
+        get { fitsTimeline ? fitZoom : manualZoom }
+        set { setZoom(newValue) }
     }
     @Published var clips: [ClipSegment] {
         didSet {
@@ -201,14 +203,14 @@ final class EditorViewModel: ObservableObject {
     }
 
     func requestVisibleWaveform(width: Double? = nil, force: Bool = false) {
-        if let width { waveformViewport = width }
+        if let width, width.isFinite, width > 0 { waveformViewport = width }
         guard !isTornDown, isAnalyzingWave, waveform.isEmpty else { return }
         let second = Int(currentTime)
         guard force || width != nil || second != requestedSecond else { return }
         requestedSecond = second
         // Even in overview, keep the priority reader near the playhead. The
         // sequential reader is already covering the rest of a long source.
-        let visible = fitsTimeline ? min(60, totalDuration) : waveformViewport / pxPerSec
+        let visible = min(60, fitsTimeline ? totalDuration : waveformViewport / pxPerSec)
         wavePreview.request(clips: clips, center: currentTime, width: visible)
     }
 
@@ -580,7 +582,7 @@ final class EditorViewModel: ObservableObject {
     }
 
     var zoomLabel: String {
-        if zoom < 1.0 { return L10n.t("zoom.overview") }
+        if fitsTimeline || zoom < 1.0 { return L10n.t("zoom.overview") }
         if zoom < 2.2 { return L10n.t("zoom.rough") }
         if zoom < 4.5 { return L10n.t("zoom.standard") }
         return L10n.t("zoom.frame")
@@ -691,11 +693,21 @@ final class EditorViewModel: ObservableObject {
     }
 
     func setZoom(_ newZoom: Double, showHud: Bool = false) {
+        guard newZoom.isFinite else { return }
         InteractionGate.shared.markActive()
-        fitsTimeline = false
-        var clamped = max(minZoom, min(maxZoom, newZoom))
-        clamped = (clamped * 20).rounded() / 20
-        zoom = clamped
+        // 缩到整条时间轴刚好可见时，播放头改为在窗口内移动，首尾都不裁切。
+        // 短片本来就比窗口窄时，缩小不能反过来把它放大。
+        let fit = fitZoom
+        let overview = newZoom <= fit && (fitsTimeline || fit <= 1 || manualZoom >= fit)
+        if overview != fitsTimeline {
+            cancelInertia()
+            fitsTimeline = overview
+        }
+        if !overview {
+            let minimum = min(1, 80 / (totalDuration * basePxPerSec))
+            manualZoom = max(minimum, min(maxZoom, newZoom))
+        }
+        requestVisibleWaveform(force: true)
         if showHud {
             zoomHudWorkItem?.cancel()
             withAnimation(.easeOut(duration: 0.15)) {

@@ -109,7 +109,6 @@
 "toolbar.delete.help" = "只删除当前选中的待删区域，自动拼接前后片段（⇧⌫）";
 "toast.delete.done" = "已删除 %.1f 秒并拼接，可撤销";
 "toast.delete.short_remainder" = "剩余片段不足 0.1 秒，请调整选区边界";
-"toolbar.cut" = "切割";
 "toolbar.export" = "导出";
 "timeline.badge.delete_dur" = "🗑 待删 · %@";
 "timeline.badge.delete" = "🗑 待删";

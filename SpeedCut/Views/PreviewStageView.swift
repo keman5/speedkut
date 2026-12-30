@@ -27,6 +27,11 @@ struct PreviewStageView: View {
             let titleHeight: CGFloat = isLandscape ? 18 : 20
             let titleSpacing: CGFloat = isLandscape ? 4 : 6
             let availW = max(1, geo.size.width - padH * 2)
+            #if os(macOS)
+            let titleInset: CGFloat = 156
+            #else
+            let titleInset: CGFloat = 40
+            #endif
             let availH = max(1, geo.size.height - padV * 2 - titleHeight - titleSpacing)
             let ratio = max(0.2, min(5.0, vm.videoAspectRatio))
             let boxSize = maxFittedSize(aspectRatio: ratio, in: CGSize(width: availW, height: availH))
@@ -41,7 +46,7 @@ struct PreviewStageView: View {
                         .foregroundStyle(ClipFlowTheme.textPrimary)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                        .frame(maxWidth: min(max(1, availW - 80), max(boxSize.width, 240)), alignment: .center)
+                        .frame(maxWidth: min(max(1, availW - 2 * titleInset), max(boxSize.width, 240)), alignment: .center)
                         .frame(height: titleHeight)
 
                     previewBox
@@ -55,6 +60,17 @@ struct PreviewStageView: View {
                 Button {
                     showVideoPreview.toggle()
                 } label: {
+                    #if os(macOS)
+                    Label(label, systemImage: showVideoPreview ? "eye.slash" : "eye")
+                        .labelStyle(.titleAndIcon)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .frame(height: 30)
+                        .background(ClipFlowTheme.bgCard, in: Capsule())
+                        .overlay(Capsule().strokeBorder(ClipFlowTheme.borderStrong, lineWidth: 1))
+                        .fixedSize()
+                    #else
                     Image(systemName: showVideoPreview ? "eye" : "eye.slash")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(.white)
@@ -62,8 +78,13 @@ struct PreviewStageView: View {
                         .background(.black.opacity(0.7), in: Capsule())
                         .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
+                    #endif
                 }
                 .buttonStyle(.plain)
+                #if os(macOS)
+                .focusEffectDisabled()
+                .padding(10)
+                #endif
                 .accessibilityLabel(label)
                 .help(label)
             }

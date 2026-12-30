@@ -109,7 +109,6 @@
 "toolbar.delete.help" = "Delete only the selected range and close the gap (⇧⌫)";
 "toast.delete.done" = "Removed %.1f s and closed the gap. You can undo this.";
 "toast.delete.short_remainder" = "Adjust the range to leave at least 0.1 s in each remaining clip.";
-"toolbar.cut" = "Split";
 "toolbar.export" = "Export";
 "timeline.badge.delete_dur" = "🗑 Del · %@";
 "timeline.badge.delete" = "🗑 Del";
