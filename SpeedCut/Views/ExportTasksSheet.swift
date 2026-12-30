@@ -195,6 +195,9 @@ struct ExportTasksSheet: View {
                 .padding(.top, 16)
                 .padding(.bottom, 12)
 
+                if manager.manifestLocked {
+                    Text(L10n.t("export.error.save_manifest")).foregroundStyle(.orange).padding(.horizontal)
+                }
                 if manager.isLowPowerModeEnabled && !manager.jobs.isEmpty {
                     HStack(spacing: 8) {
                         Image(systemName: "bolt.batteryblock.fill")

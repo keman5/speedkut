@@ -11,6 +11,10 @@ struct ClipSegment: Identifiable, Codable, Hashable {
         max(0.1, srcEnd - srcStart)
     }
 
+    func isContinuous(with next: ClipSegment) -> Bool {
+        abs(srcEnd - next.srcStart) < 0.000001
+    }
+
     static func newID() -> String {
         UUID().uuidString
     }

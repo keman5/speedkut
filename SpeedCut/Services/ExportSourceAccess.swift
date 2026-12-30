@@ -9,7 +9,33 @@ struct ExportSourceIdentity: Codable, Equatable, Sendable {
     let fileNumber: UInt64?
     let preciseModification: Double?
     let contentSampleHash: String?
+    var volumeUUID: String? = nil
     var middleSampleHash: String? = nil
+
+    // Metadata only. Never read video bytes during folder scans or cache lookups.
+    static func fingerprint(for url: URL) -> String? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              attrs[.type] as? FileAttributeType == .typeRegular,
+              let volume = attrs[.systemNumber] as? NSNumber,
+              let inode = attrs[.systemFileNumber] as? NSNumber,
+              let size = attrs[.size] as? NSNumber,
+              let date = attrs[.modificationDate] as? Date else { return nil }
+        return key(volumeKey(url, fallback: volume.uint64Value), inode.uint64Value, date.timeIntervalSinceReferenceDate, size.int64Value)
+    }
+
+    var fingerprint: String? {
+        guard let volume, let fileNumber, let preciseModification else { return nil }
+        return Self.key(volumeUUID ?? String(volume), fileNumber, preciseModification, fileSize)
+    }
+
+    // Device numbers may change when an external disk is mounted again.
+    private static func volumeKey(_ url: URL, fallback: UInt64) -> String {
+        (try? url.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString) ?? String(fallback)
+    }
+
+    private static func key(_ volume: String, _ inode: UInt64, _ modified: Double, _ size: Int64) -> String {
+        "\(volume)-\(inode)-\(modified.bitPattern)-\(size)"
+    }
 
     private static let sampleBytes = 64 * 1024
 
@@ -26,6 +52,7 @@ struct ExportSourceIdentity: Codable, Equatable, Sendable {
             fileNumber: (attributes[.systemFileNumber] as? NSNumber)?.uint64Value,
             preciseModification: modifiedAt?.timeIntervalSinceReferenceDate,
             contentSampleHash: samples.ends,
+            volumeUUID: (try? url.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString),
             middleSampleHash: samples.middle
         )
     }

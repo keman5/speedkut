@@ -890,7 +890,8 @@ extension ExportAndCacheTests {
             ClipSegment(id: ClipSegment.newID(), srcStart: $0, srcEnd: $0 + 1, markedDelete: false, tag: "")
         }
         let project = VideoProject(id: UUID(), title: "clip", videoFileName: "clip.mp4",
-                                   duration: 4, createdAt: Date(), updatedAt: Date(), clips: clips)
+                                   duration: 4, sourceFingerprint: ExportSourceIdentity.fingerprint(for: source),
+                                   createdAt: Date(), updatedAt: Date(), clips: clips)
         let manager = ExportManager(jobsRootDir: tempDir.appendingPathComponent("jobs"))
         let enqueued = await manager.enqueue(project: project, sourceURL: source, keptClips: clips,
                                                 destination: .originalFolder(tempDir), deleteOriginalAfterExport: true)

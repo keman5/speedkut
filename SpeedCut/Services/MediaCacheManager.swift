@@ -15,8 +15,7 @@ enum PreExportCache {
     static func sourceStamp(for sourceURL: URL) -> String {
         // Same-name replacements can share length and a whole-second modification date.
         // If the source is unavailable, never match a previously cached clip.
-        guard let file = ExportFileStamp(sourceURL) else { return UUID().uuidString }
-        return "\(file.inode)_\(file.modified.bitPattern)_\(file.size)"
+        ExportSourceIdentity.fingerprint(for: sourceURL) ?? UUID().uuidString
     }
 
     static func fileName(stamp: String, chunk: ExportChunk, ext: String = "mp4") -> String {
@@ -263,7 +262,8 @@ enum MediaCacheManager {
         guard fileName.hasPrefix("audio_") || fileName.hasPrefix("wave_") else { return nil }
         let parts = fileName.split(separator: "_")
         guard parts.count >= 3 else { return nil }
-        // fingerprint format: <mtime>_<size>
+        // Current keys occupy one component. Keep old mtime_size groups intact.
+        if parts[1].contains("-") { return String(parts[1]) }
         return "\(parts[1])_\(parts[2])"
     }
 }

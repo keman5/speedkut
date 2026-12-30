@@ -400,10 +400,7 @@ actor MediaEngine {
     nonisolated static let proxyFileName = "proxy_720p_allintra.mp4"
 
     nonisolated static func sourceFingerprint(for url: URL) -> String {
-        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
-        let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
-        let mtime = Int64(((attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0).rounded())
-        return "\(mtime)_\(size)"
+        PreExportCache.sourceStamp(for: url)
     }
 
     nonisolated static func pcmURL(in cacheDir: URL, fingerprint: String) -> URL {
@@ -1186,14 +1183,14 @@ actor MediaEngine {
         let safeBase = sanitizeBaseFileName(baseFileName)
         let fm = FileManager.default
         let directCandidate = folderURL.appendingPathComponent("\(safeBase).\(ext)")
-        if !fm.fileExists(atPath: directCandidate.path) {
+        if !fm.fileExists(atPath: directCandidate.path), !fm.fileExists(atPath: splitPointsURL(for: directCandidate).path) {
             return directCandidate
         }
         let stem = stripVersionSuffix(safeBase)
         var version = 1
         while true {
             let candidate = folderURL.appendingPathComponent("\(stem)_v\(version).\(ext)")
-            if !fm.fileExists(atPath: candidate.path) {
+            if !fm.fileExists(atPath: candidate.path), !fm.fileExists(atPath: splitPointsURL(for: candidate).path) {
                 return candidate
             }
             version += 1
@@ -2121,6 +2118,19 @@ actor MediaEngine {
         videoURL.deletingPathExtension().appendingPathExtension("json")
     }
 
+    nonisolated static func splitDocument(for video: URL) -> ExportSplitPointsDocument? {
+        let url = splitPointsURL(for: video)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+              let data = try? Data(contentsOf: url),
+              let doc = try? decoder.decode(ExportSplitPointsDocument.self, from: data),
+              doc.version == 1, doc.videoFileName == video.lastPathComponent,
+              doc.segmentCount > 0, doc.segments.count == doc.segmentCount,
+              doc.splitPoints.count == doc.segmentCount - 1 else { return nil }
+        return doc
+    }
+
     /// Old manifests only stored codec chunks. A short final chunk followed
     /// by continuous source time can still be a deliberate user split.
     nonisolated static func reconstructClips(from chunks: [ExportChunk], expectedCount: Int,
@@ -2170,8 +2180,10 @@ actor MediaEngine {
     ) -> URL? {
         let jsonURL = splitPointsURL(for: videoURL)
         let fm = FileManager.default
-        if !overwrite && fm.fileExists(atPath: jsonURL.path) {
-            return jsonURL
+        let exists = fm.fileExists(atPath: jsonURL.path)
+        if exists {
+            guard overwrite else { return jsonURL }
+            guard splitDocument(for: videoURL) != nil else { return nil }
         }
 
         func round3(_ value: Double) -> Double {
@@ -2223,7 +2235,7 @@ actor MediaEngine {
 
         guard let data = try? encoder.encode(doc) else { return nil }
         do {
-            try data.write(to: jsonURL, options: [.atomic])
+            try data.write(to: jsonURL, options: exists ? .atomic : .withoutOverwriting)
             return jsonURL
         } catch {
             return nil

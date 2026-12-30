@@ -192,7 +192,7 @@ final class ExportManager: ObservableObject {
     private let fileManager = FileManager.default
     private let jobsRootDir: URL
     private var manifestURL: URL
-    private var manifestLocked = false
+    @Published private(set) var manifestLocked = false
 
     private var workerTask: Task<Void, Never>?
     private var activeJobID: UUID?
@@ -410,6 +410,10 @@ final class ExportManager: ObservableObject {
         }.value
     }
 
+    enum EnqueueError: Error {
+        case sourceUnavailable, sourceChanged, manifest
+    }
+
     @discardableResult
     func enqueue(
         project: VideoProject,
@@ -419,10 +423,28 @@ final class ExportManager: ObservableObject {
         deleteOriginalAfterExport: Bool,
         stillCurrent: () -> Bool = { true }
     ) async -> ExportJob? {
-        let chunks = MediaEngine.buildChunks(from: keptClips)
-        guard !chunks.isEmpty else { return nil }
+        try? await enqueueChecked(project: project, sourceURL: sourceURL, keptClips: keptClips,
+                                  destination: destination, deleteOriginalAfterExport: deleteOriginalAfterExport,
+                                  stillCurrent: stillCurrent)
+    }
 
-        guard let sourceIdentity = await Self.readSource(sourceURL).identity, !Task.isCancelled, stillCurrent() else { return nil }
+    func enqueueChecked(
+        project: VideoProject,
+        sourceURL: URL,
+        keptClips: [ClipSegment],
+        destination: ExportDestination,
+        deleteOriginalAfterExport: Bool,
+        stillCurrent: () -> Bool = { true }
+    ) async throws -> ExportJob {
+        guard !manifestLocked else { throw EnqueueError.manifest }
+        let chunks = MediaEngine.buildChunks(from: keptClips)
+        guard !chunks.isEmpty else { throw EnqueueError.sourceUnavailable }
+
+        guard let sourceIdentity = await Self.readSource(sourceURL).identity, !Task.isCancelled, stillCurrent() else { throw EnqueueError.sourceUnavailable }
+
+        guard let expected = project.sourceFingerprint, sourceIdentity.fingerprint == expected else {
+            throw EnqueueError.sourceChanged
+        }
 
         // 同一原片只允许一个可替换原片的未完成任务，避免双任务互毁原片或旧分片混剪成品
         if deleteOriginalAfterExport,
@@ -499,7 +521,7 @@ final class ExportManager: ObservableObject {
         jobs.insert(job, at: 0)
         guard saveManifest() else {
             jobs.removeAll { $0.id == job.id }
-            return nil
+            throw EnqueueError.manifest
         }
         scheduleNextIfNeeded()
         return job

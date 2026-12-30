@@ -640,7 +640,11 @@ final class EditorViewModel: ObservableObject {
     }
 
     private func pushHistory() {
-        undoStack.append(historySnapshot)
+        recordHistory(historySnapshot)
+    }
+
+    private func recordHistory(_ snapshot: HistorySnapshot) {
+        undoStack.append(snapshot)
         if undoStack.count > 40 { undoStack.removeFirst() }
         redoStack.removeAll()
     }
@@ -1433,20 +1437,25 @@ final class EditorViewModel: ObservableObject {
         endTrimBoundary()
         pause()
         guard index >= 0 && index < clips.count - 1,
-              abs(clips[index].srcEnd - clips[index + 1].srcStart) < 0.000001 else { return }
+              clips[index].isContinuous(with: clips[index + 1]) else { return }
         markRangeAnchor = nil
         pushHistory()
-        clips[index].srcEnd = clips[index + 1].srcEnd
-        clips[index].markedDelete = clips[index].markedDelete && clips[index + 1].markedDelete
-        clips[index].tag = ""
-        clips.remove(at: index + 1)
+        var updated = clips
+        updated[index].srcEnd = updated[index + 1].srcEnd
+        updated[index].markedDelete = updated[index].markedDelete && updated[index + 1].markedDelete
+        updated[index].tag = ""
+        updated.remove(at: index + 1)
+        clips = updated
         haptics.medium()
         toast(L10n.t("toast.merged"))
     }
 
+    private var trimStart: HistorySnapshot?
+
     func beginTrimBoundary() {
+        guard !isTrimmingBoundary else { return }
+        trimStart = historySnapshot
         isTrimmingBoundary = true
-        pushHistory()
     }
 
     func trimBoundary(at boundaryIndex: Int, to newSrc: Double) {
@@ -1454,7 +1463,7 @@ final class EditorViewModel: ObservableObject {
         guard boundaryIndex >= 0 && boundaryIndex < clips.count - 1 else { return }
         let left = clips[boundaryIndex]
         let right = clips[boundaryIndex + 1]
-        guard abs(left.srcEnd - right.srcStart) < 0.000001 else { return }
+        guard left.isContinuous(with: right) else { return }
         let minSrc = left.srcStart + 0.5
         let maxSrc = right.srcEnd - 0.5
         guard maxSrc >= minSrc else { return }
@@ -1468,11 +1477,16 @@ final class EditorViewModel: ObservableObject {
         clips = updated
     }
 
-    func endTrimBoundary() {
-        guard isTrimmingBoundary else { return }
+    @discardableResult
+    func endTrimBoundary() -> Bool {
+        guard let start = trimStart else { return false }
+        trimStart = nil
         isTrimmingBoundary = false
+        guard start.clips != clips else { return false }
+        recordHistory(start)
         schedulePersist()
         schedulePreExport()
+        return true
     }
 
     func toggleMarkDelete(at index: Int) {
@@ -1521,6 +1535,7 @@ final class EditorViewModel: ObservableObject {
         }
 
         pushHistory()
+        var updated = clips
         var didSplit = false
         let splitIdx = anchorRes.index
 
@@ -1542,7 +1557,7 @@ final class EditorViewModel: ObservableObject {
                     markedDelete: orig.markedDelete,
                     tag: ""
                 )
-                clips.replaceSubrange(splitIdx...splitIdx, with: [leftClip, rightClip])
+                updated.replaceSubrange(splitIdx...splitIdx, with: [leftClip, rightClip])
                 didSplit = true
             }
         }
@@ -1551,11 +1566,14 @@ final class EditorViewModel: ObservableObject {
         if didSplit && targetTime >= anchorRes.tlStart && targetTime <= anchorRes.tlEnd {
             targetIdx = targetTime < anchor ? splitIdx : splitIdx + 1
         } else {
-            targetIdx = resolve(timelineTime: targetTime)?.index
+            targetIdx = resolve(timelineTime: targetTime).map {
+                didSplit && $0.index > splitIdx ? $0.index + 1 : $0.index
+            }
         }
 
-        guard let idx = targetIdx, idx >= 0, idx < clips.count else { return }
-        clips[idx].markedDelete.toggle()
+        guard let idx = targetIdx, idx >= 0, idx < updated.count else { return }
+        updated[idx].markedDelete.toggle()
+        clips = updated
         if clips[idx].markedDelete { selectedDeleteIDs = [clips[idx].id] }
         syncActiveClipState()
         if didSplit {
@@ -1646,9 +1664,11 @@ final class EditorViewModel: ObservableObject {
 
     func invertAllMarks() {
         pushHistory()
-        for i in clips.indices {
-            clips[i].markedDelete.toggle()
+        var updated = clips
+        for i in updated.indices {
+            updated[i].markedDelete.toggle()
         }
+        clips = updated
         syncActiveClipState()
         haptics.light()
         toast(L10n.t("toast.inverted"))
@@ -1656,9 +1676,11 @@ final class EditorViewModel: ObservableObject {
 
     func clearAllMarks() {
         pushHistory()
-        for i in clips.indices {
-            clips[i].markedDelete = false
+        var updated = clips
+        for i in updated.indices {
+            updated[i].markedDelete = false
         }
+        clips = updated
         syncActiveClipState()
         haptics.light()
         toast(L10n.t("toast.cleared"))
@@ -1841,17 +1863,24 @@ final class EditorViewModel: ObservableObject {
 
         let manager = manager ?? .shared
         let previous = manager.jobs.map(\.id)
-        guard let queued = await manager.enqueue(
-            project: project,
-            sourceURL: videoURL,
-            keptClips: kept,
-            destination: destination,
-            deleteOriginalAfterExport: replace,
-            stillCurrent: { !self.isTornDown && self.clips == snapshot && self.deleteOriginalAfterExport == replace }
-        ) else {
+        let queued: ExportJob
+        do {
+            queued = try await manager.enqueueChecked(
+                project: project,
+                sourceURL: videoURL,
+                keptClips: kept,
+                destination: destination,
+                deleteOriginalAfterExport: replace,
+                stillCurrent: { !self.isTornDown && self.clips == snapshot && self.deleteOriginalAfterExport == replace }
+            )
+        } catch {
             guard !isTornDown else { return }
             haptics.notifyWarning()
-            toast(L10n.t("export.error.source_unavailable"))
+            switch error {
+            case ExportManager.EnqueueError.manifest: toast(L10n.t("export.error.save_manifest"))
+            case ExportManager.EnqueueError.sourceChanged: toast(L10n.t("export.error.source_identity_mismatch"))
+            default: toast(L10n.t("export.error.source_unavailable"))
+            }
             return
         }
         if previous.contains(queued.id) {

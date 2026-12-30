@@ -562,7 +562,7 @@ struct TimelineTrackView: View {
             let c = vm.clips[idx]
             let nextC = vm.clips[idx + 1]
             bAcc += c.duration
-            let isContinuous = abs(c.srcEnd - nextC.srcStart) < 0.05
+            let isContinuous = c.isContinuous(with: nextC)
             guard !isContinuous else { continue }
 
             let sx = offsetX + CGFloat(bAcc / safeTotal) * safeTrackW
@@ -706,7 +706,7 @@ struct TimelineTrackView: View {
             let c = vm.clips[idx]
             let nextC = vm.clips[idx + 1]
             acc += c.duration
-            let isContinuous = abs(c.srcEnd - nextC.srcStart) < 0.05
+            let isContinuous = c.isContinuous(with: nextC)
             guard isContinuous else { continue }
             let sx = offsetX + CGFloat(acc / safeTotal) * trackW
             if (sx >= -20 && sx <= viewportW + 20) || activeBoundaryIndex == idx {
@@ -787,8 +787,8 @@ struct TimelineTrackView: View {
                     vm.trimBoundary(at: index, to: boundaryStartSrc + deltaSec)
                 }
                 .onEnded { _ in
-                    finishTrim()
-                    vm.toast(L10n.t("timeline.toast.trimmed"))
+                    activeBoundaryIndex = nil
+                    if vm.endTrimBoundary() { vm.toast(L10n.t("timeline.toast.trimmed")) }
                 }
         )
     }

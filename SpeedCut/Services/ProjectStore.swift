@@ -259,15 +259,21 @@ final class ProjectStore: ObservableObject {
         }
     }
 
-    private func saveIndex() {
-        guard !indexLocked else { return }
+    @discardableResult
+    private func saveIndex(restoring: VideoProject? = nil) -> Bool {
+        guard !indexLocked else { return false }
         ensureDirectories()
         for p in projects { savedProjectsByFile[ProjectKey(p)] = p }
         do {
-            let data = try encoder.encode(Array(savedProjectsByFile.values))
+            var records = savedProjectsByFile
+            if let restoring { records[ProjectKey(restoring)] = restoring }
+            let data = try encoder.encode(Array(records.values))
             try writeLocalData(data, to: recoveryURL ?? indexURL)
+            savedProjectsByFile = records
+            return true
         } catch {
             indexWarning = "list.index.write_failed"
+            return false
         }
     }
 
@@ -541,14 +547,15 @@ final class ProjectStore: ObservableObject {
             if total > folderCount,
                let identity = (try? fileURL.resourceValues(forKeys: [.fileResourceIdentifierKey]))?.fileResourceIdentifier as? NSObject,
                !files.insert(identity).inserted { continue }
+            let fingerprint = ExportSourceIdentity.fingerprint(for: fileURL)
             let legacyKey = ProjectKey(nil, fileName)
             var match = savedProjectsByFile[key]
             if match == nil, var legacy = savedProjectsByFile[legacyKey] {
                 // Never reset a legacy record just because another folder has a namesake.
                 let sameSize = legacy.fileSize == nil || legacy.fileSize == metadata?.fileSize
                 let sameTime = legacy.sourceModifiedAt.map { abs(modDate.timeIntervalSince($0)) < 1.5 } ?? true
-                let identified = legacyFolder == folder || (legacy.fileSize != nil && legacy.sourceModifiedAt != nil)
-                if identified && sameSize && sameTime {
+                let identified = legacyFolder.map { $0 == folder } ?? (legacy.fileSize != nil && legacy.sourceModifiedAt != nil)
+                if identified && sameSize && sameTime && (legacy.sourceFingerprint == nil || legacy.sourceFingerprint == fingerprint) {
                     legacy.folderKey = folder
                     match = legacy
                     adopted.append(legacyKey)
@@ -559,7 +566,9 @@ final class ProjectStore: ObservableObject {
                 let newSize = metadata?.fileSize
                 let sizeChanged = existing.fileSize != nil && newSize != nil && existing.fileSize != newSize
                 let mtimeChanged = existing.sourceModifiedAt.map { abs(modDate.timeIntervalSince($0)) > 1.5 } ?? false
-                let fileReplaced = sizeChanged || mtimeChanged || existing.duration <= 0
+                let identityChanged = fingerprint.map { existing.sourceFingerprint != nil && existing.sourceFingerprint != $0 } ?? false
+                let fileReplaced = identityChanged || sizeChanged || mtimeChanged || existing.duration <= 0
+                existing.sourceFingerprint = fingerprint ?? existing.sourceFingerprint
                 existing.fileSize = newSize
                 existing.sourceModifiedAt = modDate
 
@@ -567,22 +576,21 @@ final class ProjectStore: ObservableObject {
                     // 同名视频已被替换：刷新时长、封面并清理旧缓存目录
                     let newDur = await MediaEngine.shared.duration(for: fileURL)
                     guard scanGeneration == generation, selectedFolderURL == folderURL else { return }
-                    if newDur.isFinite, newDur > 0.3 {
-                        existing.duration = newDur
-                        existing.createdAt = modDate
-                        existing.updatedAt = modDate
-                        existing.clips = [
-                            ClipSegment(
-                                id: ClipSegment.newID(),
-                                srcStart: 0,
-                                srcEnd: newDur,
-                                markedDelete: false,
-                                tag: ""
-                            )
-                        ]
-                        try? fileManager.removeItem(at: projectCacheDir(for: existing))
-                        existing.coverFileName = await generateCoverFile(for: fileURL, projectID: existing.id, duration: newDur)
-                    }
+                    guard newDur.isFinite, newDur > 0.3 else { continue }
+                    existing.duration = newDur
+                    existing.createdAt = modDate
+                    existing.updatedAt = modDate
+                    existing.clips = [
+                        ClipSegment(
+                            id: ClipSegment.newID(),
+                            srcStart: 0,
+                            srcEnd: newDur,
+                            markedDelete: false,
+                            tag: ""
+                        )
+                    ]
+                    try? fileManager.removeItem(at: projectCacheDir(for: existing))
+                    existing.coverFileName = await generateCoverFile(for: fileURL, projectID: existing.id, duration: newDur)
                 } else if let cover = existing.coverFileName {
                     let coverPath = coversDir.appendingPathComponent(cover).path
                     if !fileManager.fileExists(atPath: coverPath) {
@@ -632,6 +640,7 @@ final class ProjectStore: ObservableObject {
                 referencedPath: inFolder ? nil : fileURL.path,
                 folderKey: folder,
                 fileSize: metadata?.fileSize,
+                sourceFingerprint: fingerprint,
                 sourceModifiedAt: modDate,
                 createdAt: modDate,
                 updatedAt: modDate,
@@ -840,11 +849,8 @@ final class ProjectStore: ObservableObject {
                     try fileManager.moveItem(at: oldVideoURL, to: targetVideoURL)
 
                     // 若存在同名分割点 .json 文件，同步重命名并更新其内部文件名与标题
-                    if oldJSONURL != targetJSONURL && fileManager.fileExists(atPath: oldJSONURL.path) {
-                        if !isCaseOnlyChange && fileManager.fileExists(atPath: targetJSONURL.path) {
-                            try? fileManager.removeItem(at: targetJSONURL)
-                        }
-                        try? fileManager.moveItem(at: oldJSONURL, to: targetJSONURL)
+                    if oldJSONURL != targetJSONURL, MediaEngine.splitDocument(for: oldVideoURL) != nil,
+                       (try? fileManager.moveItem(at: oldJSONURL, to: targetJSONURL)) != nil {
                         updateSplitPointsJSONMetadata(
                             at: targetJSONURL,
                             newVideoFileName: targetVideoURL.lastPathComponent,
@@ -1082,8 +1088,6 @@ final class ProjectStore: ObservableObject {
             Self.setBackupExclusion(true, for: srcURL)
             return false
         }
-        trashedProjects.removeAll { $0.id == id }
-        saveTrashIndex()
         if savedProjectsByFile.values.contains(where: { $0.id == project.id }) {
             project.id = UUID()
             project.coverFileName = nil
@@ -1097,12 +1101,21 @@ final class ProjectStore: ObservableObject {
         project.updatedAt = Date()
 
         project.folderKey = folderKey(folderURL)
-        savedProjectsByFile[ProjectKey(project)] = project
-        guard selectedFolderURL == folderURL else { saveIndex(); return true }
+        project.sourceFingerprint = ExportSourceIdentity.fingerprint(for: targetURL)
+        guard saveIndex(restoring: project) else {
+            // Keep the original trash record until the restored edits are durable.
+            await Task.detached(priority: .utility) {
+                try? FileManager.default.moveItem(at: targetURL, to: srcURL)
+                Self.setBackupExclusion(true, for: srcURL)
+            }.value
+            return false
+        }
+        trashedProjects.removeAll { $0.id == id }
+        if !saveTrashIndex() { indexWarning = "list.index.write_failed" }
+        guard selectedFolderURL == folderURL else { return true }
         projects.removeAll { ProjectKey($0) == ProjectKey(project) }
         projects.insert(project, at: 0)
         projects.sort(by: sortOrder.precedes)
-        saveIndex()
         return true
     }
 
@@ -1140,7 +1153,7 @@ final class ProjectStore: ObservableObject {
 
     private func uniqueDestinationURL(in folderURL: URL, preferredFileName: String) -> URL {
         let preferred = folderURL.appendingPathComponent(preferredFileName)
-        if !fileManager.fileExists(atPath: preferred.path) {
+        if !fileManager.fileExists(atPath: preferred.path), !fileManager.fileExists(atPath: MediaEngine.splitPointsURL(for: preferred).path) {
             return preferred
         }
         let base = preferred.deletingPathExtension().lastPathComponent
@@ -1149,7 +1162,7 @@ final class ProjectStore: ObservableObject {
         while true {
             let candidateName = ext.isEmpty ? "\(base) (\(counter))" : "\(base) (\(counter)).\(ext)"
             let candidate = folderURL.appendingPathComponent(candidateName)
-            if !fileManager.fileExists(atPath: candidate.path) {
+            if !fileManager.fileExists(atPath: candidate.path), !fileManager.fileExists(atPath: MediaEngine.splitPointsURL(for: candidate).path) {
                 return candidate
             }
             counter += 1

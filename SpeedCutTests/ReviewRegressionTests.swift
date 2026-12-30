@@ -53,7 +53,8 @@ final class ReviewRegressionTests: XCTestCase {
     private func editor(_ clips: [ClipSegment]) throws -> EditorViewModel {
         let lastClip = try XCTUnwrap(clips.last)
         let project = VideoProject(id: UUID(), title: "sample", videoFileName: source.lastPathComponent,
-                                   duration: lastClip.srcEnd, createdAt: Date(), updatedAt: Date(), clips: clips)
+                                   duration: lastClip.srcEnd, sourceFingerprint: ExportSourceIdentity.fingerprint(for: source),
+                                   createdAt: Date(), updatedAt: Date(), clips: clips)
         return EditorViewModel(project: project, videoURL: source,
                                source: EditorSource(asset: AVURLAsset(url: source), decoder: nil), persist: { _ in })
     }
@@ -89,6 +90,30 @@ final class ReviewRegressionTests: XCTestCase {
         let output = folder.appendingPathComponent(try XCTUnwrap(result.outputFileName))
         XCTAssertTrue(fm.fileExists(atPath: output.path))
         XCTAssertNotEqual(MediaEngine.splitPointsURL(for: output), unrelated)
+    }
+
+    func testRenamePreservesExternalSidecars() async throws {
+        let library = store()
+        let project = try await load(library)
+        let old = MediaEngine.splitPointsURL(for: source)
+        let target = folder.appendingPathComponent("other.json")
+        let bytes = Data("external".utf8)
+        try bytes.write(to: old)
+        try bytes.write(to: target)
+        library.rename(project.id, to: "other")
+        XCTAssertEqual(try Data(contentsOf: old), bytes)
+        XCTAssertEqual(try Data(contentsOf: target), bytes)
+        XCTAssertEqual(library.projects.first?.videoFileName, "other (2).mp4")
+    }
+
+    func testRenameMovesOwnedSidecar() async throws {
+        let library = store()
+        let project = try await load(library)
+        library.toggleCompleted(project.id)
+        library.rename(project.id, to: "new")
+        let video = folder.appendingPathComponent("new.mp4")
+        XCTAssertEqual(MediaEngine.splitDocument(for: video)?.title, "new")
+        XCTAssertFalse(fm.fileExists(atPath: MediaEngine.splitPointsURL(for: source).path))
     }
 
     func testReplacementBeforeEnqueueCannotOverwriteNewSource() async throws {
@@ -404,6 +429,8 @@ extension ReviewRegressionTests {
         try fm.moveItem(at: index, to: saved)
         try fm.createDirectory(at: index, withIntermediateDirectories: false)
         let restored = await library.restoreFromTrash(project.id)
+        XCTAssertFalse(restored)
+        XCTAssertTrue(library.trashedVideoExists(project))
         try fm.removeItem(at: index)
         try fm.moveItem(at: saved, to: index)
         let reopened = store()
