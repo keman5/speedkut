@@ -404,15 +404,15 @@ actor MediaEngine {
     }
 
     nonisolated static func pcmURL(in cacheDir: URL, fingerprint: String) -> URL {
-        cacheDir.appendingPathComponent("audio_\(fingerprint)_48k_f32.pcm")
+        cacheDir.appendingPathComponent("audio_\(fingerprint)_pts2_48k_f32.pcm")
     }
 
     nonisolated static func pcmReadyMarkerURL(in cacheDir: URL, fingerprint: String) -> URL {
-        cacheDir.appendingPathComponent("audio_\(fingerprint)_48k_f32.pcm.ready")
+        cacheDir.appendingPathComponent("audio_\(fingerprint)_pts2_48k_f32.pcm.ready")
     }
 
     nonisolated static func waveURL(in cacheDir: URL, fingerprint: String, bins: Int) -> URL {
-        cacheDir.appendingPathComponent("wave_\(fingerprint)_peaks3_\(max(1, bins)).json")
+        cacheDir.appendingPathComponent("wave_\(fingerprint)_peaks4_\(max(1, bins)).json")
     }
 
     nonisolated static func proxyURL(in cacheDir: URL, fingerprint: String) -> URL {
@@ -468,7 +468,9 @@ actor MediaEngine {
             let name = url.lastPathComponent
             if name == PreExportCache.folderName { continue }
             if (name.hasPrefix("audio_") || name.hasPrefix("wave_") || name.hasPrefix("proxy_") || name.hasPrefix("tmp_"))
-                && (!name.contains("_\(keepFingerprint)_") || (name.hasPrefix("wave_") && !name.contains("_peaks3_"))) {
+                && (!name.contains("_\(keepFingerprint)_") ||
+                    (name.hasPrefix("audio_") && !name.contains("_pts2_")) ||
+                    (name.hasPrefix("wave_") && !name.contains("_peaks4_"))) {
                 try? fm.removeItem(at: url)
             }
         }
@@ -634,7 +636,6 @@ actor MediaEngine {
         guard reader.startReading() else { return await decodedFallback() }
 
         let targetSR = 48_000.0
-        let maxGapSamples = 48_000 * 10
         let publishStep = 24_000 // ~0.5s
         var writtenSamples = 0
         var lastPublished = 0
@@ -669,8 +670,7 @@ actor MediaEngine {
                 validIncoming = incomingCount - skip
             } else if ptsSec.isFinite && ptsSec > 0 {
                 if startSample > writtenSamples + 240 {
-                    let gap = min(maxGapSamples, startSample - writtenSamples)
-                    writtenSamples = min(maxSamples, writtenSamples + gap)
+                    writtenSamples = min(maxSamples, startSample)
                 }
             }
             if writtenSamples >= maxSamples { break }

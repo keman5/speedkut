@@ -19,7 +19,7 @@ export TEST_RUNNER_CFFIXED_USER_HOME="$work/TestUser"
 result="$work/Review.xcresult"
 status=0
 selectors=(-only-testing:SpeedCutMacTests/ReviewRegressionTests)
-minimum=18
+minimum=22
 if [[ "${1:-}" == --safety ]]; then
   selectors=()
   for test in ExternalSidecarSurvivesCopyExport RenamePreservesExternalSidecars RenameMovesOwnedSidecar \
@@ -39,6 +39,29 @@ if [[ "${1:-}" == --safety ]]; then
   done
   minimum=$((${#selectors[@]} + 14))
   selectors+=(-only-testing:SpeedCutMacTests/TimelineAndPlaybackTests)
+elif [[ "${1:-}" == --audio ]]; then
+  selectors=(-only-testing:SpeedCutMacTests/ScrubAudioEngineTests
+             -only-testing:SpeedCutMacTests/TimelineAndPlaybackTests
+             -only-testing:SpeedCutMacTests/ExportAndCacheTests/testCacheFingerprintInvalidationAndStaleReadyRejection
+             -only-testing:SpeedCutMacTests/ExportAndCacheTests/testNineClipDirectExportPreservesOriginalInTrash)
+  for test in AudioStartsAtPresentationTimeAfterLongGap NativeDelayedAudioAndStreamingTail \
+      EngineRecoversAfterInterruptedStart SilentProxyRestoresOriginalAfterEngineStop ReplayWaitsForSeekBeforeAdvancing; do
+    selectors+=("-only-testing:SpeedCutMacTests/ReviewRegressionTests/test$test")
+  done
+  for test in UncachedScrubReadsRequestedPositionAndFadesEdges StreamDecodedPCMHandlesCancelWithoutWritingValidCount \
+      DecodedAudioAssetIsPlayableViaResourceLoader MPEGTSNonZeroStartTimeAndNegativePTSAudio \
+      ChangingTransportAudioLayoutAndRate MappedPCMReplacementAndCappedExtraction; do
+    selectors+=("-only-testing:SpeedCutMacTests/DecoderAndLoaderTests/test$test")
+  done
+  minimum=33
+elif [[ "${1:-}" == --audio-gap ]]; then
+  selectors=(-only-testing:SpeedCutMacTests/ReviewRegressionTests/testAudioStartsAtPresentationTimeAfterLongGap
+             -only-testing:SpeedCutMacTests/ReviewRegressionTests/testNativeDelayedAudioAndStreamingTail
+             -only-testing:SpeedCutMacTests/DecoderAndLoaderTests/testStreamDecodedPCMHandlesCancelWithoutWritingValidCount
+             -only-testing:SpeedCutMacTests/DecoderAndLoaderTests/testMPEGTSNonZeroStartTimeAndNegativePTSAudio
+             -only-testing:SpeedCutMacTests/DecoderAndLoaderTests/testChangingTransportAudioLayoutAndRate
+             -only-testing:SpeedCutMacTests/DecoderAndLoaderTests/testMappedPCMReplacementAndCappedExtraction)
+  minimum=6
 fi
 xcodebuild -project SpeedCut.xcodeproj -scheme SpeedCutMacTests \
   -destination "platform=macOS,arch=$arch" -derivedDataPath "$work/DerivedData" \

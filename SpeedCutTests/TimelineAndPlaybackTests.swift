@@ -390,7 +390,7 @@ final class TimelineAndPlaybackTests: XCTestCase {
     }
 
     func testPlayheadBoundaryAdvanceSimulatedWithBluetoothLatency() {
-        // Pure simulation of the locked-clip playback advancement invariant with 0/25ms/220ms latency.
+        // Drive the production boundary decision with deterministic output latency.
         let clips = [
             ClipSegment(id: "c0", srcStart: 0, srcEnd: 1.0, markedDelete: false, tag: ""),
             ClipSegment(id: "c1", srcStart: 1.0, srcEnd: 2.0, markedDelete: true, tag: ""),
@@ -418,20 +418,10 @@ final class TimelineAndPlaybackTests: XCTestCase {
                 XCTAssertGreaterThanOrEqual(nextTl + 0.0001, tlTime, "Timeline time must remain monotonic at latency \(latency)")
                 tlTime = nextTl
 
-                let heardEnd = audioSec >= clip.srcEnd - 0.012
-                let rawHeadAtEnd = playhead >= clip.srcEnd - 0.004
-                var timedOut = false
-                if rawHeadAtEnd {
-                    if let ws = waitStart {
-                        timedOut = (now - ws) >= (latency + 0.05)
-                    } else {
-                        waitStart = now
-                    }
-                } else {
-                    waitStart = nil
-                }
-
-                if heardEnd || timedOut {
+                if EditorViewModel.reachedAudioBoundary(audioTime: audioSec, playhead: playhead,
+                                                         end: clip.srcEnd, latency: latency, now: now,
+                                                         waitingSince: &waitStart) {
+                    XCTAssertGreaterThanOrEqual(now - (waitStart ?? now), latency == 0 ? 0 : latency + 0.05)
                     waitStart = nil
                     if let nextIdx = ((activeIdx + 1)..<clips.count).first(where: { !clips[$0].markedDelete }) {
                         activeIdx = nextIdx

@@ -276,6 +276,91 @@ final class ReviewRegressionTests: XCTestCase {
 }
 
 extension ReviewRegressionTests {
+    func testNativeDelayedAudioAndStreamingTail() async throws {
+        let file = root.appendingPathComponent("delayed.mov")
+        try ffmpeg(["-f", "lavfi", "-i", "color=size=96x64:rate=10:duration=17",
+                    "-itsoffset", "15", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "pcm_s16le", file.path])
+        let pcm = try XCTUnwrap(MappedPCMFile(createAt: root.appendingPathComponent("tail.pcm"),
+                                              sampleCount: 18 * 48000))
+        let context = try XCTUnwrap(PCMStreamContext(mapped: pcm, initialValidSamples: 0))
+        let result = await MediaEngine.streamNativePCMAndWaveform(for: file, duration: 17, bins: 1700,
+            context: context, waveFile: nil, readyMarkerURL: nil, fingerprint: "tail")
+        XCTAssertTrue(result.completed)
+        let onset = try XCTUnwrap(pcm.samples.firstIndex { abs($0) > 0.01 })
+        XCTAssertEqual(Double(onset) / 48000, 15, accuracy: 0.002)
+        let engine = ScrubAudioEngine(sourceURL: file)
+        defer { engine.teardown() }
+        XCTAssertNotNil(engine.loadStreaming(context: context))
+        XCTAssertFalse(engine.hasSamples(at: 16.99))
+        engine.finishStreaming(context, duration: 17)
+        XCTAssertTrue(engine.hasSamples(at: 16.99))
+        XCTAssertFalse(engine.hasSamples(at: 17.5))
+        XCTAssertLessThan(context.validSampleCount, pcm.samples.count)
+    }
+
+    func testEngineRecoversAfterInterruptedStart() throws {
+        let pcm = try XCTUnwrap(MappedPCMFile(createAt: root.appendingPathComponent("restart.pcm"),
+                                              sampleCount: 48000))
+        let context = try XCTUnwrap(PCMStreamContext(mapped: pcm, initialValidSamples: 48000))
+        let engine = ScrubAudioEngine(sourceURL: source)
+        defer { engine.teardown() }
+        engine.rejectStartForTesting = true
+        XCTAssertFalse(engine.load(context: context))
+        XCTAssertFalse(engine.hasSamples(at: 0.5))
+        engine.rejectStartForTesting = false
+        engine.ensureRunning()
+        XCTAssertTrue(engine.hasSamples(at: 0.5))
+        engine.setInterrupted(true)
+        XCTAssertFalse(engine.hasSamples(at: 0.5))
+        engine.rejectStartForTesting = true
+        engine.setInterrupted(false)
+        XCTAssertFalse(engine.hasSamples(at: 0.5))
+        engine.rejectStartForTesting = false
+        engine.setInterrupted(false)
+        XCTAssertTrue(engine.hasSamples(at: 0.5))
+        engine.stopForTesting()
+        XCTAssertFalse(engine.hasSamples(at: 0.5))
+    }
+
+    func testSilentProxyRestoresOriginalAfterEngineStop() async throws {
+        try movie(source)
+        let proxy = root.appendingPathComponent("silent.mp4")
+        try ffmpeg(["-i", source.path, "-an", "-c:v", "copy", proxy.path])
+        let vm = try editor([clip(0, 2), clip(2, 4)])
+        defer { vm.teardown() }
+        let pcm = try XCTUnwrap(MappedPCMFile(createAt: root.appendingPathComponent("audio.pcm"),
+                                              sampleCount: 4 * 48000))
+        let context = try XCTUnwrap(PCMStreamContext(mapped: pcm, initialValidSamples: 4 * 48000))
+        let engine = vm.installPlaybackFixture(proxy: proxy, context: context)
+        XCTAssertTrue(vm.isUsingProxy)
+        vm.togglePlay()
+        XCTAssertTrue(vm.player.isMuted)
+        engine.stopForTesting()
+        vm.tickPlaybackForTesting()
+        XCTAssertFalse(vm.isUsingProxy)
+        XCTAssertFalse(vm.player.isMuted)
+        XCTAssertTrue(vm.isPlaying)
+        let asset = try XCTUnwrap(vm.player.currentItem?.asset as? AVURLAsset)
+        XCTAssertEqual(asset.url, source)
+        let tracks = try await asset.loadTracks(withMediaType: .audio)
+        XCTAssertFalse(tracks.isEmpty)
+    }
+
+    func testReplayWaitsForSeekBeforeAdvancing() async throws {
+        try movie(source)
+        let vm = try editor([clip(0, 0.4), clip(1, 1.4), clip(2, 2.4)])
+        defer { vm.teardown() }
+        let landed = await vm.player.seek(to: CMTime(seconds: 3.5, preferredTimescale: 600),
+                                          toleranceBefore: .zero, toleranceAfter: .zero)
+        XCTAssertTrue(landed)
+        vm.togglePlay()
+        for _ in 0..<5 { vm.tickPlaybackForTesting() }
+        XCTAssertEqual(vm.activeClipIndex, 0)
+        XCTAssertTrue(vm.isPlaying)
+        XCTAssertEqual(vm.currentTime, 0, accuracy: 0.001)
+    }
+
     func testAudioStartsAtPresentationTimeAfterLongGap() throws {
         let file = root.appendingPathComponent("delayed.mkv")
         try ffmpeg(["-f", "lavfi", "-i", "color=size=96x64:rate=10:duration=17",

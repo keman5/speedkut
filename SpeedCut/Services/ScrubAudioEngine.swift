@@ -391,6 +391,12 @@ final class ScrubAudioEngine {
     private var jumpSequence: UInt64 = 0
     private var isTornDown = false
     private var engineNeedsReconnect = false
+    private var interrupted = false
+    private var completedThrough: Double?
+    #if SPEEDCUT_REVIEW
+    var rejectStartForTesting = false
+    func stopForTesting() { engine.stop() }
+    #endif
     private var cachedOutputLatency: Double = 0
 
     private var configChangeObserver: NSObjectProtocol?
@@ -429,8 +435,8 @@ final class ScrubAudioEngine {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, !self.isTornDown, self.isReady || self.previewNode != nil else { return }
-                self.detachPreview()
+                guard let self, !self.isTornDown, self.sourceNode != nil || self.previewNode != nil else { return }
+                self.cancelPreview()
                 self.engineNeedsReconnect = true
                 self.refreshCachedLatency()
                 self.ensureRunning()
@@ -444,12 +450,8 @@ final class ScrubAudioEngine {
         ) { [weak self] notification in
             let typeVal = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
             Task { @MainActor [weak self] in
-                guard let self, !self.isTornDown, self.isReady else { return }
-                if typeVal == AVAudioSession.InterruptionType.ended.rawValue {
-                    self.engineNeedsReconnect = true
-                    self.refreshCachedLatency()
-                    self.ensureRunning()
-                }
+                guard let self, let typeVal, let type = AVAudioSession.InterruptionType(rawValue: typeVal) else { return }
+                self.setInterrupted(type == .began)
             }
         }
         routeChangeObserver = NotificationCenter.default.addObserver(
@@ -463,6 +465,22 @@ final class ScrubAudioEngine {
             }
         }
         #endif
+    }
+
+    func setInterrupted(_ value: Bool) {
+        guard !isTornDown else { return }
+        interrupted = value
+        if value {
+            cancelPreview()
+            if let state = renderState,
+               SCAtomicLoadU64(&state.shared.pointee.mode) == ScrubAudioRenderState.modeScrub {
+                SCAtomicStoreU64(&state.shared.pointee.mode, ScrubAudioRenderState.modePaused)
+            }
+            isReady = false
+        } else {
+            engineNeedsReconnect = true
+            ensureRunning()
+        }
     }
 
     private func refreshCachedLatency() {
@@ -481,6 +499,7 @@ final class ScrubAudioEngine {
         stopEngineAndDetachNode()
         renderState = nil
         isReady = false
+        completedThrough = Double(context.validSampleCount) / Self.sampleRate
         return attachContext(context) != nil
     }
 
@@ -491,7 +510,18 @@ final class ScrubAudioEngine {
         stopEngineAndDetachNode()
         renderState = nil
         isReady = false
+        completedThrough = nil
         return attachContext(context)
+    }
+
+    // Only a successful decode certifies silence between audio EOF and the video end.
+    // Leave the one-second allocation margin outside the playable range.
+    func finishStreaming(_ context: PCMStreamContext, duration: Double) {
+        guard !isTornDown, renderState?.context === context, duration.isFinite, duration > 0,
+              let frames = Int(exactly: ceil(duration * Self.sampleRate)),
+              frames <= context.mapped.samples.count - 2 else { return }
+        if context.validSampleCount < frames + 2 { context.updateValidSampleCount(frames + 2) }
+        completedThrough = duration
     }
 
     var isEngineRunning: Bool {
@@ -512,8 +542,8 @@ final class ScrubAudioEngine {
         guard isReady, engine.isRunning, let state = renderState, seconds.isFinite else { return false }
         let valid = state.context.validSampleCount
         guard valid >= 2400 else { return false }
-        let needed = max(0, Int((seconds + 0.1) * Self.sampleRate))
-        return needed < valid || valid >= state.mapped.samples.count - 4800
+        if let completedThrough { return seconds >= 0 && seconds <= completedThrough }
+        return seconds >= 0 && (seconds + 0.1) * Self.sampleRate < Double(valid)
     }
 
     @discardableResult
@@ -546,6 +576,7 @@ final class ScrubAudioEngine {
         sourceNode = node
         engine.attach(node)
         engine.connect(node, to: engine.mainMixerNode, format: format)
+        attachPreviewIfNeeded()
         engine.connect(engine.mainMixerNode, to: engine.outputNode, format: nil)
         engine.mainMixerNode.outputVolume = 1.0
         engineNeedsReconnect = false
@@ -555,8 +586,7 @@ final class ScrubAudioEngine {
             isReady = true
             return state
         } else {
-            stopEngineAndDetachNode()
-            renderState = nil
+            // Keep the context and stopped graph available for an explicit retry.
             isReady = false
             return nil
         }
@@ -594,7 +624,8 @@ final class ScrubAudioEngine {
 
     func setScrubTarget(seconds: Double) {
         guard !isTornDown, seconds.isFinite else { return }
-        ensureRunning()
+        guard !interrupted else { return }
+        if isReady { ensureRunning() }
         guard hasSamples(at: seconds), let state = renderState else {
             if let state = renderState {
                 SCAtomicStoreU64(&state.shared.pointee.mode, ScrubAudioRenderState.modePaused)
@@ -608,6 +639,15 @@ final class ScrubAudioEngine {
         SCAtomicStoreU64(&state.shared.pointee.mode, ScrubAudioRenderState.modeScrub)
     }
 
+    private func attachPreviewIfNeeded() {
+        guard previewReader != nil, previewNode == nil, !engine.isRunning,
+              let format = AVAudioFormat(standardFormatWithSampleRate: Self.sampleRate, channels: 2) else { return }
+        let node = AVAudioPlayerNode()
+        engine.attach(node)
+        engine.connect(node, to: engine.mainMixerNode, format: format)
+        previewNode = node
+    }
+
     // 一次只解码一段。等待输出期间合并拖动事件，避免快滑结束后仍播放旧位置。
     private func requestPreview(at seconds: Double) {
         guard let previewReader else { return }
@@ -619,12 +659,9 @@ final class ScrubAudioEngine {
                 self?.pendingPreview = nil
                 guard let buffer = await previewReader.read(at: target),
                       !Task.isCancelled, let self, !self.isTornDown else { return }
-                if self.previewNode == nil {
-                    let node = AVAudioPlayerNode()
-                    self.engine.attach(node)
-                    self.engine.connect(node, to: self.engine.mainMixerNode, format: buffer.format)
-                    self.previewNode = node
-                }
+                guard !self.interrupted else { return }
+                // Uncached audition can precede the first PCM context.
+                self.attachPreviewIfNeeded()
                 guard let node = self.previewNode, node.engine === self.engine,
                       !self.engine.outputConnectionPoints(for: node, outputBus: 0).isEmpty,
                       self.engine.isRunning || self.startAudioSessionAndEngine() else { return }
@@ -658,7 +695,7 @@ final class ScrubAudioEngine {
     }
 
     func startPlayback(from seconds: Double, clipEnd: Double) {
-        guard let state = renderState, isReady, seconds.isFinite, clipEnd.isFinite else { return }
+        guard let state = renderState, seconds.isFinite, clipEnd.isFinite else { return }
         ensureRunning()
         guard isReady else { return }
         let endSample = max(0, min(state.lastSampleIndex, clipEnd * Self.sampleRate))
@@ -717,34 +754,34 @@ final class ScrubAudioEngine {
         renderState = nil
     }
 
-    private func ensureRunning() {
-        guard !isTornDown, isReady, let node = sourceNode else { return }
+    func ensureRunning() {
+        guard !isTornDown, !interrupted, let node = sourceNode else { return }
         if engineNeedsReconnect {
+            cancelPreview()
+            if engine.isRunning { engine.stop() }
             detachPreview()
             guard let format = AVAudioFormat(standardFormatWithSampleRate: Self.sampleRate, channels: 1) else {
                 isReady = false
                 return
             }
-            if engine.isRunning {
-                engine.stop()
-            }
             engine.disconnectNodeOutput(node)
             engine.connect(node, to: engine.mainMixerNode, format: format)
+            attachPreviewIfNeeded()
             engine.connect(engine.mainMixerNode, to: engine.outputNode, format: nil)
             engine.mainMixerNode.outputVolume = 1.0
             engineNeedsReconnect = false
         }
-        if !engine.isRunning {
-            if startAudioSessionAndEngine() {
-                refreshCachedLatency()
-            } else {
-                // 引擎无法恢复时立即降级，让上层取消 AVPlayer 静音防止永久无声
-                isReady = false
-            }
+        if !isReady || !engine.isRunning {
+            isReady = startAudioSessionAndEngine()
+            if isReady { refreshCachedLatency() }
         }
     }
 
     private func startAudioSessionAndEngine() -> Bool {
+        guard !interrupted else { return false }
+        #if SPEEDCUT_REVIEW
+        if rejectStartForTesting { return false }
+        #endif
         do {
             #if os(iOS)
             let session = AVAudioSession.sharedInstance()
@@ -773,13 +810,14 @@ final class ScrubAudioEngine {
     }
 
     private func stopEngineAndDetachNode() {
-        detachPreview()
+        cancelPreview()
         if let state = renderState {
             SCAtomicStoreU64(&state.shared.pointee.mode, ScrubAudioRenderState.modePaused)
         }
         if engine.isRunning {
             engine.stop()
         }
+        detachPreview()
         if let node = sourceNode {
             engine.detach(node)
             sourceNode = nil
@@ -795,6 +833,7 @@ final class SeekChaser {
     private var wantedTime: CMTime = .invalid
     private var tolerance: CMTime = .zero
     private var busy: Bool = false
+    var isSeeking: Bool { busy }
     private var generation: UInt64 = 0
     #if os(macOS)
     let reversePreview = ReverseScrubPreview()

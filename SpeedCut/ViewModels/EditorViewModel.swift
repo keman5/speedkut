@@ -74,6 +74,7 @@ final class EditorViewModel: ObservableObject {
     // 媒体状态
     let asset: AVURLAsset
     let decodedPreview: DecodedPreview?
+    private let silentSource: Bool
     private let scrubAudio: ScrubAudioEngine
     private let seekChaser = SeekChaser()
     var scrubPreviewLayer: CALayer {
@@ -228,6 +229,7 @@ final class EditorViewModel: ObservableObject {
         self.project = project
         self.videoURL = videoURL
         self.wavePreview = WaveformPreview(url: videoURL, duration: max(0.5, project.duration))
+        self.silentSource = source.decoder?.info.hasAudio == false
         self.scrubAudio = ScrubAudioEngine(sourceURL: videoURL)
         self.sourceFolderURL = sourceFolderURL
         self.cacheDir = cacheDir
@@ -431,7 +433,8 @@ final class EditorViewModel: ObservableObject {
                 self.waveform = result
                 self.canSmartMark = completed
                 self.isAnalyzingWave = false
-                self.scrubMediaReady = completed && attached
+                if completed { self.scrubAudio.finishStreaming(context, duration: duration) }
+                self.scrubMediaReady = completed && (attached || self.scrubAudio.isEngineRunning)
                 self.schedulePreExport()
                 if self.scrubMediaReady {
                     self.startBackgroundProxyGeneration(url: url, decodedInfo: decodedInfo, cacheDir: cache)
@@ -475,6 +478,37 @@ final class EditorViewModel: ObservableObject {
             player.play()
         }
     }
+
+    // For non-native video, asset is the seekable DecodedAudio clock.
+    private func playWithPlayerAudio(at seconds: Double, seek: Bool = true) {
+        activePlaybackUsesScrubAudio = false
+        scrubAudio.pause()
+        let restore = isUsingProxy && !silentSource
+        if restore {
+            player.pause()
+            seekChaser.reset()
+            let original = AVPlayerItem(asset: asset)
+            original.preferredForwardBufferDuration = 1
+            player.replaceCurrentItem(with: original)
+            isUsingProxy = false
+        }
+        if restore || seek {
+            if !isUsingProxy { decodedPreview?.show(seconds, fast: false) }
+            seekChaser.show(seconds)
+        }
+        player.isMuted = false
+        player.play()
+    }
+
+    #if SPEEDCUT_REVIEW
+    func installPlaybackFixture(proxy: URL, context: PCMStreamContext) -> ScrubAudioEngine {
+        scrubMediaReady = scrubAudio.load(context: context)
+        switchPlayerToProxy(proxy)
+        return scrubAudio
+    }
+
+    func tickPlaybackForTesting() { onDisplayLinkTick(timestamp: CACurrentMediaTime()) }
+    #endif
 
     private func syncActiveClipState() {
         guard let res = resolve(timelineTime: clock.currentTime) else { return }
@@ -759,27 +793,23 @@ final class EditorViewModel: ObservableObject {
         isPlaying = true
         if let res = currentResolution {
             let clip = clips[res.index]
+            scrubAudio.ensureRunning()
             let useScrubAudio = scrubAudio.hasSamples(at: res.srcTime)
             activePlaybackClipIndex = res.index
             activePlaybackUsesScrubAudio = useScrubAudio
             playbackClipEndWaitStart = nil
             lastPlaybackDriftSeekTime = CFAbsoluteTimeGetCurrent()
-            player.isMuted = useScrubAudio
             if useScrubAudio {
+                player.isMuted = true
                 scrubAudio.startPlayback(from: res.srcTime, clipEnd: clip.srcEnd)
+                showVideoFrame(at: res.srcTime)
+                if decodedPreview == nil || isUsingProxy { player.play() }
             } else {
-                scrubAudio.pause()
-            }
-            showVideoFrame(at: res.srcTime)
-            if !useScrubAudio || decodedPreview == nil || isUsingProxy {
-                player.play()
+                playWithPlayerAudio(at: res.srcTime)
             }
         } else {
             activePlaybackClipIndex = nil
-            activePlaybackUsesScrubAudio = false
-            player.isMuted = false
-            seekExactNow()
-            player.play()
+            playWithPlayerAudio(at: 0)
         }
         haptics.light()
     }
@@ -854,6 +884,7 @@ final class EditorViewModel: ObservableObject {
     }
 
     func beginScrub(initialDx: Double) {
+        scrubAudio.ensureRunning()
         InteractionGate.shared.markActive()
         preExport.suspendForInteraction()
         cancelFingerHold()
@@ -1121,12 +1152,9 @@ final class EditorViewModel: ObservableObject {
         if activePlaybackUsesScrubAudio {
             if !scrubAudio.isEngineRunning {
                 // 紧急降级：音频引擎异常停止时立即恢复 AVPlayer 原声，杜绝永久静音
-                activePlaybackUsesScrubAudio = false
                 playbackClipEndWaitStart = nil
                 let fallbackSrc = min(clip.srcEnd, max(clip.srcStart, scrubAudio.videoTimeSeconds))
-                player.isMuted = false
-                seekChaser.show(fallbackSrc)
-                player.play()
+                playWithPlayerAudio(at: fallbackSrc)
                 return
             }
 
@@ -1142,37 +1170,40 @@ final class EditorViewModel: ObservableObject {
                 synchronizeMutedVideo(to: clampedSrc, now: nowWall)
             }
 
-            let heardEnd = audioSec >= clip.srcEnd - 0.012
-            let rawHeadAtEnd = scrubAudio.playheadSeconds >= clip.srcEnd - 0.004
-            var timedOutWaitingForTail = false
-            if rawHeadAtEnd {
-                if let waitStart = playbackClipEndWaitStart {
-                    timedOutWaitingForTail = (nowWall - waitStart) >= (scrubAudio.outputLatencySeconds + 0.05)
-                } else {
-                    playbackClipEndWaitStart = nowWall
-                }
-            } else {
-                playbackClipEndWaitStart = nil
-            }
-
-            if heardEnd || timedOutWaitingForTail {
+            if Self.reachedAudioBoundary(audioTime: audioSec, playhead: scrubAudio.playheadSeconds,
+                                         end: clip.srcEnd, latency: scrubAudio.outputLatencySeconds,
+                                         now: nowWall, waitingSince: &playbackClipEndWaitStart) {
                 playbackClipEndWaitStart = nil
                 advancePlayback(after: clipIdx, total: total)
             }
         } else {
             // 当前片段保持 AVPlayer 原声播放，绝不在片段中途硬切静音导致爆音
+            guard !seekChaser.isSeeking else { return }
             let ps = player.currentTime().seconds
-            if ps.isFinite && ps >= clip.srcStart - 0.05 && ps <= clip.srcEnd + 0.25 {
-                decodedPreview?.show(ps, fast: false)
+            let inClip = ps.isFinite && ps >= clip.srcStart - 0.05 && ps <= clip.srcEnd + 0.25
+            if inClip {
+                if !isUsingProxy { decodedPreview?.show(ps, fast: false) }
                 clock.set(tlStart + min(clip.duration, max(0, ps - clip.srcStart)))
             } else {
                 clock.set(min(tlEnd, clock.currentTime + dt))
             }
 
-            if (ps.isFinite && ps >= clip.srcEnd - 0.03) || clock.currentTime >= tlEnd - 0.005 {
+            if (inClip && ps >= clip.srcEnd - 0.03) || clock.currentTime >= tlEnd - 0.005 {
                 advancePlayback(after: clipIdx, total: total)
             }
         }
+    }
+
+    static func reachedAudioBoundary(audioTime: Double, playhead: Double, end: Double,
+                                     latency: Double, now: Double, waitingSince: inout Double?) -> Bool {
+        if audioTime >= end - 0.012 { return true }
+        guard playhead >= end - 0.004 else {
+            waitingSince = nil
+            return false
+        }
+        if let start = waitingSince { return now - start >= latency + 0.05 }
+        waitingSince = now
+        return false
     }
 
     /// PCM 主时钟持续播放。小偏差只微调静音视频的速度，避免反复跳帧。
@@ -1206,19 +1237,16 @@ final class EditorViewModel: ObservableObject {
             syncActiveClipState()
 
             let nextCovered = scrubAudio.hasSamples(at: nextClip.srcStart)
-            activePlaybackUsesScrubAudio = nextCovered
-            player.isMuted = nextCovered
+            let discontinuous = abs(nextClip.srcStart - prevClip.srcEnd) > 0.05
             if nextCovered {
+                activePlaybackUsesScrubAudio = true
+                player.isMuted = true
                 scrubAudio.jumpPlayback(to: nextClip.srcStart, clipEnd: nextClip.srcEnd)
+                if discontinuous { showVideoFrame(at: nextClip.srcStart) }
+                if decodedPreview == nil || isUsingProxy { player.play() } else { player.pause() }
             } else {
-                scrubAudio.pause()
-            }
-            // 仅在跳过已删片段（非连续切点）时才显式 seek 视频，避免连续切点产生画面卡顿
-            if abs(nextClip.srcStart - prevClip.srcEnd) > 0.05 {
-                showVideoFrame(at: nextClip.srcStart)
-            }
-            if !nextCovered || decodedPreview == nil || isUsingProxy {
-                player.play()
+                let needsAudioSeek = activePlaybackUsesScrubAudio && decodedPreview != nil
+                playWithPlayerAudio(at: nextClip.srcStart, seek: discontinuous || needsAudioSeek)
             }
         } else {
             pause()

@@ -529,7 +529,6 @@ static bool extractAudio(
     if (!d) return false;
 
     const int64_t targetSR = 48000;
-    const int64_t maxGapSamples = targetSR * 10;
     const int64_t publishStep = 24000; // ~0.5s
     int64_t cursor = 0;
     int64_t lastPublished = 0;
@@ -539,7 +538,8 @@ static bool extractAudio(
     int iter = 0;
     bool ok = true;
 
-    seekTo(d, 0.0);
+    // A fresh demuxer already has the first packets buffered. Seeking to zero
+    // on a delayed Matroska track can land in the following cluster instead.
     while ((status = nextFrame(d)) == 0) {
         if ((iter == 0 || (iter & 7) == 0) && shouldCancel && shouldCancel(ctx)) {
             ok = false;
@@ -578,12 +578,9 @@ static bool extractAudio(
             validOut = converted - srcOffset;
         } else if (isfinite(d->position) && d->position > 0) {
             // PTS 对齐：文件由 ftruncate 创建，未写区域系统已保证为零静音，直接跳过游标即可
-            int64_t ptsSample = llround(d->position * (double)targetSR);
-            if (ptsSample > cursor + 240) {
-                int64_t gap = ptsSample - cursor;
-                if (gap > maxGapSamples) gap = maxGapSamples;
-                cursor += FFMIN(gap, maxSamples - cursor);
-            }
+            double sample = d->position * (double)targetSR;
+            int64_t ptsSample = sample >= (double)maxSamples ? maxSamples : llround(sample);
+            if (ptsSample - cursor > 240) cursor = ptsSample;
         }
         if (cursor >= maxSamples) {
             status = AVERROR_EOF; // Audio can outlast the video timeline.
