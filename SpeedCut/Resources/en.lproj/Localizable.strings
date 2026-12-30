@@ -85,6 +85,8 @@
 "header.batch" = "Batch";
 "header.mode.raw" = "Full";
 "header.mode.skip" = "Skip Del";
+"preview.hide" = "Hide video preview";
+"preview.show" = "Show video preview";
 "preview.marked_banner" = "🗑 Marked to Delete · Remove in Batch";
 "preview.clip_status.delete" = "Clip #%d · Delete";
 "preview.clip_status.keep" = "Clip #%d · Keep";

@@ -138,6 +138,7 @@ else
   destination="generic/platform=iOS"
 fi
 
+bash "$ROOT_DIR/scripts/preview/build.sh"
 bash "$ROOT_DIR/scripts/codecs/build.sh" iphoneos arm64
 plist="$ROOT_DIR/SpeedCut/Info.plist"
 version_file="$ROOT_DIR/Build/SpeedCut-last.plist"

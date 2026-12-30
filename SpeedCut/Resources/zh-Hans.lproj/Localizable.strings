@@ -85,7 +85,9 @@
 "header.batch" = "批量操作";
 "header.mode.raw" = "原片预览";
 "header.mode.skip" = "跳删预览";
-"preview.marked_banner" = "🗑 已标记删除 · 批量操作中可一键移除";
+"preview.hide" = "隐藏视频预览";
+"preview.show" = "显示视频预览";
+"preview.marked_banner" = "🗑 已标记删除 · 可在批量操作中移除";
 "preview.clip_status.delete" = "片段 #%d · 待删";
 "preview.clip_status.keep" = "片段 #%d · 保留";
 "preview.analyzing_wave" = "解析波形…";

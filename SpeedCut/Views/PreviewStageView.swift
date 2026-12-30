@@ -17,6 +17,7 @@ private struct DecodedFrameView: View {
 
 struct PreviewStageView: View {
     @ObservedObject var vm: EditorViewModel
+    @AppStorage("editor.showVideoPreview") private var showVideoPreview = true
     let isLandscape: Bool
 
     var body: some View {
@@ -40,7 +41,7 @@ struct PreviewStageView: View {
                         .foregroundStyle(ClipFlowTheme.textPrimary)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                        .frame(maxWidth: max(boxSize.width, min(availW, 240)), alignment: .center)
+                        .frame(maxWidth: min(max(1, availW - 80), max(boxSize.width, 240)), alignment: .center)
                         .frame(height: titleHeight)
 
                     previewBox
@@ -49,6 +50,23 @@ struct PreviewStageView: View {
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)
+            .overlay(alignment: .topTrailing) {
+                let label = L10n.t(showVideoPreview ? "preview.hide" : "preview.show")
+                Button {
+                    showVideoPreview.toggle()
+                } label: {
+                    Image(systemName: showVideoPreview ? "eye" : "eye.slash")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 32, height: 28)
+                        .background(.black.opacity(0.7), in: Capsule())
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(label)
+                .help(label)
+            }
             .modifier(PreviewVolume(height: availH))
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -81,6 +99,22 @@ struct PreviewStageView: View {
                 DecodedFrameView(preview: preview)
             } else {
                 AVPlayerLayerView(player: vm.player, scrubPreview: vm.scrubPreviewLayer)
+            }
+
+            // 只遮住画面，保持播放器和拖动预览层挂载。
+            if !showVideoPreview {
+                Color(hex: 0x101218)
+                    .overlay {
+                        Image(systemName: "eye.slash")
+                            .resizable()
+                            .scaledToFit()
+                            .foregroundStyle(.white.opacity(0.32))
+                            .frame(maxWidth: 112, maxHeight: 80)
+                            .padding(16)
+                    }
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                    .transition(.identity)
             }
 
             // 已标删斜向红色条纹遮罩

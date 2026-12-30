@@ -102,7 +102,7 @@ final class VideoDecoder {
         return Self.rotated(raw, degrees: Int(info.rotation))
     }
 
-    private static func rotated(_ image: CGImage, degrees: Int) -> CGImage? {
+    static func rotated(_ image: CGImage, degrees: Int) -> CGImage? {
         let deg = ((degrees % 360) + 360) % 360
         guard deg != 0 else { return image }
         let srcW = image.width

@@ -902,3 +902,96 @@ extension DecoderAndLoaderTests {
         }
     }
 }
+
+#if SPEEDCUT_PREVIEW_GATE
+// 只在独立的优化构建中计时，不把 TSan 插桩开销混入换帧基线。
+extension DecoderAndLoaderTests {
+    @MainActor
+    func testMobileScrub120() async throws {
+        let normal = tempDir.appendingPathComponent("normal.mp4")
+        let portrait = tempDir.appendingPathComponent("portrait.mp4")
+        let hevc = tempDir.appendingPathComponent("hevc.mp4")
+        try runFFmpeg(["-f", "lavfi", "-i", "testsrc2=size=960x540:rate=30:duration=24",
+                       "-c:v", "libx264", "-preset", "ultrafast", "-g", "180", "-bf", "0", normal.path])
+        try runFFmpeg(["-display_rotation", "90", "-i", normal.path, "-c", "copy", portrait.path])
+        try runFFmpeg(["-i", normal.path, "-c:v", "libx265", "-x265-params", "log-level=error:pools=4",
+                       "-preset", "ultrafast", "-tag:v", "hvc1", "-g", "180", "-bf", "0", hevc.path])
+        let clip = ClipSegment(id: "track", srcStart: 0, srcEnd: 24, markedDelete: false, tag: "")
+        for file in [normal, portrait, hevc] {
+            let asset = AVURLAsset(url: file)
+            let preview = MobileScrubPreview(backgroundAllowed: { true })
+            defer { preview.reset() }
+            preview.layer.frame = CGRect(x: 0, y: 0, width: 160, height: 90)
+            preview.prepare(at: 9, asset: asset)
+            try await Task.sleep(for: .seconds(2))
+            for (phase, start, step) in [("back", 9.0, -0.075), ("forward", 0.0, 0.075), ("hot", 9.0, 0.05)] {
+                let label = "\(file.lastPathComponent) \(phase)"
+                var last = try renderedPixels(preview.layer)
+                var changed = 0, hits = 0, streak = 0, longest = 0, late = 0
+                var peak = preview.cachedBytes
+                let begin = CACurrentMediaTime()
+                for tick in 1...120 {
+                    let pos = start + Double(tick) * step
+                    if preview.hasCachedFrame(at: pos, in: clip) { hits += 1 }
+                    preview.show(pos, in: clip, asset: asset) { _ in XCTFail("Player fallback: \(label)") }
+                    let wait = begin + Double(tick) / 120 - CACurrentMediaTime()
+                    if wait > 0 {
+                        try await Task.sleep(nanoseconds: UInt64(wait * 1e9))
+                    } else { late += 1 }
+                    let current = try renderedPixels(preview.layer)
+                    if last != current {
+                        changed += 1
+                        streak = 0
+                    } else {
+                        streak += 1
+                        longest = max(longest, streak)
+                    }
+                    last = current
+                    peak = max(peak, preview.cachedBytes)
+                }
+                let elapsed = CACurrentMediaTime() - begin
+                print("SCRUB120 \(label) changed=\(changed) hits=\(hits) longestRepeat=\(longest) late=\(late) peak=\(peak) elapsed=\(elapsed)")
+                XCTAssertGreaterThanOrEqual(changed, 110, label)
+                XCTAssertGreaterThanOrEqual(hits, 110, label)
+                XCTAssertLessThanOrEqual(longest, 2, label)
+                XCTAssertLessThanOrEqual(late, 10, label)
+                XCTAssertLessThan(elapsed, 1.1, label)
+                XCTAssertLessThanOrEqual(peak, 64 * 1024 * 1024, label)
+                let image = try XCTUnwrap(preview.layer.contents) as! CGImage
+                XCTAssertEqual(max(image.width, image.height), 768, label)
+                XCTAssertEqual(image.width < image.height, file == portrait, label)
+            }
+        }
+    }
+
+    @MainActor
+    func testMobileScrubReusesDisplayedFrames() async throws {
+        let url = tempDir.appendingPathComponent("return.mp4")
+        try runFFmpeg(["-f", "lavfi", "-i", "testsrc2=size=960x540:rate=30:duration=6",
+                       "-c:v", "libx264", "-preset", "ultrafast", "-g", "180", "-bf", "0", url.path])
+        let asset = AVURLAsset(url: url)
+        let preview = MobileScrubPreview(backgroundAllowed: { true })
+        defer { preview.reset() }
+        let clip = ClipSegment(id: "fine", srcStart: 0, srcEnd: 6, markedDelete: false, tag: "")
+        preview.prepare(at: 0, asset: asset)
+        for _ in 0..<300 where !preview.hasCachedFrame(at: 1.95, in: clip) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        var images: [Int: CGImage] = [:]
+        for _ in 0..<60 {
+            for i in 0...78 {
+                let key = min(i, 78 - i)
+                let time = Double(key) / 20
+                XCTAssertTrue(preview.hasCachedFrame(at: time, in: clip))
+                preview.show(time, in: clip, asset: asset) { _ in XCTFail("Unexpected player seek") }
+                let image = try XCTUnwrap(preview.layer.contents) as! CGImage
+                if let previous = images[key] {
+                    guard previous === image else { return XCTFail("Reconverted frame at \(time)") }
+                } else { images[key] = image }
+                XCTAssertLessThanOrEqual(preview.cachedBytes, 64 * 1024 * 1024)
+            }
+        }
+        XCTAssertEqual(Set(images.values.map { ObjectIdentifier($0) }).count, 40)
+    }
+}
+#endif

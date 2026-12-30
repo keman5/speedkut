@@ -12,25 +12,25 @@ private struct ScrubWindows: Sendable {
 
     init(decoder: VideoDecoder? = nil) {
         guard let decoder else { return }
+        // 长 GOP 仍以关键帧为边界，内部再分段。不能让一页用完整个缓存。
+        let size = ScrubPixels.dimensions(decoder, maxEdge: MobileScrubPreview.maxEdge)
+        let cost = max(1, size.stride * size.height * 3 / 2)
+        let secondsPerPage = Double(max(1, MobileScrubPreview.byteLimit / 3 / cost / 20))
         var start = 0.0
         while start < decoder.info.duration && !Task.isCancelled {
-            boundaries.append(start)
             let key = decoder.nextKeyframe(at: start + 4)
-            guard key.isFinite else {
-                // 索引缺失或不完整时改用固定窗口，避免把整段长片当作一页。
-                if decoder.info.duration - start > 10 {
-                    boundaries.removeAll()
-                    return
-                }
-                break
+            let end = min(decoder.info.duration, key > start && key <= start + 10 ? key : start + 6)
+            let count = max(1, Int(ceil((end - start) / secondsPerPage)))
+            for part in 0..<count {
+                boundaries.append(start + (end - start) * Double(part) / Double(count))
             }
-            start = key > start && key <= start + 10 ? key : start + 6
+            start = end
         }
         boundaries.append(decoder.info.duration)
     }
 
     func index(at time: Double) -> Int {
-        guard !boundaries.isEmpty else { return Int(max(0, time) / 6) }
+        guard !boundaries.isEmpty else { return Int(max(0, time)) }
         var low = 0
         var high = boundaries.count - 1
         while high - low > 1 {
@@ -41,7 +41,7 @@ private struct ScrubWindows: Sendable {
     }
 
     func start(_ index: Int) -> Double {
-        guard !boundaries.isEmpty else { return Double(index) * 6 }
+        guard !boundaries.isEmpty else { return Double(index) }
         return boundaries[min(index, boundaries.count - 1)]
     }
 }
@@ -54,17 +54,22 @@ private struct ScrubPixels: Sendable {
     private let bytes: Data
     private let uses709: Bool
     private let isP3: Bool
+    private let rotation: Int
     var byteCount: Int { bytes.count }
 
-    init?(decoder: VideoDecoder, time: Double, maxEdge: Double) {
+    static func dimensions(_ decoder: VideoDecoder, maxEdge: Double) -> (width: Int, height: Int, stride: Int) {
         let sourceWidth = Double(decoder.info.width)
         let sourceHeight = Double(decoder.info.height)
-        let scale = min(1, maxEdge / max(sourceWidth, sourceHeight),
-                        sqrt(maxEdge * maxEdge * 9 / 16 / (sourceWidth * sourceHeight)))
+        let scale = min(1, maxEdge / max(sourceWidth, sourceHeight))
         let width = Int(sourceWidth * scale) & ~1
         let height = Int(sourceHeight * scale) & ~1
+        return (width, height, (width + 63) & ~63)
+    }
+
+    init?(decoder: VideoDecoder, time: Double, maxEdge: Double) {
+        let (width, height, stride) = Self.dimensions(decoder, maxEdge: maxEdge)
         guard width > 0, height > 0 else { return nil }
-        let stride = (width + 63) & ~63
+        rotation = Int(decoder.info.rotation)
         var data = Data(count: stride * height * 3 / 2)
         let ok = data.withUnsafeMutableBytes { bytes in
             guard let base = bytes.baseAddress else { return false }
@@ -112,7 +117,8 @@ private struct ScrubPixels: Sendable {
                                      rowBytes: context.bytesPerRow)
             let status = vImageConvert_420Yp8_CbCr8ToARGB8888(
                 &y, &uv, &bgra, &info, [3, 2, 1, 0], 255, vImage_Flags(kvImageDoNotTile))
-            return status == kvImageNoError ? context.makeImage() : nil
+            guard status == kvImageNoError, let raw = context.makeImage() else { return nil }
+            return VideoDecoder.rotated(raw, degrees: rotation)
         }
     }
 }
@@ -145,6 +151,11 @@ private actor ScrubPage {
             }
         }
 
+        // 预热在通用执行器转换像素，不占用顺序读页的解码器。
+        nonisolated func prepareImage() async -> CGImage? {
+            Task.isCancelled ? nil : makeImage()
+        }
+
         func makeImage() -> CGImage? {
             switch content {
             case .bitmap(let image): image
@@ -167,8 +178,8 @@ private actor ScrubPage {
         if !checkedDecoder {
             if let url = (asset as? AVURLAsset)?.url, url.isFileURL,
                let format = try? await track.load(.formatDescriptions).first,
-               format.mediaSubType.rawValue == kCMVideoCodecType_H264,
-               transform.isIdentity, !Task.isCancelled {
+               [kCMVideoCodecType_H264, kCMVideoCodecType_HEVC].contains(format.mediaSubType.rawValue),
+               transform.a * transform.d - transform.b * transform.c == 1, !Task.isCancelled {
                 decoder = VideoDecoder(url, scrubOnly: true)
                 windows = ScrubWindows(decoder: decoder)
             }
@@ -182,7 +193,7 @@ private actor ScrubPage {
         if !interactive { await InteractionGate.shared.waitIfActive() }
         guard canRead(interactive: interactive) else { return false }
         if let decoder {
-            return await readH264(decoder, start: start, duration: duration, resumeAfter: resumeAfter, interactive: interactive,
+            return await readIndexed(decoder, start: start, duration: duration, resumeAfter: resumeAfter, interactive: interactive,
                                   initialRate: initialRate, publish: publish)
         }
         guard let reader = try? AVAssetReader(asset: asset) else { return false }
@@ -227,11 +238,11 @@ private actor ScrubPage {
             next = (floor(position * rate) + 1) / rate
         }
         guard !Task.isCancelled, reader.status == .completed else { return false }
-        if !batch.isEmpty { _ = await publish(batch) }
+        if !batch.isEmpty, await publish(batch) == nil { return false }
         return true
     }
 
-    private func readH264(_ decoder: VideoDecoder, start: Double, duration: Double, resumeAfter: Double?,
+    private func readIndexed(_ decoder: VideoDecoder, start: Double, duration: Double, resumeAfter: Double?,
                           interactive: Bool, initialRate: Double,
                           publish: @MainActor ([Frame]) -> Double?) async -> Bool {
         let end = min(start + duration, decoder.info.duration)
@@ -245,12 +256,10 @@ private actor ScrubPage {
             let request = next == start ? start + 0.000001 : next
             guard !Task.isCancelled else { return false }
             let content: Frame.Content
-            // 复用快滑采样档位。只调整接下来解码的帧，折返时仍直接复用缓存。
-            let limit = rate == MobileScrubPreview.fastRate ? 640.0 : MobileScrubPreview.maxEdge
-            let maxEdge = min(limit, sqrt(22_000_000 / (max(1, end - start) * rate * 1.5) * 16 / 9))
+            let maxEdge = MobileScrubPreview.maxEdge
             if let pixels = ScrubPixels(decoder: decoder, time: request, maxEdge: maxEdge) {
                 content = .video(pixels)
-            } else if let image = decoder.image(at: request, maxSize: 640, fast: true) {
+            } else if let image = decoder.image(at: request, maxSize: maxEdge, fast: true) {
                 content = .bitmap(image)
             } else {
                 return false
@@ -269,14 +278,14 @@ private actor ScrubPage {
             let position = max(next, time - 0.5 / decoder.info.fps)
             next = (floor(position * rate + 0.000001) + 1) / rate
         }
-        if !Task.isCancelled, !batch.isEmpty { _ = await publish(batch) }
+        if !Task.isCancelled, !batch.isEmpty, await publish(batch) == nil { return false }
         return !Task.isCancelled
     }
 
     private static func thumbnail(_ buffer: CVPixelBuffer, orientation: CGAffineTransform) -> CGImage? {
         let raw = CIImage(cvPixelBuffer: buffer).transformed(by: orientation)
         let size = raw.extent.size
-        let scale = min(1, 320 / max(size.width, size.height), sqrt(320 * 180 / (size.width * size.height)))
+        let scale = min(1, MobileScrubPreview.maxEdge / max(size.width, size.height))
         let image = raw.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         // 强制在后台完成像素转换，主线程只换图。
         return context.createCGImage(image, from: image.extent, format: .BGRA8,
@@ -297,40 +306,46 @@ final class MobileScrubPreview {
     private var pages: [Int: [ScrubPage.Frame]] = [:]
     private var completePages: Set<Int> = []
     private(set) var cachedBytes = 0
-    static let byteLimit = 64 * 1024 * 1024
+    nonisolated static let byteLimit = 64 * 1024 * 1024
 
-    private func cache(_ batch: [ScrubPage.Frame], at index: Int) {
-        guard order.contains(index) else { return }
-        for frame in batch where frame.time > (pages[index]?.last?.time ?? -.infinity) {
-            let cost = frame.byteCount
-            guard cost <= Self.byteLimit else { continue }
-            // Keep the frames nearest the playhead across both native and NV12 pages.
-            while cachedBytes + cost > Self.byteLimit {
-                let anchor = target?.time ?? preparedTime
-                let candidates = pages.flatMap { key, frames -> [(Int, Bool, Double)] in
-                    guard let first = frames.first, let last = frames.last else { return [] }
-                    return [(key, true, abs(first.time - anchor)), (key, false, abs(last.time - anchor))]
-                }
-                guard let (key, front, distance) = candidates.max(by: { $0.2 < $1.2 }),
-                      distance > abs(frame.time - anchor) else { return }
-                let removed = front ? pages[key]!.removeFirst() : pages[key]!.removeLast()
+    // 保留各页连续的前缀。只裁低优先级页的尾部，续读才可以安全地从 last 开始。
+    private func makeRoom(for cost: Int, in index: Int) -> Bool {
+        guard cost <= Self.byteLimit, let rank = order.firstIndex(of: index) else { return false }
+        if cachedBytes + cost <= Self.byteLimit { return true }
+        for key in order.dropFirst(rank + 1).reversed() {
+            while cachedBytes + cost > Self.byteLimit, let removed = pages[key]?.popLast() {
+                if loadingPage == key { stopLoading() }
+                completePages.remove(key)
                 cachedBytes -= removed.byteCount
+                if pages[key]?.isEmpty == true { pages.removeValue(forKey: key) }
             }
-            pages[index, default: []].append(frame)
-            cachedBytes += cost
+            if cachedBytes + cost <= Self.byteLimit { break }
         }
+        return cachedBytes + cost <= Self.byteLimit
     }
+
+    private func cache(_ batch: [ScrubPage.Frame], at index: Int) -> Bool {
+        for frame in batch where frame.time > (pages[index]?.last?.time ?? -.infinity) {
+            guard makeRoom(for: frame.byteCount, in: index) else { return false }
+            pages[index, default: []].append(frame)
+            cachedBytes += frame.byteCount
+        }
+        return true
+    }
+
     private var order: [Int] = []
     private var loading: Task<Void, Never>?
     private var loadingPage: Int?
     private var generator: AVAssetImageGenerator?
     private var randomRead: Task<Void, Never>?
+    private var warming: Task<Void, Never>?
+    private var nextImage: (time: Double, image: CGImage)?
     private var target: (time: Double, clip: ClipSegment)?
     private var waitingForPlayer = false
     private var step = 0.0
     private var direction = 0
-    private var fast: Bool { abs(step) >= 0.075 }
-    private var previewRate: Double { fast ? Self.fastRate : 20 }
+    // 75ms 步进仍需 20 个采样点，过早降至 10 会重复上屏。
+    private var previewRate: Double { abs(step) >= 0.10 ? Self.fastRate : 20 }
     private(set) var displayedTime: Double?
     var isScrubbing: Bool { target != nil && !waitingForPlayer }
     #if os(iOS)
@@ -354,6 +369,7 @@ final class MobileScrubPreview {
 
     deinit {
         loading?.cancel()
+        warming?.cancel()
         randomRead?.cancel()
         #if os(iOS)
         if let memoryWarning { NotificationCenter.default.removeObserver(memoryWarning) }
@@ -382,7 +398,7 @@ final class MobileScrubPreview {
         let previous = target
         if previous == nil {
             // 即使省电模式已拒绝本页的后台预热，首次触摸也必须重新发起实时读取。
-            if let loadingPage, pages[loadingPage] == nil { stopLoading() }
+            if loadingPage != nil { stopLoading() }
             order.removeAll()
         }
         if previous?.clip.id != clip.id {
@@ -395,55 +411,42 @@ final class MobileScrubPreview {
             direction = step > 0 ? 1 : -1
         }
         target = (seconds, clip)
-        let hit = presentCached()
         plan(around: seconds, direction: direction)
+        let hit = presentCached()
+        if hit { warmNextFrame(in: clip, at: seconds) }
         if !hit && randomRead == nil {
             readMissing(asset, fallback: fallback)
         }
     }
 
-    // 按关键帧间隔划分窗口，减少长 GOP 重复解码。只留当前页和前后各一页。
+    // 交互只读当前页和前进方向的下一页。空闲时按距离填充，直到触达预算。
     private func plan(around seconds: Double, direction: Int) {
         let center = windows.index(at: seconds)
-        let offsets = direction < 0 ? [0, -1, 1] : [0, 1, -1]
-        let wanted = offsets.map { center + $0 }.filter { $0 >= 0 && windows.start($0) < windows.start($0 + 1) }
-        if let loadingPage, fast, pages[center] == nil {
-            let remaining = direction > 0 ? windows.start(center + 1) - seconds : seconds - windows.start(center)
-            // 当前页赶不上手势时，直接预读下一页，避免继续解码已滑过的画面。
-            let passed = (center - loadingPage) * direction > 0
-            let nearEdge = center == loadingPage && remaining < abs(step) * 10
-            if (passed || nearEdge) && wanted.contains(center + direction) && pages[center + direction] == nil {
-                stopLoading()
+        let sign = direction < 0 ? -1 : 1
+        var wanted = [center]
+        for distance in 1...4 {
+            for key in [center + sign * distance, center - sign * distance]
+                where key >= 0 && windows.start(key) < windows.start(key + 1) {
+                wanted.append(key)
             }
         }
-        if order == wanted { return }
+        guard order != wanted else { return }
         order = wanted
-        if let loadingPage, !wanted.contains(loadingPage) ||
-            (isScrubbing && direction != 0 && loadingPage == center - direction) ||
-            (loadingPage != center && pages[center] == nil && !fast) {
+        if let loadingPage, loadingPage != center,
+           (!wanted.contains(loadingPage) || (isScrubbing && loadingPage != center + direction)
+            || !completePages.contains(center)) {
             stopLoading()
         }
-        for index in pages.keys where !wanted.contains(index) {
-            evict(index)
-        }
+        for index in pages.keys where !wanted.contains(index) { evict(index) }
         loadNext()
     }
 
     private func loadNext() {
         guard loading == nil, let asset, let center = order.first else { return }
-        // 快滑时若已落后，从下一页迎接播放头。原位置由单次随机取帧兜底。
-        let ahead = center + direction
-        let remaining = direction > 0 ? windows.start(center + 1) - (target?.time ?? 0)
-                                      : (target?.time ?? 0) - windows.start(center)
-        // 倒拖已经进入缓存范围时，余下的高时间戳帧在手指后方。优先解前一页，
-        // 避免折返时重新解码整个 GOP 才能补齐已经滑过的页尾。
-        let coveredBackwards = direction < 0 && (pages[center]?.last?.time ?? -1) >= (target?.time ?? 0)
-        let nearEdge = fast && remaining < abs(step) * 12
-        let catchUp = (nearEdge || coveredBackwards) && order.contains(ahead) && !completePages.contains(ahead)
-        guard let index = catchUp ? ahead : order.first(where: { !completePages.contains($0) }) else { return }
-        // 只给当前位置和沿滑动方向即将到达的页实时优先级，反方向预热继续遵守省电门控。
-        let interactive = isScrubbing && (index == center || index == ahead)
-        if isScrubbing && !interactive { return }
+        let interactive = isScrubbing
+        guard let index = order.first(where: {
+            !completePages.contains($0) && (!interactive || $0 == center || $0 == center + direction)
+        }) else { return }
         loadingPage = index
         let resumeAfter = pages[index]?.last?.time
         loading = Task(priority: interactive ? .userInitiated : .utility) { [weak self, previewRate, reader] in
@@ -457,7 +460,7 @@ final class MobileScrubPreview {
             ) { [weak self] batch in
                 guard let self, !Task.isCancelled,
                       self.isScrubbing || !InteractionGate.shared.isUserInteracting else { return nil }
-                self.cache(batch, at: index)
+                guard self.cache(batch, at: index) else { return nil }
                 if !self.presentCached(), let target = self.target,
                    let frame = batch.min(by: { abs($0.time - target.time) < abs($1.time - target.time) }),
                    self.direction != 0, (frame.time - target.time) * Double(self.direction) <= 0,
@@ -475,8 +478,7 @@ final class MobileScrubPreview {
                 return
             }
             // 省电模式可能拒绝松手后的后台续读。保留手势中已解好的部分，下一次触摸可直接复用。
-            guard completed else { return }
-            if self.pages[index] == nil { self.pages[index] = [] }
+            guard completed, self.pages[index] != nil, self.order.contains(index) else { return }
             self.completePages.insert(index)
             self.loadNext()
         }
@@ -513,12 +515,43 @@ final class MobileScrubPreview {
         return present(frame)
     }
 
+    private func warmNextFrame(in clip: ClipSegment, at time: Double) {
+        guard direction != 0, warming == nil,
+              let frame = cachedFrame(at: time + Double(direction) * max(0.05, abs(step)), in: clip),
+              frame.time != displayedTime, frame.time != nextImage?.time,
+              case .video = frame.content else { return }
+        warming = Task(priority: .userInitiated) { [weak self] in
+            let image = await frame.prepareImage()
+            guard !Task.isCancelled, let self else { return }
+            self.warming = nil
+            if let image { self.nextImage = (frame.time, image) }
+        }
+    }
+
+    private func cancelWarming() {
+        warming?.cancel()
+        warming = nil
+        nextImage = nil
+    }
+
     @discardableResult
     private func present(_ frame: ScrubPage.Frame) -> Bool {
         guard let target, contains(frame.time, in: target.clip) else { return false }
         if let displayedTime, contains(displayedTime, in: target.clip),
            abs(displayedTime - target.time) <= abs(frame.time - target.time) { return true }
-        guard let bitmap = frame.makeImage() else { return false }
+        let ready = nextImage?.time == frame.time ? nextImage?.image : nil
+        guard let bitmap = ready ?? frame.makeImage() else { return false }
+        if ready != nil { nextImage = nil }
+        // 细搓时用展开图替换原帧，同页反复折返无需再次转换。快滑保留紧凑格式。
+        if case .video = frame.content, abs(step) <= 0.050001, let key = order.first,
+           let position = pages[key]?.firstIndex(where: { $0.time == frame.time }) {
+            let expanded = ScrubPage.Frame(time: frame.time, content: .bitmap(bitmap))
+            let extra = expanded.byteCount - frame.byteCount
+            if makeRoom(for: extra, in: key) {
+                pages[key]![position] = expanded
+                cachedBytes += extra
+            }
+        }
         layer.contents = bitmap
         displayedTime = frame.time
         return true
@@ -577,6 +610,7 @@ final class MobileScrubPreview {
     }
 
     private func discardPages() {
+        cancelWarming()
         stopLoading()
         for index in pages.keys { evict(index) }
         completePages.removeAll()
@@ -584,6 +618,7 @@ final class MobileScrubPreview {
     }
 
     func endScrub(at seconds: Double? = nil) {
+        cancelWarming()
         stopLoading()
         order.removeAll()
         step = 0
