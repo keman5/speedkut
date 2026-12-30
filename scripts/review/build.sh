@@ -3,6 +3,7 @@ set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$root"
+if [[ "${1:-}" == --ui ]]; then bash scripts/review/check-ui.sh; fi
 arch="$(uname -m)"
 if command -v go >/dev/null; then go clean -cache; fi
 bash scripts/codecs/build.sh macosx "$arch"
@@ -19,7 +20,7 @@ export TEST_RUNNER_CFFIXED_USER_HOME="$work/TestUser"
 result="$work/Review.xcresult"
 status=0
 selectors=(-only-testing:SpeedCutMacTests/ReviewRegressionTests)
-minimum=22
+minimum=25
 if [[ "${1:-}" == --safety ]]; then
   selectors=()
   for test in ExternalSidecarSurvivesCopyExport RenamePreservesExternalSidecars RenameMovesOwnedSidecar \
@@ -62,6 +63,22 @@ elif [[ "${1:-}" == --audio-gap ]]; then
              -only-testing:SpeedCutMacTests/DecoderAndLoaderTests/testChangingTransportAudioLayoutAndRate
              -only-testing:SpeedCutMacTests/DecoderAndLoaderTests/testMappedPCMReplacementAndCappedExtraction)
   minimum=6
+elif [[ "${1:-}" == --ui ]]; then
+  selectors=(-only-testing:SpeedCutMacTests/TimelineAndPlaybackTests)
+  for test in OverviewReusesWaveformFor120PlayheadSteps CoverReusesPixelsAndRejectsStaleContent \
+      PlayheadIgnoresNonFiniteTime BatchChangesPublishOnce BatchLatency SameMetadataReplacementInvalidatesEditsAndMedia; do
+    selectors+=("-only-testing:SpeedCutMacTests/ReviewRegressionTests/test$test")
+  done
+  for test in FitAndDeleteRenderAndExportOnlyRetainedSpans TimelineTracksNativeAudioAtDifferentZoomLevelsAndAfterTrim \
+      TenMinuteAudioPreservesIsolatedBurstsWithoutInterpolation; do
+    selectors+=("-only-testing:SpeedCutMacTests/DecoderAndLoaderTests/test$test")
+  done
+  for test in PreExportPruneStalePreservesActiveTempFiles PreExportQuotaProtectsActiveWritesAndEvictsReceiptWithMedia \
+      MediaCacheManagerEvictsAudioGroupAtomicallyAndKeepsRecentTemp BatchVideoReferencesPersistAndDeduplicate \
+      BatchReferencesAndFolderShareOneList NineClipDirectExportPreservesOriginalInTrash; do
+    selectors+=("-only-testing:SpeedCutMacTests/ExportAndCacheTests/test$test")
+  done
+  minimum=29
 fi
 xcodebuild -project SpeedCut.xcodeproj -scheme SpeedCutMacTests \
   -destination "platform=macOS,arch=$arch" -derivedDataPath "$work/DerivedData" \
@@ -70,7 +87,7 @@ xcodebuild -project SpeedCut.xcodeproj -scheme SpeedCutMacTests \
   'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) SPEEDCUT_REVIEW' \
   SWIFT_OPTIMIZATION_LEVEL=-O test > "$work/review.log" 2>&1 || status=$?
 echo "详细日志 $work/review.log"
-grep -E 'error: -\[|: error:|^invertAllMarks clips=|^Cache before return|Test Case .* (passed|failed) ' "$work/review.log" || true
+grep -E 'error: -\[|: error:|^Overview steps=|^invertAllMarks clips=|^Cache before return|Test Case .* (passed|failed) ' "$work/review.log" || true
 if [[ ! -d "$result" ]]; then
   tail -n 20 "$work/review.log"
   exit 1

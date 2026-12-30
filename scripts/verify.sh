@@ -48,7 +48,7 @@ if grep -rnE 'cacheDir[[:space:]]*=[[:space:]]*rootDir\.appendingPathComponent\(
 fi
 
 # 6. INV-7: 禁止在主循环或 render 中每帧读 AVAudioSession outputLatency（仅限 refreshCachedLatency）
-latency_hits="$(grep -rn 'AVAudioSession\.sharedInstance()\.outputLatency' SpeedCut/ | wc -l | tr -d ' ')"
+latency_hits="$(grep -rc 'AVAudioSession\.sharedInstance()\.outputLatency' SpeedCut/ | awk -F: '{n += $NF} END {print n+0}' || true)"
 if [[ "$latency_hits" -gt 1 ]]; then
   echo "FAIL: INV-7 violation - AVAudioSession.sharedInstance().outputLatency accessed in multiple places ($latency_hits)" >&2
   exit 1
@@ -82,6 +82,7 @@ if awk '/EditorRootView\(project:/,/\.zIndex\(10\)/' SpeedCut/Views/ProjectListV
   exit 1
 fi
 
+bash scripts/review/check-ui.sh
 echo "PASS: 静态红线扫描通过"
 
 echo "=== [2/5] 生成 Xcode 工程 ==="

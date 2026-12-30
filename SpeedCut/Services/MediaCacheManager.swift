@@ -1,13 +1,11 @@
 import AVFoundation
 import Foundation
+import ImageIO
 
 // MARK: - 编辑期后台静默预导出缓存（内容寻址 + 硬链接复用 + 自动过期/超限清理）
 
 enum PreExportCache {
     static let folderName = "PreExport"
-    private static let maxAgeSeconds: TimeInterval = 3 * 24 * 3600 // 3 天自动过期
-    private static let maxTotalBytes: Int64 = 1_500_000_000 // 全局预导出缓存上限 1.5 GB
-
     static func directory(in cacheDir: URL) -> URL {
         cacheDir.appendingPathComponent(folderName, isDirectory: true)
     }
@@ -91,51 +89,6 @@ enum PreExportCache {
     /// 导出完成或清理项目时立即移除该项目的全部预导出缓存
     static func clear(cacheDir: URL) {
         try? FileManager.default.removeItem(at: directory(in: cacheDir))
-    }
-
-    /// 应用启动时全局扫描过期与超限预导出缓存（超 3 天删除 + 按 LRU 限制总容量 <= 1.5 GB）
-    static func pruneExpired(in cacheRootDir: URL) {
-        let fm = FileManager.default
-        guard let projectDirs = try? fm.contentsOfDirectory(
-            at: cacheRootDir,
-            includingPropertiesForKeys: [.isDirectoryKey],
-            options: [.skipsHiddenFiles]
-        ) else { return }
-
-        let now = Date()
-        var surviving: [(url: URL, modDate: Date, size: Int64)] = []
-        var totalBytes: Int64 = 0
-
-        for projDir in projectDirs {
-            let preDir = directory(in: projDir)
-            guard let files = try? fm.contentsOfDirectory(
-                at: preDir,
-                includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
-                options: [.skipsHiddenFiles]
-            ) else { continue }
-
-            for file in files {
-                let vals = try? file.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
-                let mod = vals?.contentModificationDate ?? .distantPast
-                let size = Int64(vals?.fileSize ?? 0)
-                if file.lastPathComponent.hasPrefix("tmp_") || now.timeIntervalSince(mod) > maxAgeSeconds {
-                    try? fm.removeItem(at: file)
-                } else {
-                    surviving.append((file, mod, size))
-                    totalBytes += size
-                }
-            }
-        }
-
-        // 若仍超过全局容量上限，按最旧优先 LRU 淘汰
-        if totalBytes > maxTotalBytes {
-            let sorted = surviving.sorted { $0.modDate < $1.modDate }
-            for item in sorted {
-                if totalBytes <= maxTotalBytes { break }
-                try? fm.removeItem(at: item.url)
-                totalBytes -= item.size
-            }
-        }
     }
 }
 
@@ -416,5 +369,54 @@ final class PreExportCoordinator {
                 }
             }
         }
+    }
+}
+
+// Serialize cold reads so rapid scrolling cannot start dozens of JPEG decoders.
+actor ProjectCoverCache {
+    static let shared = ProjectCoverCache()
+
+    struct Request: Equatable {
+        let url: URL
+        let fingerprint: String?
+    }
+
+    private final class Entry {
+        let request: Request
+        let image: CGImage
+
+        init(_ request: Request, _ image: CGImage) {
+            self.request = request
+            self.image = image
+        }
+    }
+
+    private let images = NSCache<NSURL, Entry>()
+
+    init() {
+        images.countLimit = 96
+        images.totalCostLimit = 24 * 1024 * 1024
+    }
+
+    func invalidate(_ url: URL) {
+        images.removeObject(forKey: url as NSURL)
+    }
+
+    func image(for request: Request) -> CGImage? {
+        guard !Task.isCancelled else { return nil }
+        let key = request.url as NSURL
+        if let entry = images.object(forKey: key), entry.request == request { return entry.image }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 480,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        guard let source = CGImageSourceCreateWithURL(request.url as CFURL, nil),
+              !Task.isCancelled,
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+              !Task.isCancelled else { return nil }
+        images.setObject(Entry(request, image), forKey: key, cost: image.bytesPerRow * image.height)
+        return image
     }
 }

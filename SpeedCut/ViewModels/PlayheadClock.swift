@@ -13,11 +13,12 @@ final class PlayheadClock: ObservableObject {
     private var lastTenthBucket: Int = 0
 
     func set(_ newTime: Double) {
+        guard newTime.isFinite else { return }
         let clamped = max(0, newTime)
+        guard let bucket = Int(exactly: (clamped * 10).rounded()) else { return }
         if clamped != currentTime {
             currentTime = clamped
         }
-        let bucket = Int((clamped * 10).rounded())
         if bucket != lastTenthBucket {
             lastTenthBucket = bucket
             formattedTime = ClipFlowTheme.fmtShort(clamped)

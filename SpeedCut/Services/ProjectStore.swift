@@ -735,15 +735,9 @@ final class ProjectStore: ObservableObject {
     }
 
     private func generateCoverFile(for videoURL: URL, projectID: UUID, duration: Double) async -> String? {
-        guard let coverImage = await MediaEngine.shared.generateCover(for: videoURL, duration: duration),
-              let jpegData = coverImage.jpegData(compressionQuality: 0.78) else {
-            return nil
-        }
         let name = "\(projectID.uuidString).jpg"
         let dst = coversDir.appendingPathComponent(name)
-        guard (try? jpegData.write(to: dst, options: [.atomic])) != nil else {
-            return nil
-        }
+        guard await MediaEngine.shared.writeCover(for: videoURL, duration: duration, to: dst) else { return nil }
         return name
     }
 

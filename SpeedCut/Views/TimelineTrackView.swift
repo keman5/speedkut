@@ -75,6 +75,39 @@ enum TimelineWaveform {
     }
 }
 
+/// Owned by one editor. Only the current viewport is retained, never a whole
+/// zoomed-in timeline. Replacing clips or finished PCM peaks invalidates it.
+@MainActor
+final class TimelineWaveformCache {
+    private var track: CGRect = .null
+    private var viewportWidth: CGFloat = 0
+    private var envelopes: [Int: CGPath] = [:]
+    #if SPEEDCUT_REVIEW
+    private(set) var buildCount = 0
+    #endif
+
+    func invalidate() {
+        envelopes.removeAll(keepingCapacity: true)
+    }
+
+    func prepare(track: CGRect, viewportWidth: CGFloat) {
+        guard track != self.track || viewportWidth != self.viewportWidth else { return }
+        self.track = track
+        self.viewportWidth = viewportWidth
+        invalidate()
+    }
+
+    func path(for index: Int, build: () -> CGPath) -> CGPath {
+        if let cached = envelopes[index] { return cached }
+        #if SPEEDCUT_REVIEW
+        buildCount += 1
+        #endif
+        let result = build()
+        envelopes[index] = result
+        return result
+    }
+}
+
 struct TimelineLayout {
     let width: CGFloat
     let offset: CGFloat
@@ -170,6 +203,16 @@ struct TimelineTrackView: View {
                     )
                 }
                 .frame(width: viewportW, height: geo.size.height)
+                .overlay {
+                    if let anchor = vm.markRangeAnchor {
+                        Canvas { ctx, size in
+                            drawRange(ctx: &ctx, viewportW: size.width, offsetX: offsetX,
+                                      safeTrackW: max(1, trackW), contentTop: contentTop, trackH: trackH,
+                                      safeTotal: max(0.1, total), anchor: anchor, curTime: curTime)
+                        }
+                        .allowsHitTesting(false)
+                    }
+                }
                 #if os(macOS)
                 .task(id: tiles.map(\.time)) {
                     let times = Set(tiles.map(\.time))
@@ -334,7 +377,12 @@ struct TimelineTrackView: View {
             .onChange(of: blocked) { _, open in
                 if open { finishTrim() }
             }
-            .onDisappear { finishTrim() }
+            .onDisappear {
+                finishTrim()
+                #if os(macOS)
+                if isHoveringTrack || isHoveringHandle { NSCursor.arrow.set() }
+                #endif
+            }
             .task(id: loadingWave) {
                 // Avoid flashing a spinner over the playhead for fast segment reads.
                 showWaveProgress = false
@@ -439,6 +487,8 @@ struct TimelineTrackView: View {
                 with: .color(Color.white.opacity(0.08))
             )
 
+            let cache = vm.waveformCache
+            cache.prepare(track: trackRect, viewportWidth: viewportW)
             let binsPerSecond = Double(vm.waveformBinCount) / vm.sourceDuration
             let pointsPerSecond = safeTrackW / safeTotal
             var clipStart = 0.0
@@ -458,9 +508,12 @@ struct TimelineTrackView: View {
                 let visRect = CGRect(x: visStart, y: contentTop, width: visW, height: trackH)
 
                 if !vm.waveform.isEmpty {
-                    let envelope = TimelineWaveform.path(peaks: vm.waveform, binsPerSecond: binsPerSecond,
-                                                          sourceStart: clip.srcStart, clipX: clipStartX,
-                                                          pointsPerSecond: pointsPerSecond, visible: CGRect(x: visStart, y: waveY, width: visW, height: waveH))
+                    let envelope = cache.path(for: index) {
+                        TimelineWaveform.path(peaks: vm.waveform, binsPerSecond: binsPerSecond,
+                                              sourceStart: clip.srcStart, clipX: clipStartX,
+                                              pointsPerSecond: pointsPerSecond,
+                                              visible: CGRect(x: visStart, y: waveY, width: visW, height: waveH))
+                    }
                     layerCtx.fill(Path(envelope), with: .color(ClipFlowTheme.waveKeep))
                 } else if vm.isAnalyzingWave {
                     let first = preview.index(at: clip.srcStart + (visStart - clipStartX) / pointsPerSecond)
@@ -582,110 +635,113 @@ struct TimelineTrackView: View {
                 anchor: .center
             )
         }
+    }
 
-        // 8. 实时区间标记高亮（从标记起点到当前播放头）
-        if let anchor = vm.markRangeAnchor {
-            let curTime = clock.currentTime
-            let rangeStart = min(anchor, curTime)
-            let rangeEnd = max(anchor, curTime)
-            let startX = offsetX + CGFloat(rangeStart / safeTotal) * safeTrackW
-            let endX = offsetX + CGFloat(rangeEnd / safeTotal) * safeTrackW
-            let anchorX = offsetX + CGFloat(anchor / safeTotal) * safeTrackW
+    // The live selection follows the playhead independently of the waveform.
+    private func drawRange(ctx: inout GraphicsContext, viewportW: CGFloat, offsetX: CGFloat,
+                           safeTrackW: CGFloat, contentTop: CGFloat, trackH: CGFloat,
+                           safeTotal: Double, anchor: Double, curTime: Double) {
+        let trackRect = CGRect(x: offsetX, y: contentTop, width: safeTrackW, height: trackH)
+        let trackPath = RoundedRectangle(cornerRadius: 9).path(in: trackRect)
+        let rangeStart = min(anchor, curTime)
+        let rangeEnd = max(anchor, curTime)
+        let startX = offsetX + CGFloat(rangeStart / safeTotal) * safeTrackW
+        let endX = offsetX + CGFloat(rangeEnd / safeTotal) * safeTrackW
+        let anchorX = offsetX + CGFloat(anchor / safeTotal) * safeTrackW
 
-            if endX > startX + 1 {
-                let visStart = max(0, startX)
-                let visEnd = min(viewportW, endX)
-                let visW = visEnd - visStart
-                if visW > 0 {
-                    let visRect = CGRect(x: visStart, y: contentTop, width: visW, height: trackH)
-                    var rangeCtx = ctx
-                    rangeCtx.clip(to: trackPath)
-                    rangeCtx.clip(to: Path(visRect))
+        if endX > startX + 1 {
+            let visStart = max(0, startX)
+            let visEnd = min(viewportW, endX)
+            let visW = visEnd - visStart
+            if visW > 0 {
+                let visRect = CGRect(x: visStart, y: contentTop, width: visW, height: trackH)
+                var rangeCtx = ctx
+                rangeCtx.clip(to: trackPath)
+                rangeCtx.clip(to: Path(visRect))
 
-                    // 半透明红色底色 + 斜向条纹
-                    rangeCtx.fill(Path(visRect), with: .color(ClipFlowTheme.iosRed.opacity(0.32)))
+                // 半透明红色底色 + 斜向条纹
+                rangeCtx.fill(Path(visRect), with: .color(ClipFlowTheme.iosRed.opacity(0.32)))
 
-                    var stripePath = Path()
-                    let stripeW: CGFloat = 5
-                    let gap: CGFloat = 5
-                    let period = stripeW + gap
-                    let sStartX = floor((visRect.minX - trackH) / period) * period
-                    var sx = sStartX
-                    while sx < visRect.maxX + period {
-                        stripePath.move(to: CGPoint(x: sx, y: visRect.maxY))
-                        stripePath.addLine(to: CGPoint(x: sx + stripeW, y: visRect.maxY))
-                        stripePath.addLine(to: CGPoint(x: sx + stripeW + trackH, y: visRect.minY))
-                        stripePath.addLine(to: CGPoint(x: sx + trackH, y: visRect.minY))
-                        stripePath.closeSubpath()
-                        sx += period
-                    }
-                    rangeCtx.fill(stripePath, with: .color(ClipFlowTheme.iosRed.opacity(0.45)))
+                var stripePath = Path()
+                let stripeW: CGFloat = 5
+                let gap: CGFloat = 5
+                let period = stripeW + gap
+                let sStartX = floor((visRect.minX - trackH) / period) * period
+                var sx = sStartX
+                while sx < visRect.maxX + period {
+                    stripePath.move(to: CGPoint(x: sx, y: visRect.maxY))
+                    stripePath.addLine(to: CGPoint(x: sx + stripeW, y: visRect.maxY))
+                    stripePath.addLine(to: CGPoint(x: sx + stripeW + trackH, y: visRect.minY))
+                    stripePath.addLine(to: CGPoint(x: sx + trackH, y: visRect.minY))
+                    stripePath.closeSubpath()
+                    sx += period
+                }
+                rangeCtx.fill(stripePath, with: .color(ClipFlowTheme.iosRed.opacity(0.45)))
 
-                    // 顶部与底部亮红高亮条
-                    rangeCtx.fill(
-                        Path(CGRect(x: visStart, y: contentTop, width: visW, height: 2.5)),
-                        with: .color(ClipFlowTheme.iosRed)
+                // 顶部与底部亮红高亮条
+                rangeCtx.fill(
+                    Path(CGRect(x: visStart, y: contentTop, width: visW, height: 2.5)),
+                    with: .color(ClipFlowTheme.iosRed)
+                )
+                rangeCtx.fill(
+                    Path(CGRect(x: visStart, y: contentTop + trackH - 2.5, width: visW, height: 2.5)),
+                    with: .color(ClipFlowTheme.iosRed)
+                )
+                rangeCtx.stroke(
+                    Path(CGRect(x: startX, y: contentTop, width: endX - startX, height: trackH)),
+                    with: .color(ClipFlowTheme.iosRed),
+                    lineWidth: 1.5
+                )
+
+                // 实时区间时长胶囊
+                if visW > 44 {
+                    let spanText = L10n.f("timeline.range.span", rangeEnd - rangeStart)
+                    let resolved = rangeCtx.resolve(
+                        Text(spanText)
+                            .font(ClipFlowTheme.mono(9.5, weight: .bold))
+                            .foregroundColor(.white)
+                    )
+                    let sz = resolved.measure(in: CGSize(width: visW - 8, height: 20))
+                    let cx = (visStart + visEnd) / 2
+                    let cy = contentTop + trackH * 0.5
+                    let pillRect = CGRect(
+                        x: cx - sz.width / 2 - 6,
+                        y: cy - sz.height / 2 - 2.5,
+                        width: sz.width + 12,
+                        height: sz.height + 5
                     )
                     rangeCtx.fill(
-                        Path(CGRect(x: visStart, y: contentTop + trackH - 2.5, width: visW, height: 2.5)),
-                        with: .color(ClipFlowTheme.iosRed)
+                        Capsule().path(in: pillRect),
+                        with: .color(ClipFlowTheme.iosRed.opacity(0.95))
                     )
-                    rangeCtx.stroke(
-                        Path(CGRect(x: startX, y: contentTop, width: endX - startX, height: trackH)),
-                        with: .color(ClipFlowTheme.iosRed),
-                        lineWidth: 1.5
-                    )
-
-                    // 实时区间时长胶囊
-                    if visW > 44 {
-                        let spanText = L10n.f("timeline.range.span", rangeEnd - rangeStart)
-                        let resolved = rangeCtx.resolve(
-                            Text(spanText)
-                                .font(ClipFlowTheme.mono(9.5, weight: .bold))
-                                .foregroundColor(.white)
-                        )
-                        let sz = resolved.measure(in: CGSize(width: visW - 8, height: 20))
-                        let cx = (visStart + visEnd) / 2
-                        let cy = contentTop + trackH * 0.5
-                        let pillRect = CGRect(
-                            x: cx - sz.width / 2 - 6,
-                            y: cy - sz.height / 2 - 2.5,
-                            width: sz.width + 12,
-                            height: sz.height + 5
-                        )
-                        rangeCtx.fill(
-                            Capsule().path(in: pillRect),
-                            with: .color(ClipFlowTheme.iosRed.opacity(0.95))
-                        )
-                        rangeCtx.draw(resolved, at: CGPoint(x: cx, y: cy), anchor: .center)
-                    }
+                    rangeCtx.draw(resolved, at: CGPoint(x: cx, y: cy), anchor: .center)
                 }
             }
+        }
 
-            // 起点竖线与「起点」胶囊
-            if anchorX >= -10 && anchorX <= viewportW + 10 {
-                ctx.fill(
-                    Path(CGRect(x: anchorX - 1.25, y: contentTop, width: 2.5, height: trackH)),
-                    with: .color(ClipFlowTheme.playheadRed)
-                )
-                let label = ctx.resolve(
-                    Text(L10n.t("timeline.range.anchor"))
-                        .font(.system(size: 8.5, weight: .heavy))
-                        .foregroundColor(.white)
-                )
-                let lSize = label.measure(in: CGSize(width: 40, height: 16))
-                let lRect = CGRect(
-                    x: anchorX - lSize.width / 2 - 4,
-                    y: contentTop + 2,
-                    width: lSize.width + 8,
-                    height: lSize.height + 2
-                )
-                ctx.fill(
-                    RoundedRectangle(cornerRadius: 4).path(in: lRect),
-                    with: .color(ClipFlowTheme.playheadRed)
-                )
-                ctx.draw(label, at: CGPoint(x: anchorX, y: contentTop + 2 + lRect.height / 2), anchor: .center)
-            }
+        // 起点竖线与「起点」胶囊
+        if anchorX >= -10 && anchorX <= viewportW + 10 {
+            ctx.fill(
+                Path(CGRect(x: anchorX - 1.25, y: contentTop, width: 2.5, height: trackH)),
+                with: .color(ClipFlowTheme.playheadRed)
+            )
+            let label = ctx.resolve(
+                Text(L10n.t("timeline.range.anchor"))
+                    .font(.system(size: 8.5, weight: .heavy))
+                    .foregroundColor(.white)
+            )
+            let lSize = label.measure(in: CGSize(width: 40, height: 16))
+            let lRect = CGRect(
+                x: anchorX - lSize.width / 2 - 4,
+                y: contentTop + 2,
+                width: lSize.width + 8,
+                height: lSize.height + 2
+            )
+            ctx.fill(
+                RoundedRectangle(cornerRadius: 4).path(in: lRect),
+                with: .color(ClipFlowTheme.playheadRed)
+            )
+            ctx.draw(label, at: CGPoint(x: anchorX, y: contentTop + 2 + lRect.height / 2), anchor: .center)
         }
     }
 

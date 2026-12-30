@@ -829,7 +829,7 @@ struct ProjectListView: View {
         HStack(spacing: 12) {
             // 封面缩略图 112×63
             ZStack(alignment: .bottomTrailing) {
-                coverImage(for: project)
+                ProjectCover(url: store.coverURL(for: project), fingerprint: project.sourceFingerprint, iconSize: 20)
                     .frame(width: 112, height: 63)
                     .background(ClipFlowTheme.bgSurface)
                     .clipShape(RoundedRectangle(cornerRadius: 8))
@@ -905,23 +905,6 @@ struct ProjectListView: View {
         )
         .clipShape(RoundedRectangle(cornerRadius: 14))
         .opacity(exists ? 1.0 : 0.72)
-    }
-
-    @ViewBuilder
-    private func coverImage(for project: VideoProject) -> some View {
-        if let url = store.coverURL(for: project),
-           let image = PlatformImage(contentsOfFile: url.path) {
-            Image(platformImage: image)
-                .resizable()
-                .aspectRatio(contentMode: .fill)
-        } else {
-            ZStack {
-                ClipFlowTheme.bgSurface
-                Image(systemName: "film")
-                    .font(.system(size: 20, weight: .regular))
-                    .foregroundStyle(ClipFlowTheme.textMuted)
-            }
-        }
     }
 
     // MARK: - 扫描遮罩
@@ -1359,6 +1342,34 @@ private struct ProjectMetadataView: View {
     }
 }
 
+private struct ProjectCover: View {
+    let url: URL?
+    let fingerprint: String?
+    let iconSize: CGFloat
+    @State private var loaded: (request: ProjectCoverCache.Request, image: CGImage)?
+
+    var body: some View {
+        let request = url.map { ProjectCoverCache.Request(url: $0, fingerprint: fingerprint) }
+        Group {
+            if let loaded, loaded.request == request {
+                Image(decorative: loaded.image, scale: 1)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+            } else {
+                Image(systemName: "film")
+                    .font(.system(size: iconSize, weight: .regular))
+                    .foregroundStyle(ClipFlowTheme.textMuted)
+            }
+        }
+        .task(id: request) {
+            guard let request else { loaded = nil; return }
+            let image = await ProjectCoverCache.shared.image(for: request)
+            guard !Task.isCancelled else { return }
+            loaded = image.map { (request, $0) }
+        }
+    }
+}
+
 private struct GridProjectCardView: View {
     let project: VideoProject
     let exists: Bool
@@ -1373,16 +1384,7 @@ private struct GridProjectCardView: View {
                 .aspectRatio(16.0 / 9.0, contentMode: .fit)
                 .background(ClipFlowTheme.bgSurface)
                 .overlay {
-                    if let coverURL,
-                       let image = PlatformImage(contentsOfFile: coverURL.path) {
-                        Image(platformImage: image)
-                            .resizable()
-                            .aspectRatio(contentMode: .fill)
-                    } else {
-                        Image(systemName: "film")
-                            .font(.system(size: 24, weight: .regular))
-                            .foregroundStyle(ClipFlowTheme.textMuted)
-                    }
+                    ProjectCover(url: coverURL, fingerprint: project.sourceFingerprint, iconSize: 24)
                 }
                 .clipped()
                 .overlay(alignment: .topLeading) {
@@ -1476,11 +1478,11 @@ private struct TrashSheetView: View {
     @State private var restoreErrorMessage: String?
     @State private var showRestoreError = false
 
+    @State private var deletedFormatter = RelativeDateTimeFormatter()
+
     private func relativeDeletedText(for date: Date?) -> String {
-        let f = RelativeDateTimeFormatter()
-        f.locale = languageManager.locale
-        f.unitsStyle = .full
-        let rel = f.localizedString(for: date ?? Date(), relativeTo: Date())
+        if deletedFormatter.locale != languageManager.locale { deletedFormatter.locale = languageManager.locale }
+        let rel = deletedFormatter.localizedString(for: date ?? Date(), relativeTo: Date())
         return L10n.f("list.trash.deleted_at", rel)
     }
 
@@ -1644,21 +1646,7 @@ private struct TrashSheetView: View {
 
         return HStack(spacing: 12) {
             ZStack(alignment: .bottomTrailing) {
-                Group {
-                    if let url = store.coverURL(for: project),
-                       let image = PlatformImage(contentsOfFile: url.path) {
-                        Image(platformImage: image)
-                            .resizable()
-                            .aspectRatio(contentMode: .fill)
-                    } else {
-                        ZStack {
-                            ClipFlowTheme.bgSurface
-                            Image(systemName: "film")
-                                .font(.system(size: 18, weight: .regular))
-                                .foregroundStyle(ClipFlowTheme.textMuted)
-                        }
-                    }
-                }
+                ProjectCover(url: store.coverURL(for: project), fingerprint: project.sourceFingerprint, iconSize: 18)
                 .frame(width: 96, height: 54)
                 .background(ClipFlowTheme.bgSurface)
                 .clipShape(RoundedRectangle(cornerRadius: 8))

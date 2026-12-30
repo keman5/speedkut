@@ -173,10 +173,6 @@ extension NSImage {
             properties: [.compressionFactor: compressionQuality]
         )
     }
-
-    func preparingForDisplay() -> NSImage? {
-        self
-    }
 }
 
 extension Image {

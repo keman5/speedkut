@@ -266,7 +266,19 @@ actor MediaEngine {
     }
 
     /// 生成项目列表封面图（480×270，取 min(1.0, duration * 0.3)）
-    func generateCover(for url: URL, duration: Double) async -> PlatformImage? {
+    func writeCover(for url: URL, duration: Double, to destination: URL) async -> Bool {
+        guard let cover = await generateCover(for: url, duration: duration),
+              let jpeg = cover.jpegData(compressionQuality: 0.78), !Task.isCancelled else { return false }
+        do {
+            try jpeg.write(to: destination, options: .atomic)
+            await ProjectCoverCache.shared.invalidate(destination)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private func generateCover(for url: URL, duration: Double) async -> PlatformImage? {
         let asset = await AVURLAsset.editingAsset(for: url)
         let targetSec = min(1.0, max(0, duration * 0.3))
         if !(await asset.supportsEditing) {
@@ -304,100 +316,6 @@ actor MediaEngine {
         guard w > 1, h > 1 else { return 16.0 / 9.0 }
         return w / h
     }
-
-    /// 并发流式生成视频时间轴缩略图（独立于 Actor，使用关键帧容差加速，分批回调）
-    nonisolated static func generateThumbnails(
-        for url: URL,
-        duration: Double,
-        count: Int,
-        cacheDir: URL? = nil,
-        onBatch: @escaping @Sendable ([(Int, PlatformImage)]) -> Void
-    ) async -> [Int: PlatformImage] {
-        let safeCount = max(1, count)
-        let fm = FileManager.default
-        if let cacheDir {
-            try? fm.createDirectory(at: cacheDir, withIntermediateDirectories: true)
-        }
-
-        // 先尝试从磁盘缓存秒读（并在后台线程完成位图预解码，避免主线程 Canvas 绘制时再解 JPEG）
-        var results: [Int: PlatformImage] = [:]
-        var missingIndices: [Int] = []
-        if let cacheDir {
-            var cachedBatch: [(Int, PlatformImage)] = []
-            for idx in 0..<safeCount {
-                if Task.isCancelled { return results }
-                let fileURL = cacheDir.appendingPathComponent("\(idx).jpg")
-                if let rawImg = PlatformImage(contentsOfFile: fileURL.path) {
-                    let img = rawImg.preparingForDisplay() ?? rawImg
-                    results[idx] = img
-                    cachedBatch.append((idx, img))
-                } else {
-                    missingIndices.append(idx)
-                }
-            }
-            if !cachedBatch.isEmpty {
-                onBatch(cachedBatch)
-            }
-            if missingIndices.isEmpty {
-                return results
-            }
-        } else {
-            missingIndices = Array(0..<safeCount)
-        }
-
-        let asset = await AVURLAsset.editingAsset(for: url)
-        let decoder = await asset.supportsEditing ? nil : VideoDecoder(url)
-        let generator = AVAssetImageGenerator(asset: asset)
-        generator.appliesPreferredTrackTransform = true
-        generator.maximumSize = CGSize(width: 120, height: 72)
-        // 放宽容差至关键帧对齐，跳过帧间解码
-        generator.requestedTimeToleranceBefore = .positiveInfinity
-        generator.requestedTimeToleranceAfter = .positiveInfinity
-
-        // 逐帧协作式解码（绝不一次性向 mediaserverd 塞入 60 个 4K 解码请求阻塞 AVPlayer.seek）：
-        // 用户一旦触摸轨道，立即在当前 1 帧结束后挂起让路
-        let step = duration / Double(safeCount)
-        var pendingBatch: [(Int, PlatformImage)] = []
-
-        for idx in missingIndices {
-            if Task.isCancelled { break }
-            await InteractionGate.shared.waitIfActive()
-            if Task.isCancelled { break }
-
-            let sec = min(duration, (Double(idx) + 0.5) * step)
-            let cm = CMTime(seconds: sec, preferredTimescale: 600)
-            let frame: CGImage?
-            if let decoder {
-                frame = decoder.image(at: sec, maxSize: 120)
-            } else {
-                frame = try? await generator.image(at: cm).image
-            }
-            if let cgImage = frame {
-                let rawImg = PlatformImage(cgImage: cgImage)
-                if let cacheDir, let data = rawImg.jpegData(compressionQuality: 0.65) {
-                    let dst = cacheDir.appendingPathComponent("\(idx).jpg")
-                    try? data.write(to: dst, options: [.atomic])
-                }
-                let readyImg = rawImg.preparingForDisplay() ?? rawImg
-                results[idx] = readyImg
-                pendingBatch.append((idx, readyImg))
-
-                if pendingBatch.count >= 4 {
-                    onBatch(pendingBatch)
-                    pendingBatch.removeAll(keepingCapacity: true)
-                }
-            }
-        }
-
-        if !pendingBatch.isEmpty {
-            onBatch(pendingBatch)
-        }
-        return results
-    }
-
-    nonisolated static let pcmFileName = "audio_48k_f32.pcm"
-    nonisolated static let pcmReadyMarkerName = "audio_48k_f32.pcm.ready"
-    nonisolated static let proxyFileName = "proxy_720p_allintra.mp4"
 
     nonisolated static func sourceFingerprint(for url: URL) -> String {
         PreExportCache.sourceStamp(for: url)

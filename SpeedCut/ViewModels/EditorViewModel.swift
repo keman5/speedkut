@@ -89,9 +89,16 @@ final class EditorViewModel: ObservableObject {
     let wavePreview: WaveformPreview
     private var waveformViewport: Double = 400
     private var requestedSecond: Int?
+    let waveformCache = TimelineWaveformCache()
     @Published private(set) var waveform: [Float] = [] {
-        didSet { if !waveform.isEmpty { wavePreview.finish() } }
+        didSet {
+            waveformCache.invalidate()
+            if !waveform.isEmpty { wavePreview.finish() }
+        }
     }
+    #if SPEEDCUT_REVIEW
+    func setWaveformForTesting(_ peaks: [Float]) { waveform = peaks }
+    #endif
     var waveformBinCount: Int { MediaEngine.waveformBins(duration: sourceDuration) }
     @Published var videoAspectRatio: CGFloat = 16.0 / 9.0
     @Published private(set) var isAnalyzingWave: Bool = false {
@@ -125,6 +132,7 @@ final class EditorViewModel: ObservableObject {
     }
     @Published var clips: [ClipSegment] {
         didSet {
+            waveformCache.invalidate()
             syncActiveClipState()
             requestVisibleWaveform(force: true)
             if !isTrimmingBoundary {

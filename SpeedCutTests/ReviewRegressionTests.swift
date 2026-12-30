@@ -1,6 +1,7 @@
 #if SPEEDCUT_REVIEW
 import AVFoundation
 import Combine
+import SwiftUI
 import XCTest
 @testable import SpeedCutMac
 
@@ -72,6 +73,89 @@ final class ReviewRegressionTests: XCTestCase {
         }
         XCTFail("Export timed out")
         return try XCTUnwrap(manager.jobs.first)
+    }
+
+    func testOverviewReusesWaveformFor120PlayheadSteps() throws {
+        let vm = try editor([clip(0, 3600)])
+        defer { vm.teardown() }
+        let peaks = (0..<vm.waveformBinCount).map { Float($0 % 257) / 256 }
+        vm.setWaveformForTesting(peaks)
+        vm.toggleTimelineFit()
+        XCTAssertTrue(vm.fitsTimeline)
+        let size = CGSize(width: 960, height: 180)
+        let host = NSHostingView(rootView: TimelineTrackView(vm: vm, clock: vm.clock)
+            .frame(width: size.width, height: size.height))
+        let window = NSWindow(contentRect: CGRect(origin: .zero, size: size),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        func draw() {
+            host.layoutSubtreeIfNeeded()
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+        }
+        draw()
+        let cache = vm.waveformCache
+        XCTAssertEqual(cache.buildCount, 1)
+        var samples = [Double]()
+        for step in 1...120 {
+            let start = CACurrentMediaTime()
+            vm.currentTime = Double(step) * 15
+            host.layoutSubtreeIfNeeded()
+            host.displayIfNeeded()
+            samples.append((CACurrentMediaTime() - start) * 1000)
+            // Force a pixel readback separately: copying the bitmap is not playback work.
+            draw()
+        }
+        let p99 = samples.sorted()[118]
+        print("Overview steps=120 bins=\(peaks.count) builds=\(cache.buildCount) p99_ms=\(p99)")
+        XCTAssertLessThan(p99, 2)
+        XCTAssertEqual(cache.buildCount, 1)
+        let pixel = try XCTUnwrap(bitmap.colorAt(x: bitmap.pixelsWide / 2, y: bitmap.pixelsHigh / 2)?.usingColorSpace(.sRGB))
+        XCTAssertGreaterThan(pixel.redComponent, 0.8)
+        vm.setWaveformForTesting(Array(repeating: 0, count: peaks.count))
+        draw()
+        XCTAssertEqual(cache.buildCount, 2)
+        vm.clips = [clip(0, 900), clip(1800, 3600)]
+        draw()
+        XCTAssertEqual(cache.buildCount, 4)
+        vm.toggleTimelineFit()
+        draw()
+        XCTAssertGreaterThan(cache.buildCount, 4)
+    }
+
+    func testCoverReusesPixelsAndRejectsStaleContent() async throws {
+        let library = store()
+        let project = try await load(library)
+        let url = try XCTUnwrap(library.coverURL(for: project))
+        let cache = ProjectCoverCache()
+        let request = ProjectCoverCache.Request(url: url, fingerprint: project.sourceFingerprint)
+        let initial = await cache.image(for: request)
+        let image = try XCTUnwrap(initial)
+        XCTAssertLessThanOrEqual(max(image.width, image.height), 480)
+        let repeated = await cache.image(for: request)
+        XCTAssertTrue(image === repeated)
+        let replacement = root.appendingPathComponent("portrait.mp4")
+        try movie(replacement, size: "180x320")
+        let written = await MediaEngine.shared.writeCover(for: replacement, duration: 4, to: url)
+        XCTAssertTrue(written)
+        let changed = ProjectCoverCache.Request(url: url, fingerprint: MediaEngine.sourceFingerprint(for: replacement))
+        let reloaded = await cache.image(for: changed)
+        let portrait = try XCTUnwrap(reloaded)
+        XCTAssertGreaterThan(portrait.height, portrait.width)
+        try fm.removeItem(at: url)
+        await cache.invalidate(url)
+        let missing = await cache.image(for: changed)
+        XCTAssertNil(missing)
+    }
+
+    func testPlayheadIgnoresNonFiniteTime() {
+        let clock = PlayheadClock()
+        clock.set(3.5)
+        for bad in [Double.nan, .infinity, -.infinity, .greatestFiniteMagnitude] {
+            clock.set(bad)
+            XCTAssertEqual(clock.currentTime, 3.5)
+        }
     }
 
     func testExternalSidecarSurvivesCopyExport() async throws {
