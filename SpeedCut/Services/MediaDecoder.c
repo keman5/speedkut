@@ -94,10 +94,12 @@ static bool fullRange(int format, enum AVColorRange range) {
            format == AV_PIX_FMT_YUVJ444P || format == AV_PIX_FMT_YUVJ440P || format == AV_PIX_FMT_YUVJ411P;
 }
 
-SCDecoder *SCOpen(const char *path, bool audio, SCMediaInfo *info) {
+static SCDecoder *openDecoder(const char *path, bool audio, SCMediaInfo *info, bool rawVideo) {
     SCDecoder *d = av_mallocz(sizeof(*d));
     if (!d) return NULL;
-    if (avformat_open_input(&d->file, path, NULL, NULL) < 0 ||
+    AVDictionary *options = NULL;
+    if (rawVideo && av_dict_set(&options, "ignore_editlist", "1", 0) < 0) goto fail;
+    if (avformat_open_input(&d->file, path, NULL, rawVideo ? &options : NULL) < 0 || options ||
         avformat_find_stream_info(d->file, NULL) < 0) goto fail;
 
     int video = av_find_best_stream(d->file, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
@@ -109,6 +111,11 @@ SCDecoder *SCOpen(const char *path, bool audio, SCMediaInfo *info) {
     if (!isfinite(d->fps) || d->fps < 1 || d->fps > 240) d->fps = 30;
     d->origin = d->file->start_time == AV_NOPTS_VALUE ? 0 : d->file->start_time / (double)AV_TIME_BASE;
     double duration = d->file->duration / (double)AV_TIME_BASE;
+    if (rawVideo) {
+        if (v->start_time != 0 || v->duration <= 0) goto fail;
+        d->origin = 0;
+        duration = v->duration * av_q2d(v->time_base);
+    }
     // A negative AAC lead-in can set the container start before movie zero.
     // Keep a common origin for both decoders and preserve genuinely shifted video.
     if (d->origin < 0 && v->start_time == 0 && sound >= 0) {
@@ -186,8 +193,17 @@ SCDecoder *SCOpen(const char *path, bool audio, SCMediaInfo *info) {
     d->position = -1;
     return d;
 fail:
+    av_dict_free(&options);
     SCClose(d);
     return NULL;
+}
+
+SCDecoder *SCOpen(const char *path, bool audio, SCMediaInfo *info) {
+    return openDecoder(path, audio, info, false);
+}
+
+SCDecoder *SCOpenRawVideo(const char *path, SCMediaInfo *info) {
+    return openDecoder(path, false, info, true);
 }
 
 double SCVideoFrameTime(const SCDecoder *d) {

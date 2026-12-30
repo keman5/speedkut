@@ -67,7 +67,7 @@ struct ExportJob: Identifiable, Codable, Equatable {
     var renderedFile: ExportFileStamp? = nil
     var preferCheckpoints: Bool? = nil
     var forceReencode: Bool? = nil
-    static let currentMixedRevision = 9
+    static let currentMixedRevision = 10
     var mixedFallback: String? = nil
     var mixedExportRevision: Int? = nil
     var chunkModes: [Int: ExportEncodingMode]? = nil
@@ -642,6 +642,7 @@ final class ExportManager: ObservableObject {
         userPausedJobIDs.remove(id)
         cancelledJobIDs.remove(id)
         retriedInterruptions.remove(id)
+        jobs[idx] = restoringProgress(of: jobs[idx])
         jobs[idx].activeRunStartedAt = nil
         jobs[idx].status = .queued
         jobs[idx].pauseReason = nil
@@ -720,6 +721,9 @@ final class ExportManager: ObservableObject {
 
     #if os(iOS)
     private func handleDidEnterBackground() {
+        // A new background cycle can cause another late media interruption.
+        // Keep the one-retry limit for repeated errors within the same cycle.
+        if let activeJobID { retriedInterruptions.remove(activeJobID) }
         isPausingForBackground = false
         syncRuntimeState()
         guard hasRunningJob else { return }
@@ -823,6 +827,7 @@ final class ExportManager: ObservableObject {
         var changed = false
         for idx in jobs.indices {
             if jobs[idx].status == .paused && jobs[idx].pauseReason == .background {
+                jobs[idx] = restoringProgress(of: jobs[idx])
                 jobs[idx].activeRunStartedAt = nil
                 jobs[idx].status = .queued
                 jobs[idx].pauseReason = nil
@@ -1318,6 +1323,7 @@ final class ExportManager: ObservableObject {
         let muxStage = L10n.t("export.stage.mux")
         updateJob(jobID, runToken: runToken) { job in
             job.stageDetail = directStage
+            job.progress = 0
             job.mixedFallback = nil
             job.encodingMode = .pending
         }
@@ -1345,7 +1351,7 @@ final class ExportManager: ObservableObject {
             }
             if let mixedAsset {
                 let output = try await MediaEngine.exportMixed(sourceURL: sourceURL, asset: mixedAsset, clips: keptClips,
-                    outputDir: jobDir, sessionBox: sessionBox, progressHandler: progress)
+                    outputDir: jobDir, sessionBox: sessionBox, resumeSource: snapshot.sourceIdentity, progressHandler: progress)
                 if output == nil {
                     updateJob(jobID, runToken: runToken) { $0.mixedFallback = "composition" }
                 }
@@ -1877,6 +1883,23 @@ final class ExportManager: ObservableObject {
         try? fileManager.removeItem(at: directoryForJob(id))
     }
 
+    // In-memory foreground resume must follow the same rules as a cold start.
+    // A partial mux has no reusable output, even if its last callback said 95%.
+    func restoringProgress(of snapshot: ExportJob) -> ExportJob {
+        var job = snapshot
+        let valid = validCheckpoints(for: job)
+        job.checkpoints = valid
+        job.completedChunkIndices = valid.keys.sorted()
+        if renderedURL(for: job) != nil {
+            job.progress = 0.96
+        } else {
+            job.renderedFile = nil
+            job.progress = Self.computeProgress(chunks: job.chunks, completed: Set(valid.keys),
+                activeChunkIndex: nil, activeChunkProgress: 0, chunkWeight: Self.chunkWeight(for: job))
+        }
+        return job
+    }
+
     private func loadManifest() {
         var decoded: [ExportJob]
         do {
@@ -1939,22 +1962,7 @@ final class ExportManager: ObservableObject {
                 decoded[idx].stageDetail = nil
             }
             if decoded[idx].status != .completed {
-                let valid = validCheckpoints(for: decoded[idx])
-                let validIndices = valid.keys.sorted()
-                decoded[idx].checkpoints = valid
-                decoded[idx].completedChunkIndices = validIndices
-                if renderedURL(for: decoded[idx]) != nil {
-                    decoded[idx].progress = 0.96
-                    continue
-                }
-                let weight = Self.chunkWeight(for: decoded[idx])
-                decoded[idx].progress = Self.computeProgress(
-                    chunks: decoded[idx].chunks,
-                    completed: Set(validIndices),
-                    activeChunkIndex: nil,
-                    activeChunkProgress: 0,
-                    chunkWeight: weight
-                )
+                decoded[idx] = restoringProgress(of: decoded[idx])
             }
         }
         jobs = decoded

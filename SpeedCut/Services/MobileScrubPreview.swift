@@ -484,7 +484,10 @@ final class MobileScrubPreview {
         target = (seconds, clip)
         let wasFastMiss = fastMiss
         fastMiss = fastMovement && !hasCachedFrame(at: seconds, in: clip)
-        if fastMiss != wasFastMiss { order.removeAll() }
+        if fastMiss != wasFastMiss {
+            if wasFastMiss { stopLoading() }
+            order.removeAll()
+        }
         plan(around: seconds, direction: direction)
         let hit = presentCached()
         // A fast swipe can stop between pages. Use the nearest retained sample
@@ -526,7 +529,7 @@ final class MobileScrubPreview {
         guard loading == nil, let asset, let center = order.first else { return }
         // 单个在途读取不随每次跨页取消。下次触摸直接取最新目标，不排队追赶历史位置。
         if fastMiss, let target {
-            let tolerance = min(5, abs(step))
+            let tolerance = min(5, abs(step) * 3)
             loading = Task(priority: .userInitiated) { [weak self, reader] in
                 let frame = await reader.sample(at: target.time, tolerance: tolerance)
                 guard let self else { return }
@@ -539,6 +542,9 @@ final class MobileScrubPreview {
                    self.contains(frame.time, in: latest.clip) {
                     self.remember(frame)
                     self.present(frame)
+                }
+                if let latest = self.target, latest.time != target.time || latest.clip.id != target.clip.id {
+                    self.loadNext()
                 }
             }
             return

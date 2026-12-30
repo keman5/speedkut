@@ -77,9 +77,9 @@ final class VideoDecoder {
     let info: SCMediaInfo
     private let handle: OpaquePointer
 
-    init?(_ url: URL, scrubOnly: Bool = false) {
+    init?(_ url: URL, scrubOnly: Bool = false, rawVideo: Bool = false) {
         var metadata = SCMediaInfo()
-        guard url.isFileURL, let handle = SCOpen(url.path, false, &metadata) else { return nil }
+        guard url.isFileURL, let handle = rawVideo ? SCOpenRawVideo(url.path, &metadata) : SCOpen(url.path, false, &metadata) else { return nil }
         self.handle = handle
         info = metadata
         if scrubOnly { SCConfigureScrubDecoder(handle) }

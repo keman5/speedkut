@@ -440,8 +440,8 @@
 			projectRoot = "";
 			targets = (
 				C52E04DF7642332E596A7D9B /* SpeedCut */,
-				FC9882EF2D3EC14DF7194F6C /* SpeedCutIOSTests */,
 				31D5F4E47A6B21DF21241705 /* SpeedCutMac */,
+				FC9882EF2D3EC14DF7194F6C /* SpeedCutIOSTests */,
 				D2F95803D7ADDF219AC9F375 /* SpeedCutMacTests */,
 			);
 		};

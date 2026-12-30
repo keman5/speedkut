@@ -63,7 +63,20 @@ struct ExportTimeline: Sendable {
     // Edit lists can hide pre-roll without removing it. Only copy complete GOPs.
     // Keep the user's cuts fixed when the sync sample is missing or unknown.
     static func canCopyVideo(source: URL, track: AVAssetTrack, ranges: [CMTimeRange]) async -> Bool {
-        await copyableRanges(source: source, track: track, ranges: ranges, requireAll: true).allSatisfy { $0 }
+        // A cut at movie zero can still land seconds after the first IDR.
+        // Check retained edit starts as well, including those inside a clip.
+        if let segments = try? await track.load(.segments),
+           let formats = try? await track.load(.formatDescriptions), formats.first?.mediaSubType == .h264,
+           (try? await track.load(.requiresFrameReordering)) == false {
+            let starts = segments.compactMap { segment -> Double? in
+                let map = segment.timeMapping
+                guard !segment.isEmpty, map.source.start > .zero,
+                      ranges.contains(where: { $0.containsTime(map.target.start) }) else { return nil }
+                return map.source.start.seconds
+            }
+            if !starts.isEmpty, !SCVideoCutsAreSync(source.path, starts, Int32(starts.count)) { return false }
+        }
+        return await copyableRanges(source: source, track: track, ranges: ranges, requireAll: true).allSatisfy { $0 }
     }
 
     // One demuxer probe for all distinct cut points. A failed seek invalidates
@@ -115,7 +128,8 @@ struct ExportTimeline: Sendable {
         return CMTimeRange(start: available.start, duration: duration)
     }
 
-    static func smartParts(source: URL, track: AVAssetTrack, clips: [ClipSegment]) async -> [RenderPart]? {
+    static func smartParts(source: URL, track: AVAssetTrack, clips: [ClipSegment],
+                           splitEdits: Bool = false) async -> [RenderPart]? {
         guard let segments = try? await track.load(.segments), !segments.isEmpty,
               let traits = try? await track.load(.mediaCharacteristics), !traits.contains(.containsHDRVideo),
               let formats = try? await track.load(.formatDescriptions), !formats.isEmpty,
@@ -159,7 +173,8 @@ struct ExportTimeline: Sendable {
             let offset = edit.source.start - edit.target.start
             if segments.count == 1 && offset == .zero && (time == bounds.start || time == bounds.end) { return time }
             if let point = indexedPoint(time, offset: offset, direction: direction),
-               edit.target.containsTime(point) { return point }
+               edit.target.containsTime(point) ||
+               (splitEdits && direction < 0 && point == edit.target.end) { return point }
             guard let cursor = track.makeSampleCursor(presentationTimeStamp: time + offset) else { return nil }
             for _ in 0..<600 {
                 let point = cursor.presentationTimeStamp - offset
@@ -180,7 +195,15 @@ struct ExportTimeline: Sendable {
             let selection = range(start: clip.srcStart, duration: clip.duration)
             let span = CMTimeRangeGetIntersection(selection, otherRange: bounds)
             guard span.duration > .zero, !Task.isCancelled else { return nil }
-            var candidate: Int?
+            func plan(_ piece: CMTimeRange, verified: Bool) {
+                var candidate: Int?
+                if verified, let start = inward(piece.start, direction: 1),
+                   let end = inward(piece.end, direction: -1), end > start {
+                    candidate = candidates.count
+                    candidates.append(CMTimeRange(start: start, end: end))
+                }
+                selections.append((piece, cursor + (piece.start - selection.start), candidate))
+            }
             var covered = span.start
             for segment in segments {
                 let map = segment.timeMapping
@@ -188,18 +211,36 @@ struct ExportTimeline: Sendable {
                 guard overlap.duration > .zero else { continue }
                 guard !segment.isEmpty, map.source.start.isNumeric, map.source.duration == map.target.duration,
                       overlap.start == covered else { break }
+                if splitEdits { plan(overlap, verified: true) }
                 covered = overlap.end
             }
-            if covered == span.end, let start = inward(span.start, direction: 1),
-               let end = inward(span.end, direction: -1), end > start {
-                candidate = candidates.count
-                candidates.append(CMTimeRange(start: start, end: end))
+            if splitEdits {
+                guard covered == span.end else { return nil }
+            } else {
+                plan(span, verified: covered == span.end)
             }
-            selections.append((span, cursor + (span.start - selection.start), candidate))
             cursor = cursor + selection.duration
         }
-        let verified = await copyableRanges(source: source, track: track, ranges: candidates,
+        let verified: [Bool]
+        if splitEdits {
+            // At a shared boundary the outgoing end and incoming start can
+            // have different media times. Verify both on their own side.
+            guard scale > 0, !candidates.isEmpty, candidates.count <= 64 else { return nil }
+            var offsets = [Double]()
+            for range in candidates {
+                guard let edit = segments.first(where: { $0.timeMapping.target.containsTime(range.start) })?.timeMapping,
+                      range.end <= edit.target.end else { return nil }
+                let start = edit.source.start + (range.start - edit.target.start)
+                offsets.append(start.seconds)
+                offsets.append((start + range.duration).seconds)
+            }
+            var mask = [UInt8](repeating: 0, count: offsets.count)
+            SCVideoSyncMask(source.path, offsets, Int32(offsets.count), &mask)
+            verified = candidates.indices.map { mask[2 * $0] == 1 && mask[2 * $0 + 1] == 1 }
+        } else {
+            verified = await copyableRanges(source: source, track: track, ranges: candidates,
                                             indexedOrigin: scale > 0 ? .zero : nil)
+        }
         guard !Task.isCancelled, verified.contains(true) else { return nil }
         var parts = [RenderPart]()
         for (span, target, candidate) in selections {

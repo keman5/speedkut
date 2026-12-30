@@ -17,20 +17,22 @@ enum PacketMovie {
         var end: CMTime { start + duration }
         var eof = false
 
-        init(_ url: URL, track: AVAssetTrack) async throws {
+        init(_ url: URL, track: AVAssetTrack, rawVideo: Bool = false) async throws {
             let formats = try await track.load(.formatDescriptions)
             let audio = track.mediaType == .audio
             guard let first = formats.first, !audio || formats.count == 1 else { throw Failure.unsupported }
             if audio {
                 videoOffset = .zero // AudioWriter applies the audio edits independently.
             } else {
-                let segments = try await track.load(.segments)
-                guard segments.count == 1, let edit = segments.first?.timeMapping,
-                      edit.target.start == .zero, edit.source.start.isNumeric, edit.source.start >= .zero,
-                      edit.source.duration == edit.target.duration else { throw Failure.unsupported }
-                // smartParts uses presentation time. Shift raw DTS by the exact edit,
-                // including fractional frames that FFmpeg would round to a sample.
-                videoOffset = edit.source.start
+                if rawVideo {
+                    videoOffset = .zero
+                } else {
+                    let segments = try await track.load(.segments)
+                    guard segments.count == 1, let edit = segments.first?.timeMapping,
+                          edit.target.start == .zero, edit.source.start.isNumeric, edit.source.start >= .zero,
+                          edit.source.duration == edit.target.duration else { throw Failure.unsupported }
+                    videoOffset = edit.source.start
+                }
                 // A previous mixed export switches between the source and
                 // encoded edges. Resolve the active sample entry by avcC,
                 // even when the corresponding GOP is skipped by this cut.
@@ -245,8 +247,65 @@ enum PacketMovie {
         }
     }
 
+    // AVMutableMovie.append omits AAC roll recovery. Without it Apple also
+    // discards 2112 samples *after* applying the explicit media edit. Declare
+    // one predecessor for every packet, as in a passthrough AAC-LC track.
+    // Only touch our unpublished two-track movie, whose audio table ends at EOF.
+    private static func declareAACPreroll(in url: URL) throws {
+        let file = try FileHandle(forUpdating: url)
+        defer { try? file.close() }
+        let end = try file.seekToEnd()
+        func box(_ type: String, in range: Range<UInt64>) throws -> (tag: UInt64, body: Range<UInt64>) {
+            guard let box = try MovieBoxes.find(in: file, range: range, path: [type]) else { throw Failure.edit }
+            return box
+        }
+        let movie = try box("moov", in: 0..<end)
+        let video = try box("trak", in: movie.body)
+        let audio = try box("trak", in: video.body.upperBound..<movie.body.upperBound)
+        let media = try box("mdia", in: audio.body)
+        let info = try box("minf", in: media.body)
+        let table = try box("stbl", in: info.body)
+        guard try MovieBoxes.find(in: file, range: table.body, path: ["stsd", "mp4a"]) != nil else {
+            throw Failure.unsupported
+        }
+        let description = try MovieBoxes.find(in: file, range: table.body, path: ["sgpd"])
+        let groups = try MovieBoxes.find(in: file, range: table.body, path: ["sbgp"])
+        if description != nil && groups != nil { return }
+        let sizes = try box("stsz", in: table.body).body
+        guard description == nil, groups == nil, sizes.count >= 12 else { throw Failure.edit }
+        try file.seek(toOffset: sizes.lowerBound + 8)
+        guard let count = try file.read(upToCount: 4), count.count == 4 else { throw Failure.edit }
+        func word(_ value: UInt32) -> Data {
+            withUnsafeBytes(of: value.bigEndian) { Data($0) }
+        }
+        var roll = word(26) + Data("sgpd".utf8) + word(1 << 24) + Data("roll".utf8)
+        roll += word(2) + word(1) + Data([0xff, 0xff]) // signed roll_distance = -1
+        roll += word(28) + Data("sbgp".utf8) + word(0) + Data("roll".utf8)
+        roll += word(1) + count + word(1)
+        for parent in [table, info, media, audio, movie] {
+            guard parent.body.upperBound == end, parent.body.lowerBound == parent.tag + 4,
+                  let size = UInt32(exactly: parent.body.count + 8 + roll.count) else { throw Failure.edit }
+            try file.seek(toOffset: parent.tag - 4)
+            try file.write(contentsOf: word(size))
+        }
+        try file.seek(toOffset: end)
+        try file.write(contentsOf: roll)
+    }
+
+    // Only completed, atomically published edge files in this job directory
+    // may survive an interruption. A new export or source gets its own receipts.
+    private struct EdgeReceipt: Codable {
+        let revision: Int
+        let source: ExportSourceIdentity
+        let rawVideo: Bool
+        let start: Double
+        let end: Double
+        let output: ExportFileStamp
+    }
+
     static func write(source: URL, asset: AVURLAsset, video: AVAssetTrack,
                       parts: [ExportTimeline.RenderPart], clips: [ClipSegment], work: URL,
+                      resumeSource: ExportSourceIdentity? = nil,
                       session: ActiveExportSessionBox, progress: @escaping @Sendable (Double) -> Void) async throws -> URL {
         let ranges = clips.map { ExportTimeline.range(start: $0.srcStart, duration: $0.duration) }
         let total = ranges.reduce(0.0) { $0 + $1.duration.seconds }
@@ -255,7 +314,23 @@ enum PacketMovie {
         // Fragmented MP4 can report no video_delay before the demuxer sees a reordered packet.
         // Reject the track before creating the movie or encoding any of its edges.
         guard try await !video.load(.requiresFrameReordering) else { throw Failure.unsupported }
-        let original = try await Reader(source, track: video)
+        let edits = try await video.load(.segments).map(\.timeMapping)
+        let rawVideo = edits.count > 1
+        var mediaStarts = [CMTime]()
+        var previousEnd = CMTime.zero
+        for part in parts {
+            var start = part.range.start
+            if rawVideo {
+                guard let edit = edits.first(where: { $0.target.containsTime(start) }),
+                      edit.source.start.isNumeric, edit.source.duration == edit.target.duration,
+                      part.range.end <= edit.target.end else { throw Failure.unsupported }
+                start = edit.source.start + (start - edit.target.start)
+                guard start >= previousEnd else { throw Failure.unsupported }
+                previousEnd = start + part.range.duration
+            }
+            mediaStarts.append(start)
+        }
+        let original = try await Reader(source, track: video, rawVideo: rawVideo)
         // Apple decoders can reject a format switch on very small pictures.
         guard original.format.mediaSubType == .h264 else { throw Failure.unsupported }
         let sourceSize = CMVideoFormatDescriptionGetDimensions(original.format)
@@ -301,19 +376,36 @@ enum PacketMovie {
         guard next == parts.count else { throw Failure.unsupported }
         // These edges are written serially in source order. Reuse the same decoder
         // so each cut can seek without reopening and probing the entire source.
-        lazy var edgeDecoder = VideoDecoder(source)
+        lazy var edgeDecoder = VideoDecoder(source, rawVideo: rawVideo)
+        let cache = work.deletingLastPathComponent().appendingPathComponent("packet-edges")
+        let resumable = resumeSource?.hasFileIdentity == true && resumeSource?.matches(url: source) == true
+        if resumable { try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true) }
         var encoded = [Int: Reader]()
         for (index, part) in parts.enumerated() where !part.copy {
             guard !session.isCancelled, !Task.isCancelled else { throw MediaEngineError.exportCancelled }
-            guard let edgeDecoder else { throw Failure.unsupported }
-            let range = part.range
+            let range = CMTimeRange(start: mediaStarts[index], duration: part.range.duration)
             let clip = ClipSegment(id: ClipSegment.newID(), srcStart: range.start.seconds,
                                    srcEnd: range.end.seconds, markedDelete: false, tag: "")
             guard abs(clip.duration - range.duration.seconds) < 0.000001 else { throw Failure.unsupported }
-            let url = work.appendingPathComponent("encoded_\(index).mp4")
+            let url = (resumable ? cache : work).appendingPathComponent("encoded_\(index).mp4")
+            let receipt = url.appendingPathExtension("json")
             let done = Double(encoded.count)
-            try await DecodedExport.write(source: source, clips: [clip], output: url, edgeDecoder: edgeDecoder,
-                                          session: session) { progress(0.5 * (done + $0) / Double(edges.count)) }
+            if resumable, let data = try? Data(contentsOf: receipt),
+               let saved = try? JSONDecoder().decode(EdgeReceipt.self, from: data),
+               saved.revision == ExportJob.currentMixedRevision, saved.source == resumeSource,
+               saved.rawVideo == rawVideo, saved.start == clip.srcStart, saved.end == clip.srcEnd,
+               ExportFileStamp(url) == saved.output {
+                progress(0.5 * (done + 1) / Double(edges.count))
+            } else {
+                guard let edgeDecoder else { throw Failure.unsupported }
+                try await DecodedExport.write(source: source, clips: [clip], output: url, edgeDecoder: edgeDecoder,
+                    session: session) { progress(0.5 * (done + $0) / Double(edges.count)) }
+                if resumable, let resumeSource, let stamp = ExportFileStamp(url) {
+                    let saved = EdgeReceipt(revision: ExportJob.currentMixedRevision, source: resumeSource,
+                        rawVideo: rawVideo, start: clip.srcStart, end: clip.srcEnd, output: stamp)
+                    try? JSONEncoder().encode(saved).write(to: receipt, options: .atomic)
+                }
+            }
             let edgeAsset = AVURLAsset(url: url)
             guard let edge = try await edgeAsset.loadTracks(withMediaType: .video).first
             else { throw Failure.unsupported }
@@ -335,7 +427,7 @@ enum PacketMovie {
             while position < range.end {
                 let part = parts[index]
                 let input = encoded[index] ?? original
-                let start = part.copy ? position : CMTime.zero
+                let start = part.copy ? mediaStarts[index] : CMTime.zero
                 let limit = start + part.range.duration
                 try input.skip(to: start, session: session)
                 guard input.start == start, input.packet.sync else { throw Failure.unsupported }
@@ -368,6 +460,8 @@ enum PacketMovie {
         if let sound, sound.index != sound.spans.count { throw Failure.edit }
         guard index == parts.count, !session.isCancelled else { throw Failure.unsupported }
         try movie.writeHeader(to: file, fileType: .mov, options: [])
+        if sound != nil { try declareAACPreroll(in: file) }
+        guard !session.isCancelled, !Task.isCancelled else { throw MediaEngineError.exportCancelled }
         let output = work.deletingLastPathComponent().appendingPathComponent("stitched.mov")
         if FileManager.default.fileExists(atPath: output.path) {
             _ = try FileManager.default.replaceItemAt(output, withItemAt: file)

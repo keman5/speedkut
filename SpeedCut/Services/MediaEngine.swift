@@ -1339,10 +1339,9 @@ actor MediaEngine {
     /// Only render the partial GOPs. Keep the original audio continuous across internal joins.
     nonisolated static func exportMixed(sourceURL: URL, asset: AVURLAsset, clips: [ClipSegment],
                                         outputDir: URL, sessionBox: ActiveExportSessionBox,
+                                        resumeSource: ExportSourceIdentity? = nil,
                                         progressHandler: @escaping @Sendable (Double) -> Void) async throws -> URL? {
-        guard let track = try await asset.loadTracks(withMediaType: .video).first,
-              let parts = await ExportTimeline.smartParts(source: sourceURL, track: track, clips: clips)
-        else { throw MixedFailure.plan }
+        guard let track = try await asset.loadTracks(withMediaType: .video).first else { throw MixedFailure.plan }
         let composition = AVMutableComposition()
         guard let video = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)
         else { return nil }
@@ -1350,17 +1349,29 @@ actor MediaEngine {
         let size = try await track.load(.naturalSize)
         let formats = try await track.load(.formatDescriptions)
         let codec = formats.first?.mediaSubType
-        let multiEdit = try await track.load(.segments).count > 1
+        let edits = try await track.load(.segments)
+        let multiEdit = edits.count > 1
+        let trimmed = edits.first.map { $0.timeMapping.source.start > .zero } ?? false
+        let parts = multiEdit ? nil : await ExportTimeline.smartParts(source: sourceURL, track: track, clips: clips)
         let work = outputDir.appendingPathComponent("edges-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: work) }
-        if codec == .h264, formats.count > 1 || clips.reduce(0.0, { $0 + $1.duration }) > 90 {
+        if codec == .h264, multiEdit || trimmed || formats.count > 1 || clips.reduce(0.0, { $0 + $1.duration }) > 90 {
             do {
-                // The raw packet writer has a single media offset. An edited
-                // movie needs the complete edit list, including hidden pre-roll.
-                guard !multiEdit else { throw PacketMovie.Failure.unsupported }
-                return try await PacketMovie.write(source: sourceURL, asset: asset, video: track, parts: parts,
-                                                   clips: clips, work: work, session: sessionBox, progress: progressHandler)
+                // Each old edit has its own hidden pre-roll. Never copy a GOP
+                // across a discontinuity or ask the passthrough muxer to hide it.
+                let packetParts: [ExportTimeline.RenderPart]
+                if multiEdit {
+                    guard let split = await ExportTimeline.smartParts(source: sourceURL, track: track,
+                        clips: clips, splitEdits: true) else { throw PacketMovie.Failure.unsupported }
+                    packetParts = split
+                } else {
+                    guard let parts else { throw MixedFailure.plan }
+                    packetParts = parts
+                }
+                return try await PacketMovie.write(source: sourceURL, asset: asset, video: track, parts: packetParts,
+                                                   clips: clips, work: work, resumeSource: resumeSource,
+                                                   session: sessionBox, progress: progressHandler)
             } catch {
                 if sessionBox.isCancelled || Task.isCancelled || isMediaInterruptionError(error) {
                     throw MediaEngineError.exportCancelled
@@ -1380,6 +1391,8 @@ actor MediaEngine {
                 }) else { throw MixedFailure.formats }
             }
         }
+        let fallback = multiEdit ? await ExportTimeline.smartParts(source: sourceURL, track: track, clips: clips) : parts
+        guard let parts = fallback else { throw MixedFailure.plan }
         var edgeCount = parts.filter { !$0.copy }.count
         var copied = false
         var completed = 0

@@ -111,6 +111,36 @@ final class ExportTimingTests: XCTestCase {
             let segments = try await XCTUnwrap(tracks.first).load(.segments)
             return segments.filter { !$0.isEmpty }.map { Int(($0.timeMapping.source.start.seconds * 48000).rounded()) }
         }
+        // Reading raw media alone cannot detect Apple's implicit 2112-sample
+        // trim. Match a decoded window on the actual presentation clock.
+        func nativePCM(_ url: URL) async throws -> [Float] {
+            let asset = AVURLAsset(url: url)
+            let tracks = try await asset.loadTracks(withMediaType: .audio)
+            let reader = try AVAssetReader(asset: asset)
+            let output = AVAssetReaderTrackOutput(track: try XCTUnwrap(tracks.first), outputSettings: [
+                AVFormatIDKey: kAudioFormatLinearPCM, AVLinearPCMIsFloatKey: true,
+                AVLinearPCMBitDepthKey: 32, AVLinearPCMIsNonInterleaved: false
+            ])
+            reader.add(output)
+            reader.timeRange = CMTimeRange(start: .zero, duration: CMTime(value: 1, timescale: 1))
+            guard reader.startReading() else { throw PacketMovie.Failure.sample }
+            var bytes = Data()
+            while let sample = output.copyNextSampleBuffer(), let block = sample.dataBuffer {
+                var buffer = [UInt8](repeating: 0, count: CMBlockBufferGetDataLength(block))
+                let size = buffer.count
+                XCTAssertEqual(CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: size, destination: &buffer), noErr)
+                bytes.append(contentsOf: buffer)
+            }
+            XCTAssertEqual(reader.status, .completed)
+            return bytes.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+        }
+        let inputPCM = try await nativePCM(source)
+        let outputPCM = try await nativePCM(output)
+        let window = 24000..<36000
+        XCTAssertGreaterThanOrEqual(min(inputPCM.count, outputPCM.count), window.upperBound)
+        if min(inputPCM.count, outputPCM.count) >= window.upperBound {
+            XCTAssertLessThan(zip(inputPCM[window], outputPCM[window]).map { abs($0 - $1) }.max() ?? 1, 0.001)
+        }
         let original = try samples(source, name: "input.pcm")
         let result = try samples(output, name: "output.pcm")
         let before = try await offsets(source)
@@ -253,6 +283,16 @@ final class ExportTimingTests: XCTestCase {
         let copies = try XCTUnwrap(plan).filter(\.copy)
         XCTAssertEqual(copies.map { $0.range.start.seconds }, [1.5, 12.75])
         XCTAssertEqual(copies.map { $0.range.end.seconds }, [5.5, 28.5])
+        let split = await ExportTimeline.smartParts(source: url, track: video, clips: clips, splitEdits: true)
+        let packetParts = try XCTUnwrap(split)
+        XCTAssertTrue(packetParts.allSatisfy { part in
+            segments.contains { edit in
+                edit.timeMapping.target.containsTime(part.range.start) && part.range.end <= edit.timeMapping.target.end
+            }
+        })
+        let direct = await ExportTimeline.canCopyVideo(source: url, track: video,
+            ranges: [CMTimeRange(start: .zero, duration: CMTime(value: 30, timescale: 1))])
+        XCTAssertFalse(direct)
         let result = try await MediaEngine.exportMixed(sourceURL: url, asset: asset, clips: clips,
             outputDir: directory, sessionBox: ActiveExportSessionBox(), progressHandler: { _ in })
         let output = try XCTUnwrap(result)
@@ -437,8 +477,24 @@ final class ExportTimingTests: XCTestCase {
         XCTAssertEqual(parts.first?.copy, false)
         let work = directory.appendingPathComponent("edges")
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        let identity = try XCTUnwrap(ExportSourceIdentity.capture(for: source))
+        for limit in [0.51, 0.99] {
+            let interrupted = ActiveExportSessionBox()
+            do {
+                _ = try await PacketMovie.write(source: source, asset: asset, video: track, parts: parts,
+                    clips: clips, work: work, resumeSource: identity, session: interrupted,
+                    progress: { if $0 >= limit { interrupted.cancel(forBackground: true) } })
+                XCTFail("Partial movie published")
+            } catch MediaEngineError.exportCancelled {
+                XCTAssertTrue(interrupted.wasCancelledForBackground)
+            }
+            XCTAssertEqual(interrupted.decodedWriteCount, limit == 0.51 ? parts.filter { !$0.copy }.count : 0)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent("stitched.mov").path))
+        }
+        let session = ActiveExportSessionBox()
         let output = try await PacketMovie.write(source: source, asset: asset, video: track, parts: parts,
-            clips: clips, work: work, session: ActiveExportSessionBox(), progress: { _ in })
+            clips: clips, work: work, resumeSource: identity, session: session, progress: { _ in })
+        XCTAssertEqual(session.decodedWriteCount, 0)
         let timeline = try await ExportTimeline.native(asset: asset, clips: clips)
         try await timeline.validate(output)
         try await timeline.validatePictures(output, comparing: asset, clips: clips)

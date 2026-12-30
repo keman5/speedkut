@@ -44,6 +44,8 @@ typedef struct {
 } SCMediaInfo;
 
 // Each handle owns a demuxer and one decoder. Use it on a single serial queue.
+// Packet export only. The caller maps MOV edits into raw media timestamps.
+SCDecoder *SCOpenRawVideo(const char *path, SCMediaInfo *info);
 SCDecoder *SCOpen(const char *path, bool audio, SCMediaInfo *info);
 void SCClose(SCDecoder *decoder);
 double SCVideoFrameTime(const SCDecoder *decoder);

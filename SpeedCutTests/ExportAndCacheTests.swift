@@ -1122,6 +1122,20 @@ extension ExportAndCacheTests {
         XCTAssertEqual(try Data(contentsOf: source), before)
     }
 
+    func testForegroundResumeDropsUnfinishedMuxProgress() async throws {
+        let (manager, _, _, initial) = try await makeQueueFixture()
+        var job = initial
+        job.status = .paused
+        job.pauseReason = .background
+        for previous in [0.475, 0.95] {
+            job.progress = previous
+            let resumed = manager.restoringProgress(of: job)
+            XCTAssertEqual(resumed.progress, 0)
+            XCTAssertNil(resumed.renderedFile)
+            XCTAssertEqual(resumed.keptClips, job.keptClips)
+        }
+    }
+
     func testVerifiedOutputSurvivesRestartWithoutRenderingAgain() async throws {
         let (_, _, source, initial) = try await makeQueueFixture()
         var job = initial
