@@ -65,6 +65,7 @@ final class EditorViewModel: ObservableObject {
     private static let deleteOriginalPrefKey = PreferenceKey.deleteOriginal.rawValue
     private var persistWorkItem: DispatchWorkItem?
     private var loadWaveTask: Task<Void, Never>?
+    private var scrubWindowURL: URL?
     private var loadProxyTask: Task<Void, Never>?
     private var loadAspectTask: Task<Void, Never>?
 
@@ -290,6 +291,7 @@ final class EditorViewModel: ObservableObject {
     }
 
     deinit {
+        if let scrubWindowURL { try? FileManager.default.removeItem(at: scrubWindowURL) }
         displayLink?.invalidate()
         exportTask?.cancel()
         loadWaveTask?.cancel()
@@ -360,6 +362,14 @@ final class EditorViewModel: ObservableObject {
             if let cache {
                 try? FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
                 MediaEngine.pruneStaleProjectCache(in: cache, keepFingerprint: fp)
+                #if os(iOS)
+                if decodedInfo == nil, !Task.isCancelled,
+                   let track = try? await AVURLAsset(url: url).loadTracks(withMediaType: .video).first,
+                   let format = try? await track.load(.formatDescriptions).first,
+                   format.mediaSubType.rawValue == kCMVideoCodecType_HEVC {
+                    await self?.startScrubProxy(url: url, cache: cache, duration: duration)
+                }
+                #endif
             }
 
             // 命中缓存时按需加载，避免打开长视频就预读整条音轨。
@@ -451,8 +461,35 @@ final class EditorViewModel: ObservableObject {
         }
     }
 
+    #if os(iOS)
+    private func startScrubProxy(url: URL, cache: URL, duration: Double) {
+        guard !isTornDown, !Task.isCancelled else { return }
+        let playhead = currentResolution?.srcTime ?? 0
+        loadProxyTask = Task.detached(priority: .utility) { [weak self] in
+            if let window = await MediaEngine.scrubWindow(for: url, cacheDir: cache, duration: duration, playhead: playhead) {
+                await MainActor.run { [weak self] in
+                    guard let self, !self.isTornDown, !Task.isCancelled else {
+                        try? FileManager.default.removeItem(at: window.url)
+                        return
+                    }
+                    self.scrubWindowURL = window.url
+                    self.seekChaser.mobilePreview.installProxy(window.url, for: self.asset, start: window.start,
+                        duration: 60, playhead: self.currentResolution?.srcTime ?? playhead)
+                }
+            }
+            guard !Task.isCancelled,
+                  let full = await MediaEngine.generateAllIntraProxy(for: url, decodedInfo: nil, cacheDir: cache) else { return }
+            await MainActor.run { [weak self] in
+                guard let self, !self.isTornDown, !Task.isCancelled else { return }
+                self.seekChaser.mobilePreview.installProxy(full, for: self.asset, start: 0,
+                    duration: duration, playhead: self.currentResolution?.srcTime ?? playhead)
+            }
+        }
+    }
+    #endif
+
     private func startBackgroundProxyGeneration(url: URL, decodedInfo: SCMediaInfo?, cacheDir: URL) {
-        loadProxyTask?.cancel()
+        guard loadProxyTask == nil else { return }
         loadProxyTask = Task.detached(priority: .utility) { [weak self] in
             guard let proxyURL = await MediaEngine.generateAllIntraProxy(
                 for: url,

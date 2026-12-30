@@ -938,6 +938,20 @@ extension DecoderAndLoaderTests {
 #if SPEEDCUT_PREVIEW_GATE
 // 只在独立的优化构建中计时，不把 TSan 插桩开销混入换帧基线。
 extension DecoderAndLoaderTests {
+    func testHEVCScrubRetainsBFrames() throws {
+        let file = tempDir.appendingPathComponent("long-gop.mp4")
+        try runFFmpeg(["-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=30:duration=10",
+                       "-c:v", "libx265", "-x265-params", "log-level=error:pools=4:scenecut=0",
+                       "-preset", "ultrafast", "-tag:v", "hvc1", "-g", "250", "-bf", "3", file.path])
+        let decoder = try XCTUnwrap(VideoDecoder(file, scrubOnly: true))
+        var timestamps = Set<Double>()
+        for frame in 30..<210 {
+            _ = try XCTUnwrap(decoder.image(at: Double(frame) / 30, maxSize: 768))
+            timestamps.insert(decoder.frameTime)
+        }
+        XCTAssertEqual(timestamps.count, 180)
+    }
+
     // 同一实例经过多次长距离甩滑，再按原速度折返。跟踪像素，不能用解码回调次数代替。
     @MainActor
     func testLongSwipeAudit() async throws {

@@ -423,16 +423,33 @@ final class MobileScrubPreview {
         #endif
     }
 
+    private var proxy: (source: AVAsset, asset: AVURLAsset, range: Range<Double>)?
+    private var activeOffset = 0.0
+
+    func installProxy(_ url: URL, for source: AVAsset, start: Double, duration: Double, playhead: Double) {
+        proxy = (source, AVURLAsset(url: url), start..<(start + duration))
+        if !waitingForPlayer { prepare(at: playhead, asset: source) }
+    }
+
+    private func route(_ time: Double, source: AVAsset) -> (asset: AVAsset, offset: Double) {
+        if let proxy, proxy.source === source, proxy.range.contains(time) {
+            return (proxy.asset, proxy.range.lowerBound)
+        }
+        return (source, 0)
+    }
+
     func prepare(at seconds: Double, asset: AVAsset) {
         guard seconds.isFinite, !isScrubbing else { return }
-        select(asset)
-        preparedTime = seconds
-        plan(around: seconds, direction: 0)
+        let input = route(seconds, source: asset)
+        select(input.asset)
+        activeOffset = input.offset
+        preparedTime = seconds - input.offset
+        plan(around: preparedTime, direction: 0)
     }
 
     private func select(_ newAsset: AVAsset) {
         if asset !== newAsset {
-            reset()
+            resetReader()
             asset = newAsset
         }
     }
@@ -440,7 +457,14 @@ final class MobileScrubPreview {
     func show(_ seconds: Double, in clip: ClipSegment, asset: AVAsset,
               fallback: @escaping @MainActor (Double) -> Void) {
         guard seconds.isFinite else { return }
+        let input = route(seconds, source: asset)
+        let asset = input.asset
+        let seconds = seconds - input.offset
+        var clip = clip
+        clip.srcStart = max(0, clip.srcStart - input.offset)
+        clip.srcEnd -= input.offset
         select(asset)
+        activeOffset = input.offset
         waitingForPlayer = false
         let previous = target
         if previous == nil {
@@ -469,7 +493,7 @@ final class MobileScrubPreview {
         }
         if hit { warmNextFrame(in: clip, at: seconds) }
         if !hit && randomRead == nil {
-            readMissing(asset, fallback: fallback)
+            readMissing(asset) { fallback($0 + input.offset) }
         }
     }
 
@@ -710,7 +734,7 @@ final class MobileScrubPreview {
         step = 0
         direction = 0
         // 松手时若落点尚未解出，允许最后一次取图先显示，播放器就绪后再撤掉。
-        if let seconds, let target, abs(target.time - seconds) < 0.001, randomRead != nil {
+        if let seconds, let target, abs(target.time - (seconds - activeOffset)) < 0.001, randomRead != nil {
             waitingForPlayer = true
             return
         }
@@ -727,6 +751,11 @@ final class MobileScrubPreview {
     }
 
     func reset() {
+        proxy = nil
+        resetReader()
+    }
+
+    private func resetReader() {
         endScrub()
         discardPages()
         clearDisplay()

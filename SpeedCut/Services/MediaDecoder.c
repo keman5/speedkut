@@ -264,7 +264,8 @@ void SCConfigureScrubDecoder(SCDecoder *d) {
     if (!d || !d->codec) return;
     d->scrubOnly = true;
     d->codec->skip_loop_filter = AVDISCARD_ALL;
-    if (d->codec->width >= 1280 && d->fps >= 24) {
+    // HEVC hierarchical B pictures can leave 100 ms gaps in a 50 ms preview grid.
+    if (d->codec->codec_id != AV_CODEC_ID_HEVC && d->codec->width >= 1280 && d->fps >= 24) {
         d->codec->skip_frame = AVDISCARD_NONREF;
     }
 }

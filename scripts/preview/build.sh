@@ -12,6 +12,7 @@ mkdir -p "$run/home/Documents" "$run/home/Library/Caches"
 export TEST_RUNNER_CFFIXED_USER_HOME="$run/home"
 tests=(
   DecoderAndLoaderTests/testMobileScrub120
+  DecoderAndLoaderTests/testHEVCScrubRetainsBFrames
   DecoderAndLoaderTests/testLongSwipeAudit
   DecoderAndLoaderTests/testMobileScrubReusesDisplayedFrames
   DecoderAndLoaderTests/testMobileScrubPreservesFineLinesAndColor

@@ -724,7 +724,24 @@ actor MediaEngine {
         return (max(16, w), max(16, h))
     }
 
-    private nonisolated static func generateProxyNative(url: URL, outputURL: URL) async -> Bool {
+    // 先完成播放头附近的一分钟。短代理只用于拖动，不替换播放器的音视频源。
+    nonisolated static func scrubWindow(for url: URL, cacheDir: URL, duration: Double,
+                                       playhead: Double) async -> (url: URL, start: Double)? {
+        let fp = sourceFingerprint(for: url)
+        guard duration > 60, canRunBackgroundMediaWork(),
+              !FileManager.default.fileExists(atPath: proxyURL(in: cacheDir, fingerprint: fp).path) else { return nil }
+        let start = floor(max(0, min(duration - 60, playhead - 30)))
+        let file = cacheDir.appendingPathComponent("tmp_window_\(fp)_\(UUID().uuidString).mp4")
+        let range = CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 600),
+                                duration: CMTime(seconds: 60, preferredTimescale: 600))
+        guard await generateProxyNative(url: url, outputURL: file, range: range), !Task.isCancelled else {
+            try? FileManager.default.removeItem(at: file)
+            return nil
+        }
+        return (file, start)
+    }
+
+    private nonisolated static func generateProxyNative(url: URL, outputURL: URL, range: CMTimeRange? = nil) async -> Bool {
         let asset = await AVURLAsset.editingAsset(for: url)
         guard let vTrack = try? await asset.loadTracks(withMediaType: .video).first,
               let natural = try? await vTrack.load(.naturalSize) else {
@@ -734,6 +751,7 @@ actor MediaEngine {
         let (targetW, targetH) = evenSize(width: abs(natural.width), height: abs(natural.height), maxEdge: 720)
 
         guard let reader = try? AVAssetReader(asset: asset) else { return false }
+        if let range { reader.timeRange = range }
         let readSettings: [String: Any] = [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
             kCVPixelBufferWidthKey as String: targetW,
@@ -775,7 +793,7 @@ actor MediaEngine {
             reader.cancelReading()
             return false
         }
-        writer.startSession(atSourceTime: .zero)
+        writer.startSession(atSourceTime: range?.start ?? .zero)
 
         var frameCount = 0
         var cancelled = false
