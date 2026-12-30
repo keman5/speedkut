@@ -76,6 +76,19 @@ struct ExportJob: Identifiable, Codable, Equatable {
     let createdAt: Date
     var updatedAt: Date
 
+    // Single-chunk stitching links the file or, on unsupported volumes, copies it.
+    // Compare bytes only on a failed verification, never on a successful export.
+    func singleCheckpointMatches(_ rendered: URL) async -> Bool {
+        guard chunks.count == 1, let chunk = chunks.first,
+              let item = checkpoints?[chunk.index],
+              let part = item.verifiedURL(for: chunk, in: rendered.deletingLastPathComponent()),
+              let stamp = ExportFileStamp(rendered), stamp.size == item.file.size else { return false }
+        if stamp.inode == item.file.inode { return true }
+        return await Task.detached(priority: .utility) {
+            FileManager.default.contentsEqual(atPath: rendered.path, andPath: part.path)
+        }.value
+    }
+
     func acceptsSource(_ current: ExportSourceIdentity) -> Bool {
         guard let sourceIdentity else { return false }
         if sourceIdentity.hasFileIdentity { return sourceIdentity.matches(current) }
@@ -194,6 +207,11 @@ final class ExportManager: ObservableObject {
     private var manifestURL: URL
     @Published private(set) var manifestLocked = false
 
+    #if SPEEDCUT_REVIEW
+    var verificationTimeout: Duration = .seconds(90)
+    #else
+    private let verificationTimeout: Duration = .seconds(90)
+    #endif
     private var workerTask: Task<Void, Never>?
     private var activeJobID: UUID?
     private var activeRunToken: UInt64?
@@ -1150,7 +1168,8 @@ final class ExportManager: ObservableObject {
             let firstAttempt = plan.forceReencode != true && checkpoints.isEmpty
             let rendered: URL
             let mode: ExportEncodingMode
-            if let cached = renderedURL(for: plan) {
+            let cachedRender = renderedURL(for: plan)
+            if let cached = cachedRender {
                 rendered = cached
                 mode = plan.resolvedEncodingMode
             } else if supportsEditing, firstAttempt || retryMixed,
@@ -1184,7 +1203,7 @@ final class ExportManager: ObservableObject {
 
             let timing: ExportSplitTiming?
             do {
-                timing = try await ExportTimeline.verifyOutput(session: sessionBox) {
+                timing = try await ExportTimeline.verifyOutput(session: sessionBox, timeout: verificationTimeout) {
                     try await timeline.validate(rendered)
                     try Task.checkCancellation()
                     try await timeline.validatePictures(rendered,
@@ -1194,16 +1213,37 @@ final class ExportManager: ObservableObject {
                     try Task.checkCancellation()
                     return plan.isToFolder ? await ExportSplitTiming.read(rendered) : nil
                 }
-            } catch is ExportTimeline.VerificationTimeout {
-                // A stalled reader says nothing about the validity of the rendered file.
-                markFailed(jobID: jobID, runToken: runToken, message: L10n.t("export.error.verification_timeout"))
-                return
             } catch {
                 if handleInterruptionOrPause(jobID: jobID, runToken: runToken, error: error) { return }
-                // A rejected render must never be served again, even after a restart.
+                let timedOut = error is ExportTimeline.VerificationTimeout
+                let timeoutMessage = L10n.t("export.error.verification_timeout")
+                // Give new output one read-only retry before rebuilding it.
+                if timedOut && cachedRender == nil {
+                    markFailed(jobID: jobID, runToken: runToken, message: timeoutMessage)
+                    return
+                }
+                let current = jobs.first { $0.id == jobID }
+                let shared = await current?.singleCheckpointMatches(rendered) ?? false
+                if handleInterruptionOrPause(jobID: jobID, runToken: runToken, error: error) { return }
                 try? fileManager.removeItem(at: rendered)
+                if timedOut {
+                    // A slow reader is not evidence that passthrough is unsafe.
+                    updateJob(jobID, runToken: runToken) { job in
+                        job.renderedFile = nil
+                        job.deliveryState = .pending
+                        job.progress = 0
+                        if shared {
+                            job.completedChunkIndices = []
+                            job.checkpoints = nil
+                            job.chunkModes = nil
+                            job.cacheDirPath = nil
+                        }
+                    }
+                    markFailed(jobID: jobID, runToken: runToken, message: timeoutMessage)
+                    return
+                }
                 let rejectedRetry = retryMixed && mode == .mixed
-                let keepChunks = rejectedRetry || mode == .reencode
+                let keepChunks = !shared && (rejectedRetry || mode == .reencode)
                 guard resetForEncoding(jobID, runToken: runToken, keepCheckpoints: keepChunks) else { return }
                 if rejectedRetry || (plan.forceReencode != true && mode != .reencode) { continue }
                 markFailed(jobID: jobID, runToken: runToken, message: error.localizedDescription)

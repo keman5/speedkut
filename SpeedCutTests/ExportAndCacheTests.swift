@@ -13,15 +13,14 @@ final class ExportAndCacheTests: XCTestCase {
     }
 
     override func tearDownWithError() throws {
+        InteractionGate.shared.resetInteractionForTesting()
         try? FileManager.default.removeItem(at: tempDir)
     }
 
     private func ffmpegPath() throws -> String {
         let candidates = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"]
-        if let found = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) {
-            return found
-        }
-        throw XCTSkip("ffmpeg not installed")
+        return try XCTUnwrap(candidates.first(where: FileManager.default.isExecutableFile(atPath:)),
+                             "ffmpeg is required for media tests")
     }
 
     private func runFFmpeg(_ args: [String]) throws {
@@ -31,9 +30,10 @@ final class ExportAndCacheTests: XCTestCase {
         let errPipe = Pipe()
         proc.standardError = errPipe
         try proc.run()
+        let errors = errPipe.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
         if proc.terminationStatus != 0 {
-            let msg = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            let msg = String(decoding: errors, as: UTF8.self)
             XCTFail("ffmpeg failed (\(proc.terminationStatus)): \(msg)")
         }
     }
@@ -67,31 +67,57 @@ final class ExportAndCacheTests: XCTestCase {
             chunkURLs.append(chunkURL)
         }
 
-        let stitchedURL = tempDir.appendingPathComponent("stitched_35.mp4")
-        try await MediaEngine.stitchChunks(
-            chunkURLs: chunkURLs,
-            outputURL: stitchedURL,
-            sessionBox: box,
-            decodedSource: false,
-            progressHandler: { _ in }
-        )
-
-        let outAsset = AVURLAsset(url: stitchedURL)
-        let rawVTrack = try await outAsset.loadTracks(withMediaType: .video).first
-        let rawATrack = try await outAsset.loadTracks(withMediaType: .audio).first
-        let vTrack = try XCTUnwrap(rawVTrack)
-        let aTrack = try XCTUnwrap(rawATrack)
-        let vDur = try await vTrack.load(.timeRange).duration.seconds
-        let aDur = try await aTrack.load(.timeRange).duration.seconds
-        let totalDur = try await outAsset.load(.duration).seconds
-
-        XCTAssertEqual(totalDur, 35.0, accuracy: 0.4, "35x1s stitched output duration drifted")
-        XCTAssertLessThan(abs(vDur - aDur), 0.15, "Audio/video duration mismatch after hierarchical stitch")
+        for count in [1, 5, 35] {
+            let output = tempDir.appendingPathComponent("stitched_\(count).mp4")
+            let result = try await MediaEngine.stitchChunks(
+                chunkURLs: Array(chunkURLs.prefix(count)), outputURL: output, sessionBox: box,
+                decodedSource: false, progressHandler: { _ in })
+            try await verifyStitchedMovie(result.outputURL, seconds: count)
+        }
 
         // Verify no leftover tmp_stitch_batch_* files
         let leftovers = try FileManager.default.contentsOfDirectory(atPath: tempDir.path)
             .filter { $0.hasPrefix("tmp_stitch_") }
         XCTAssertTrue(leftovers.isEmpty, "Leftover temp batch files: \(leftovers)")
+    }
+
+    private func verifyStitchedMovie(_ url: URL, seconds: Int) async throws {
+        let asset = AVURLAsset(url: url)
+        let video = try await asset.loadTracks(withMediaType: .video)
+        let audio = try await asset.loadTracks(withMediaType: .audio)
+        let picture = try XCTUnwrap(video.first)
+        let sound = try XCTUnwrap(audio.first)
+        let vDur = try await picture.load(.timeRange).duration.seconds
+        let aDur = try await sound.load(.timeRange).duration.seconds
+        let duration = try await asset.load(.duration).seconds
+        XCTAssertEqual(duration, Double(seconds), accuracy: 2.0 / 30, url.lastPathComponent)
+        XCTAssertLessThanOrEqual(abs(vDur - aDur), 0.05, url.lastPathComponent)
+
+        // Decoded presentation order, not packet order: H.264 may reorder B frames.
+        struct Probe: Decodable {
+            struct Frame: Decodable { let pts: Int64 }
+            let frames: [Frame]
+        }
+        for stream in ["v:0", "a:0"] {
+            let probe = Process()
+            probe.executableURL = URL(fileURLWithPath: try ffmpegPath()).deletingLastPathComponent()
+                .appendingPathComponent("ffprobe")
+            probe.arguments = ["-v", "error", "-select_streams", stream, "-show_frames",
+                               "-show_entries", "frame=pts", "-of", "json", url.path]
+            let output = Pipe()
+            probe.standardOutput = output
+            try probe.run()
+            let data = output.fileHandleForReading.readDataToEndOfFile()
+            probe.waitUntilExit()
+            XCTAssertEqual(probe.terminationStatus, 0)
+            let frames = try JSONDecoder().decode(Probe.self, from: data).frames
+            XCTAssertGreaterThan(frames.count, 1)
+            if stream == "v:0" { XCTAssertEqual(frames.count, seconds * 30, url.lastPathComponent) }
+            for i in frames.indices.dropFirst() where frames[i].pts <= frames[i - 1].pts {
+                XCTFail("\(url.lastPathComponent) \(stream) non-increasing PTS at frame \(i)")
+                break
+            }
+        }
     }
 
     func testCacheFingerprintInvalidationAndStaleReadyRejection() throws {

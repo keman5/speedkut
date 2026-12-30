@@ -103,6 +103,22 @@ targets:
         LD_RUNPATH_SEARCH_PATHS:
           - "$(inherited)"
           - "@executable_path/../Frameworks"
+      configs:
+        Release:
+          ENABLE_HARDENED_RUNTIME: YES
+  SpeedCutIOSTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: SpeedCutIOSTests
+    dependencies:
+      - target: SpeedCut
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.speedcut.clipflow.tests
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/SpeedCut.app/SpeedCut"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+        GENERATE_INFOPLIST_FILE: YES
   SpeedCutMacTests:
     type: bundle.unit-test
     platform: macOS
@@ -119,6 +135,14 @@ targets:
         CODE_SIGN_STYLE: Automatic
         SUPPORTED_PLATFORMS: macosx
 schemes:
+  SpeedCutIOSTests:
+    build:
+      targets:
+        SpeedCut: all
+        SpeedCutIOSTests: all
+    test:
+      targets:
+        - SpeedCutIOSTests
   SpeedCut:
     build:
       targets:

@@ -83,9 +83,11 @@ if awk '/EditorRootView\(project:/,/\.zIndex\(10\)/' SpeedCut/Views/ProjectListV
 fi
 
 bash scripts/review/check-ui.sh
+python3 scripts/tests/test-guards.py
 echo "PASS: 静态红线扫描通过"
 
 echo "=== [2/5] 生成 Xcode 工程 ==="
+if command -v go >/dev/null; then go clean -cache; fi
 xcodegen generate --spec project.yml
 # Both apps must use the same settings store, even though their bundle IDs differ.
 for entitlements in SpeedCut/SpeedCut.entitlements SpeedCut/macOS/SpeedCutMac.entitlements; do
@@ -98,35 +100,11 @@ done
 bash scripts/preview/build.sh
 
 echo "=== [3/5] 后台运行 SpeedCutMacTests（含短语音与完整波形、变声道、HDR、跨目录记录、损坏索引、关键帧与校验回退、项目和回收站备份排除、外部视频保护、iCloud 设置同步、搓轨音调、未缓存试听、长 GOP 反滑预览、松手定位、音画同步、iOS 波形、低电量实时解码、跨页正反拖动像素对比、冷启动松手落帧） ==="
-test_host_settings=(GENERATE_INFOPLIST_FILE=YES INFOPLIST_KEY_LSBackgroundOnly=YES)
-echo "Suite F：验证 B 帧提前回退、视频时间基与逐帧导出结果"
-isolate_test_home() {
-  local home
-  home="$(mktemp -d "$ROOT/Build/TestHome.XXXXXXXX")"
-  mkdir -p "$home/Documents" "$home/Library/Caches"
-  export TEST_RUNNER_CFFIXED_USER_HOME="$home"
-}
-isolate_test_home
-TEST_DD="$ROOT/Build/VerifyTests"
-xcodebuild -quiet -project SpeedCut.xcodeproj \
-  -scheme SpeedCutMacTests \
-  -destination "platform=macOS,arch=$(uname -m)" \
-  -derivedDataPath "$TEST_DD" \
-  "${test_host_settings[@]}" \
-  CODE_SIGNING_ALLOWED=NO \
-  test
-
-echo "=== [4/5] 运行 SpeedCutMacTests (Thread Sanitizer) ==="
-isolate_test_home
-TSAN_DD="$ROOT/Build/VerifyTSan"
-xcodebuild -quiet -project SpeedCut.xcodeproj \
-  -scheme SpeedCutMacTests \
-  -destination "platform=macOS,arch=$(uname -m)" \
-  -derivedDataPath "$TSAN_DD" \
-  "${test_host_settings[@]}" \
-  -enableThreadSanitizer YES \
-  CODE_SIGNING_ALLOWED=NO \
-  test
+failures=()
+bash scripts/tests/build.sh mac || failures+=(mac)
+echo "=== [4/5] Thread Sanitizer 与 iOS 模拟器专项 ==="
+bash scripts/tests/build.sh tsan || failures+=(tsan)
+bash scripts/tests/build.sh ios || failures+=(ios)
 
 echo "=== [5/5] 验证 macOS 与 iOS 目标构建 ==="
 MAC_DD="$ROOT/Build/VerifyMac"
@@ -138,6 +116,7 @@ xcodebuild -quiet -project SpeedCut.xcodeproj \
   CODE_SIGNING_ALLOWED=NO \
   build
 
+bash scripts/codecs/build.sh iphoneos arm64
 IOS_DD="$ROOT/Build/VerifyiOS"
 xcodebuild -quiet -project SpeedCut.xcodeproj \
   -scheme SpeedCut \
@@ -146,6 +125,11 @@ xcodebuild -quiet -project SpeedCut.xcodeproj \
   -derivedDataPath "$IOS_DD" \
   CODE_SIGNING_ALLOWED=NO \
   build
+
+if [[ ${#failures[@]} -ne 0 ]]; then
+  echo "未通过：${failures[*]}" >&2
+  exit 1
+fi
 
 if [[ "${1:-}" == "--strict" ]]; then
   echo "=== 严格验收：文件交付、恢复、时间基、缓存和批量操作 ==="

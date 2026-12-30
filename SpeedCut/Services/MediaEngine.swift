@@ -75,6 +75,12 @@ final class InteractionGate: @unchecked Sendable {
         lock.unlock()
     }
 
+    #if DEBUG || SPEEDCUT_REVIEW
+    func resetInteractionForTesting() {
+        lock.withLock { activeUntil = 0 }
+    }
+    #endif
+
     func markActive(duration: CFAbsoluteTime = 0.28) {
         let deadline = CFAbsoluteTimeGetCurrent() + duration
         lock.lock()
@@ -173,7 +179,7 @@ final class ActiveExportSessionBox: @unchecked Sendable {
     private var cancelled = false
     private var cancelledForBackground = false
 
-    #if DEBUG
+    #if DEBUG || SPEEDCUT_REVIEW
     private var decodedWrites = 0
     var decodedWriteCount: Int { lock.withLock { decodedWrites } }
 
@@ -1014,9 +1020,7 @@ actor MediaEngine {
 
         var cursor = CMTime.zero
         for clip in keptClips {
-            let start = CMTime(seconds: clip.srcStart, preferredTimescale: 600)
-            let dur = CMTime(seconds: max(0.1, clip.duration), preferredTimescale: 600)
-            let range = CMTimeRange(start: start, duration: dur)
+            let range = ExportTimeline.range(start: clip.srcStart, duration: clip.duration)
 
             if let srcVideoTrack, let compVideo {
                 try compVideo.insertTimeRange(range, of: srcVideoTrack, at: cursor)
@@ -1024,7 +1028,7 @@ actor MediaEngine {
             if let srcAudioTrack, let compAudio {
                 try? compAudio.insertTimeRange(range, of: srcAudioTrack, at: cursor)
             }
-            cursor = cursor + dur
+            cursor = cursor + range.duration
         }
 
         // 先导出到唯一的临时文件，避免写入用户文件夹时出现半截损坏文件

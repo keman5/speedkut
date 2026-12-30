@@ -13,15 +13,14 @@ final class DecoderAndLoaderTests: XCTestCase {
     }
 
     override func tearDownWithError() throws {
+        InteractionGate.shared.resetInteractionForTesting()
         try? FileManager.default.removeItem(at: tempDir)
     }
 
     private func ffmpegPath() throws -> String {
         let candidates = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"]
-        if let found = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) {
-            return found
-        }
-        throw XCTSkip("ffmpeg not installed")
+        return try XCTUnwrap(candidates.first(where: FileManager.default.isExecutableFile(atPath:)),
+                             "ffmpeg is required for media tests")
     }
 
     private func runFFmpeg(_ args: [String]) throws {
@@ -31,9 +30,10 @@ final class DecoderAndLoaderTests: XCTestCase {
         let errPipe = Pipe()
         proc.standardError = errPipe
         try proc.run()
+        let errors = errPipe.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
         if proc.terminationStatus != 0 {
-            let msg = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            let msg = String(decoding: errors, as: UTF8.self)
             XCTFail("ffmpeg failed (\(proc.terminationStatus)): \(msg)")
         }
     }
@@ -482,6 +482,33 @@ final class DecoderAndLoaderTests: XCTestCase {
         let audioAsset = try XCTUnwrap(DecodedAudio.asset(for: mkv, info: decoder.info))
         let playable = try await audioAsset.load(.isPlayable)
         XCTAssertTrue(playable)
+        let tracks = try await audioAsset.loadTracks(withMediaType: .audio)
+        let output = AVAssetReaderTrackOutput(track: try XCTUnwrap(tracks.first), outputSettings: [
+            AVFormatIDKey: kAudioFormatLinearPCM, AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false
+        ])
+        let reader = try AVAssetReader(asset: audioAsset)
+        reader.add(output)
+        reader.timeRange = CMTimeRange(start: CMTime(value: 1, timescale: 2),
+                                       duration: CMTime(value: 1, timescale: 2))
+        XCTAssertTrue(reader.startReading())
+        var samples = [Int16]()
+        while let sample = output.copyNextSampleBuffer() {
+            let block = try XCTUnwrap(CMSampleBufferGetDataBuffer(sample))
+            let length = CMBlockBufferGetDataLength(block)
+            var pcm = [Int16](repeating: 0, count: length / 2)
+            let status = pcm.withUnsafeMutableBytes { bytes in
+                CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: bytes.count,
+                                           destination: bytes.baseAddress!)
+            }
+            XCTAssertEqual(status, noErr)
+            samples.append(contentsOf: pcm)
+        }
+        XCTAssertEqual(reader.status, .completed)
+        XCTAssertGreaterThan(samples.count, 46_000)
+        // One channel of the 660 Hz stereo fixture should cross zero 330 times in 0.5 s.
+        let crossings = stride(from: 2, to: samples.count, by: 2).filter { samples[$0 - 2] <= 0 && samples[$0] > 0 }
+        XCTAssertEqual(Double(crossings.count), 330, accuracy: 3)
     }
 
     func testMPEGTSNonZeroStartTimeAndNegativePTSAudio() throws {
@@ -689,15 +716,20 @@ extension DecoderAndLoaderTests {
         XCTAssertNil(MediaEngine.loadCachedWaveform(cacheDir: cache, sourceURL: url, bins: vm.waveformBinCount))
         vm.zoom = 8
         let bitmap = try captureTimeline(vm, name: "Waveform before full analysis")
-        func blue(at point: Int) throws -> CGFloat {
-            let color = try XCTUnwrap(bitmap.colorAt(x: point * bitmap.pixelsWide / 520,
-                                                     y: bitmap.pixelsHigh * 55 / 132)?.usingColorSpace(.sRGB))
-            return color.blueComponent
+        // The macOS filmstrip occupies the top of the track. Preserve the
+        // original 12 pt distance from the waveform axis and check both halves.
+        let center = (18 + Int(TimelineFilmstrip.height) + 132 - 16) / 2
+        for row in [center - 12, center + 12] {
+            func blue(at point: Int) throws -> CGFloat {
+                let color = try XCTUnwrap(bitmap.colorAt(x: point * bitmap.pixelsWide / 520,
+                                                         y: bitmap.pixelsHigh * row / 132)?.usingColorSpace(.sRGB))
+                return color.blueComponent
+            }
+            // At 160 pt/s the 300 ms burst runs from x=244 to 292.
+            XCTAssertGreaterThan(try blue(at: 278), 0.5)
+            XCTAssertLessThan(try blue(at: 220), 0.3)
+            XCTAssertLessThan(try blue(at: 318), 0.3)
         }
-        // At 160 pt/s the 300 ms burst runs from x=244 to 292.
-        XCTAssertGreaterThan(try blue(at: 278), 0.5)
-        XCTAssertLessThan(try blue(at: 220), 0.3)
-        XCTAssertLessThan(try blue(at: 318), 0.3)
         vm.currentTime = 0
         XCTAssertFalse(vm.isLoadingVideo, "Returning to a recent segment must not require another seek")
         let timing = XCTAttachment(string: "10 min MP4, first visible segment at 580s: \(initial), jump to 301s: \(seek)")

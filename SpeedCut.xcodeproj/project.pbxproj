@@ -31,6 +31,7 @@
 		2A4BAA7545D67D44B5AEF23E /* PlatformSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4ABCC8F808CDC6F91472E005 /* PlatformSupport.swift */; };
 		2FB42F89B5F96AB97F0D3427 /* ShortcutSettingsSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 93EE92D28D9D2F157E865866 /* ShortcutSettingsSheet.swift */; };
 		338612EC7C0F177351CF9476 /* ClipFlowTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2A0FDE01C71C34AD0CFF02E8 /* ClipFlowTheme.swift */; };
+		383C69C36D343FA99008450A /* SpeedCutIOSTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 021DEDE733E3352CEF207374 /* SpeedCutIOSTests.swift */; };
 		3AD405BE59C513C34E21A071 /* ShortcutSettingsSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 93EE92D28D9D2F157E865866 /* ShortcutSettingsSheet.swift */; };
 		3C654B67F0BD3EBB37F30963 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 5479B29716233D6A98B4EC97 /* Assets.xcassets */; };
 		3E3EF34C9CAC70928D86C0F4 /* ReviewRegressionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F581E05D51B1EA04A7D83683 /* ReviewRegressionTests.swift */; };
@@ -97,6 +98,13 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
+		2728CDF5716E93EDB151E728 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 5B4170F05872CDBEFE0C3A48 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = C52E04DF7642332E596A7D9B;
+			remoteInfo = SpeedCut;
+		};
 		8B2D6FC90043F64972D5B0FB /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
 			containerPortal = 5B4170F05872CDBEFE0C3A48 /* Project object */;
@@ -107,6 +115,7 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		021DEDE733E3352CEF207374 /* SpeedCutIOSTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeedCutIOSTests.swift; sourceTree = "<group>"; };
 		085066265EF4327B5A2EA85D /* PacketMovie.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PacketMovie.swift; sourceTree = "<group>"; };
 		088E5308CC226D22732F6401 /* SpeedCutApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeedCutApp.swift; sourceTree = "<group>"; };
 		10E7A7AE7C7934F8AC2B77DE /* ScrubAudioEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScrubAudioEngine.swift; sourceTree = "<group>"; };
@@ -123,6 +132,7 @@
 		4ABCC8F808CDC6F91472E005 /* PlatformSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlatformSupport.swift; sourceTree = "<group>"; };
 		4B46F907B2B215E4BBFB4EEB /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		4F4E5C498431CEE8A2C3D6C7 /* MediaDecoder.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = MediaDecoder.h; sourceTree = "<group>"; };
+		545127C94B468B9CE0995DD8 /* SpeedCutIOSTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = SpeedCutIOSTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		5479B29716233D6A98B4EC97 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		5FCC8C731E1F94DD81927074 /* MediaDecoder.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = MediaDecoder.c; sourceTree = "<group>"; };
 		612C8E36885502E5327A9B9D /* SpeedCut.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = SpeedCut.entitlements; sourceTree = "<group>"; };
@@ -177,6 +187,7 @@
 			isa = PBXGroup;
 			children = (
 				A1E8BFCC6E19BD12211A0AC7 /* SpeedCut.app */,
+				545127C94B468B9CE0995DD8 /* SpeedCutIOSTests.xctest */,
 				2B4DE499E041B0114B8A81B5 /* SpeedCutMac.app */,
 				E89C5F336545E8F98520B900 /* SpeedCutMacTests.xctest */,
 			);
@@ -204,6 +215,7 @@
 			isa = PBXGroup;
 			children = (
 				7F945D5BDFD7A91D6F172061 /* SpeedCut */,
+				AD175B150CF552104CB8C166 /* SpeedCutIOSTests */,
 				E2E70C96B83830D4345CBB56 /* SpeedCutTests */,
 				439CF0CA0802B17B79066003 /* Products */,
 			);
@@ -226,6 +238,14 @@
 				BDE2A3E93DC6DCD87CB1F668 /* Localizable.strings */,
 			);
 			path = Resources;
+			sourceTree = "<group>";
+		};
+		AD175B150CF552104CB8C166 /* SpeedCutIOSTests */ = {
+			isa = PBXGroup;
+			children = (
+				021DEDE733E3352CEF207374 /* SpeedCutIOSTests.swift */,
+			);
+			path = SpeedCutIOSTests;
 			sourceTree = "<group>";
 		};
 		BD30C04DBE3C77C876CD3D38 /* Services */ = {
@@ -353,6 +373,24 @@
 			productReference = E89C5F336545E8F98520B900 /* SpeedCutMacTests.xctest */;
 			productType = "com.apple.product-type.bundle.unit-test";
 		};
+		FC9882EF2D3EC14DF7194F6C /* SpeedCutIOSTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 4B4F4D19401A5C1C9B6C784F /* Build configuration list for PBXNativeTarget "SpeedCutIOSTests" */;
+			buildPhases = (
+				05AA3B4CEF599ADF1365C7BE /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				C6868E695563E2412F005019 /* PBXTargetDependency */,
+			);
+			name = SpeedCutIOSTests;
+			packageProductDependencies = (
+			);
+			productName = SpeedCutIOSTests;
+			productReference = 545127C94B468B9CE0995DD8 /* SpeedCutIOSTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -374,6 +412,9 @@
 						DevelopmentTeam = B3ZTS6G82B;
 						ProvisioningStyle = Automatic;
 					};
+					FC9882EF2D3EC14DF7194F6C = {
+						DevelopmentTeam = B3ZTS6G82B;
+					};
 				};
 			};
 			buildConfigurationList = 541B3DA1A489551F99944777 /* Build configuration list for PBXProject "SpeedCut" */;
@@ -392,6 +433,7 @@
 			projectRoot = "";
 			targets = (
 				C52E04DF7642332E596A7D9B /* SpeedCut */,
+				FC9882EF2D3EC14DF7194F6C /* SpeedCutIOSTests */,
 				31D5F4E47A6B21DF21241705 /* SpeedCutMac */,
 				D2F95803D7ADDF219AC9F375 /* SpeedCutMacTests */,
 			);
@@ -424,6 +466,14 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
+		05AA3B4CEF599ADF1365C7BE /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				383C69C36D343FA99008450A /* SpeedCutIOSTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		22DC2783BD7058814F87838A /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -527,6 +577,11 @@
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
+		C6868E695563E2412F005019 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = C52E04DF7642332E596A7D9B /* SpeedCut */;
+			targetProxy = 2728CDF5716E93EDB151E728 /* PBXContainerItemProxy */;
+		};
 		D16725FF3AAF008239AD279D /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
 			target = 31D5F4E47A6B21DF21241705 /* SpeedCutMac */;
@@ -563,6 +618,7 @@
 				CODE_SIGN_ENTITLEMENTS = SpeedCut/macOS/SpeedCutMac.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
+				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = SpeedCut/macOS/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -574,6 +630,23 @@
 				SDKROOT = macosx;
 				SUPPORTED_PLATFORMS = macosx;
 				SWIFT_EMIT_LOC_STRINGS = NO;
+			};
+			name = Release;
+		};
+		1CA95758302F35F5B17E7660 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.speedcut.clipflow.tests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/SpeedCut.app/SpeedCut";
 			};
 			name = Release;
 		};
@@ -595,6 +668,23 @@
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/SpeedCutMac.app/Contents/MacOS/SpeedCutMac";
 			};
 			name = Release;
+		};
+		46AC7A948D4E84D510F291DC /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.speedcut.clipflow.tests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/SpeedCut.app/SpeedCut";
+			};
+			name = Debug;
 		};
 		4DE84B994D29E3580DEFF279 /* Debug */ = {
 			isa = XCBuildConfiguration;
@@ -814,6 +904,15 @@
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
+		4B4F4D19401A5C1C9B6C784F /* Build configuration list for PBXNativeTarget "SpeedCutIOSTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				46AC7A948D4E84D510F291DC /* Debug */,
+				1CA95758302F35F5B17E7660 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
 		51B4DCC6429B231002C81932 /* Build configuration list for PBXNativeTarget "SpeedCutMac" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (

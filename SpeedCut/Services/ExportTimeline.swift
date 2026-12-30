@@ -6,25 +6,16 @@ struct ExportTimeline: Sendable {
     let video: [CMTimeRange]
     let audio: [CMTimeRange]
 
+    // Common clock for 24/30/60k NTSC rates, 90 kHz video and 48 kHz PCM.
+    // Quantize shared boundaries, never each clip's duration in isolation.
     static func range(start: Double, duration: Double) -> CMTimeRange {
-        // CMTime(seconds:) truncates. Floating-point subtraction can put a
-        // cut just below an exact tick, creating a spurious trailing GOP.
-        func time(_ seconds: Double) -> CMTime {
-            let ticks = seconds * 600
-            if abs(ticks - ticks.rounded()) < 1e-7, let value = Int64(exactly: ticks.rounded()) {
-                return CMTime(value: value, timescale: 600)
-            }
-            return CMTime(seconds: seconds, preferredTimescale: 600)
+        func endpoint(_ seconds: Double) -> CMTime {
+            let scale: CMTimeScale = 720_000
+            guard let ticks = Int64(exactly: (seconds * Double(scale)).rounded()) else { return .invalid }
+            return CMTime(value: ticks, timescale: scale)
         }
         let start = max(0, start)
-        let duration = max(0.05, duration)
-        let endTicks = (start + duration) * 600
-        if abs(endTicks - endTicks.rounded()) < 1e-7,
-           let first = Int64(exactly: (start * 600).rounded()), let last = Int64(exactly: endTicks.rounded()) {
-            // Anchor an exact end (especially EOF) independently of a fractional start.
-            return CMTimeRange(start: CMTime(value: first, timescale: 600), end: CMTime(value: last, timescale: 600))
-        }
-        return CMTimeRange(start: time(start), duration: time(duration))
+        return CMTimeRange(start: endpoint(start), end: endpoint(start + max(0.05, duration)))
     }
 
     static func full(duration: Double, video: Bool, audio: Bool) -> Self {

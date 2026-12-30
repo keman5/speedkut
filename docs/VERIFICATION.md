@@ -91,7 +91,7 @@
   - `MobileScrubPreview` 同一页内 2 秒区间往返搓轨 60 次：NV12→BGRA 转换次数 ≤ 唯一帧数（禁止重复主线程重分配 1.3 MB `CGContext`）。
   - 静态检查禁止 `PlatformImage(contentsOfFile:)` 出现在 `ProjectListView` / `GridProjectCardView` / `TrashSheetView` 的 `body` 中。
 
-- **后续纳入 `scripts/verify.sh` 的新增静态与运行时门禁清单（待修复合入时一并启用）**
+- **`scripts/verify.sh` 的静态与运行时检查**
   - 禁止死符号 `PreExportCache.pruneExpired` 残留。
   - 禁止在 `SpeedCut/Views/` 中直接同步调用 `PlatformImage(contentsOfFile:)`。
   - 禁止视图层硬编码 `0.05` 连续切点阈值与 ViewModel `0.000001` 分裂（强制共享单一常量）。
@@ -132,15 +132,17 @@ bash scripts/verify.sh --strict
 
 脚本按顺序执行：
 1. 静态红线扫描（INV-1/2/6/9 关键模式检查 + 死函数/重复 include 检查）
-2. `xcodegen generate` 同步工程
+2. `xcodegen generate` 同步工程，随后运行 `scripts/preview/build.sh` 的独立预览检查。
 3. `SpeedCutMacTests` 全量单元测试，含 `ExportTimingTests`。样片由本机 `ffmpeg` 合成，`ffprobe` 提供独立的包时间戳，解码画面用 `framemd5` 逐帧核对。
-4. `SpeedCutMacTests`（开启 `-enableThreadSanitizer YES`）并发安全压测
+4. `SpeedCutMacTests`（开启 `-enableThreadSanitizer YES`）并发安全压测。随后创建临时 iPhone 模拟器，在后台运行 `SpeedCutIOSTests`，验证音频中断通知、后台导出配置与过期回调。测试退出时只删除本次创建的模拟器。模拟器不覆盖真实来电或系统调度到期。
 5. `SpeedCutMac`（macOS）与 `SpeedCut`（iOS `generic/platform=iOS`）构建验证
 6. `--strict` 追加运行 `bash scripts/review/build.sh`，独立清理测试产物、启用 `SPEEDCUT_REVIEW` 和 Swift 优化，后台运行 Suite G。可单独运行该脚本复查。日志、测试结果和统计在 `Build/VerifyReview/`，复跑前保存上次证据。
 
+普通、TSan 和模拟器测试各自保留 `Build/TestRuns/<套件>.<随机标识>/` 下的日志、结果包和统计文件。`scripts/tests/check-results.py` 对比实际用例标识和源码清单。每个测试类使用与类名相同的文件名，普通套件排除单独执行的预览与严格回归用例。测试缺失、重复、跳过、预期失败或没有产出结果时均返回非零状态。
+
 ## 4. 提交准出标准（Definition of Done）
 
-1. `bash scripts/verify.sh --strict` 全部阶段退出码为 0。普通与 TSan 逐项对照测试清单，Suite G 至少 16 项。空跑、跳过、预期失败、异常中断均不得记为通过。无参数入口仅报告基础检查。
+1. `bash scripts/verify.sh --strict` 全部阶段退出码为 0。普通与 TSan 逐项对照测试清单，Suite G 至少 25 项。空跑、跳过、预期失败、异常中断均不得记为通过。无参数入口仅报告基础检查。
 2. 涉及音频/解码/并发/导出/缓存的每次改动，均需补充或更新对应回归测试。
 3. 替换旧通路时同步清理死代码与废弃导出符号。
 4. 新发现的场景按第 4.1 节判断是否属于本轮。只有现有验证入口无法覆盖本轮必验项时，才按需调整验证脚本和规范。

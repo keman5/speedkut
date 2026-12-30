@@ -17,9 +17,9 @@ enum PreExportCache {
     }
 
     static func fileName(stamp: String, chunk: ExportChunk, ext: String = "mp4") -> String {
-        let startMs = Int((chunk.srcStart * 1000.0).rounded())
-        let endMs = Int((chunk.srcEnd * 1000.0).rounded())
-        return "pre_v2_\(stamp)_\(startMs)_\(endMs).\(ext)"
+        // v2 rounded cuts to milliseconds and rendered on a 600 Hz clock.
+        let range = ExportTimeline.range(start: chunk.srcStart, duration: chunk.duration)
+        return "pre_v3_\(stamp)_\(range.start.value)_\(range.end.value).\(ext)"
     }
 
     static func chunkURL(in cacheDir: URL, stamp: String, chunk: ExportChunk, ext: String = "mp4") -> URL {

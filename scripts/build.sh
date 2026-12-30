@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# 轻剪 SpeedCut — 一键编译并安装到已连接的 iOS 真机
+# 轻剪 SpeedCut — 编译并安装到已连接的 iOS 真机
 # 用法：
 #   ./scripts/build.sh                       # 自动选择已连接真机，Debug 编译、安装并启动
 #   ./scripts/build.sh --release             # Release 编译、安装并启动
@@ -138,6 +138,7 @@ else
   destination="generic/platform=iOS"
 fi
 
+(cd "$ROOT_DIR" && xcodegen generate --spec project.yml)
 bash "$ROOT_DIR/scripts/preview/build.sh"
 bash "$ROOT_DIR/scripts/codecs/build.sh" iphoneos arm64
 plist="$ROOT_DIR/SpeedCut/Info.plist"

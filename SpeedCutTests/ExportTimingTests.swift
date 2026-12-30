@@ -66,6 +66,135 @@ final class ExportTimingTests: XCTestCase {
         return result.split(separator: "\n").filter { !$0.hasPrefix("#") }.compactMap { $0.split(separator: ",").last }
     }
 
+    func testNegativeAACPrimingKeepsMovieZero() throws {
+        for container in ["mpegts", "matroska"] {
+            let file = directory.appendingPathComponent(container)
+            _ = try run("ffmpeg", ["-nostdin", "-f", "lavfi", "-i", "testsrc2=size=96x64:rate=25:duration=1",
+                "-f", "lavfi", "-i", "sine=sample_rate=48000:duration=1", "-c:v", "libx264", "-bf", "0",
+                "-c:a", "aac", "-avoid_negative_ts", "disabled", "-muxdelay", "0", "-f", container, file.path])
+            let start = try run("ffprobe", ["-show_entries", "format=start_time", "-of", "csv=p=0", file.path])
+            XCTAssertLessThan(try XCTUnwrap(Double(start.trimmingCharacters(in: .whitespacesAndNewlines))), -0.02)
+            let video = try XCTUnwrap(SCOpen(file.path, false, nil))
+            defer { SCClose(video) }
+            var pixels = [UInt8](repeating: 0, count: 96 * 64 * 4)
+            XCTAssertTrue(SCReadVideo(video, 0, &pixels, 96, 64, 96 * 4))
+            XCTAssertEqual(SCVideoFrameTime(video), 0, accuracy: 0.00001)
+            let audio = try XCTUnwrap(SCOpen(file.path, true, nil))
+            defer { SCClose(audio) }
+            var pcm = [Float](repeating: 0, count: 960)
+            XCTAssertTrue(SCReadMonoAudio(audio, 0, 960, &pcm))
+            XCTAssertGreaterThan(pcm.reduce(0) { $0 + abs($1) } / 960, 0.05)
+        }
+    }
+
+    func testAACCutRetainsPrecedingTransformWindow() async throws {
+        let source = try movie("windows", ["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=9",
+            "-f", "lavfi", "-i", "sine=frequency=773:sample_rate=48000:duration=9", "-ac", "2",
+            "-c:v", "libx264", "-preset", "ultrafast", "-bf", "0", "-g", "30", "-sc_threshold", "0", "-c:a", "aac"])
+        let asset = AVURLAsset(url: source)
+        let video = try await videoTrack(asset)
+        let clips = [clip(0, 3.2), clip(5.12, 8.5)]
+        let plan = await ExportTimeline.smartParts(source: source, track: video, clips: clips)
+        let parts = try XCTUnwrap(plan)
+        let output = try await PacketMovie.write(source: source, asset: asset, video: video, parts: parts,
+            clips: clips, work: directory, session: ActiveExportSessionBox(), progress: { _ in })
+        // Decode raw media, then apply the actual edit offsets independently. A
+        // missing predecessor changes the first 1024 samples after the splice.
+        func samples(_ url: URL, name: String) throws -> [Float] {
+            let raw = directory.appendingPathComponent(name)
+            _ = try run("ffmpeg", ["-nostdin", "-ignore_editlist", "1", "-i", url.path,
+                "-map", "0:a:0", "-ac", "1", "-f", "f32le", raw.path])
+            return try Data(contentsOf: raw).withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+        }
+        func offsets(_ url: URL) async throws -> [Int] {
+            let tracks = try await AVURLAsset(url: url).loadTracks(withMediaType: .audio)
+            let segments = try await XCTUnwrap(tracks.first).load(.segments)
+            return segments.filter { !$0.isEmpty }.map { Int(($0.timeMapping.source.start.seconds * 48000).rounded()) }
+        }
+        let original = try samples(source, name: "input.pcm")
+        let result = try samples(output, name: "output.pcm")
+        let before = try await offsets(source)
+        let after = try await offsets(output)
+        XCTAssertEqual(after.count, 2)
+        let base = try XCTUnwrap(before.first)
+        for (clip, start) in zip(clips, after) {
+            let reference = base + Int((clip.srcStart * 48000).rounded())
+            let actual = result.dropFirst(start).prefix(1024)
+            let expected = original.dropFirst(reference).prefix(1024)
+            XCTAssertEqual(actual.count, 1024)
+            XCTAssertEqual(expected.count, 1024)
+            XCTAssertLessThan(zip(actual, expected).map { abs($0 - $1) }.max() ?? 1, 0.001)
+        }
+    }
+
+    func testSequentialWritersReplaceOnlyCompletedMovies() async throws {
+        let source = try movie("writer", ["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=2",
+            "-f", "lavfi", "-i", "sine=sample_rate=48000:duration=2", "-c:v", "libx264", "-c:a", "aac"])
+        let output = directory.appendingPathComponent("export.mp4")
+        for index in 0..<8 {
+            let length = 0.6 + Double(index) / 10
+            try await DecodedExport.write(source: source, clips: [clip(0, length)], output: output,
+                                          session: ActiveExportSessionBox(), progress: { _ in })
+            let asset = AVURLAsset(url: output)
+            let duration = try await asset.load(.duration)
+            XCTAssertEqual(duration.seconds, length, accuracy: 0.035)
+            let tracks = try await asset.loadTracks(withMediaType: .audio)
+            XCTAssertEqual(tracks.count, 1)
+        }
+        let files = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        XCTAssertFalse(files.contains { $0.hasPrefix("tmp_") })
+    }
+
+    func testSharedFractionalBoundariesAndCacheKeys() {
+        for rate in [24_000, 30_000, 60_000] {
+            let step = 11 * 1001.0 / Double(rate)
+            var cursor = CMTime.zero
+            for index in 0..<300 {
+                let start = Double(index) * step
+                let end = Double(index + 1) * step
+                let range = ExportTimeline.range(start: start, duration: end - start)
+                XCTAssertEqual(range.start, cursor)
+                cursor = cursor + range.duration
+                XCTAssertEqual(cursor, CMTime(value: Int64((index + 1) * 11 * 1001), timescale: Int32(rate)))
+            }
+        }
+        func key(_ end: Double) -> String {
+            PreExportCache.fileName(stamp: "sample", chunk: ExportChunk(index: 0, srcStart: 0, srcEnd: end))
+        }
+        XCTAssertNotEqual(key(1), key(1 + 1.0 / 48_000))
+        XCTAssertEqual(key(1), key(1.nextDown))
+    }
+
+    func testDecoderReplaysAfterDrainingShortMovie() throws {
+        let url = try movie("tail", [
+            "-f", "lavfi", "-i", "testsrc2=size=96x64:rate=25:duration=0.8",
+            "-f", "lavfi", "-i", "sine=frequency=550:sample_rate=48000:duration=0.8",
+            "-c:v", "libx264", "-bf", "2", "-c:a", "aac"
+        ])
+        let video = try XCTUnwrap(SCOpen(url.path, false, nil))
+        defer { SCClose(video) }
+        let audio = try XCTUnwrap(SCOpen(url.path, true, nil))
+        defer { SCClose(audio) }
+        func frame(_ second: Double) -> [UInt8] {
+            var pixels = [UInt8](repeating: 0, count: 96 * 64 * 4)
+            XCTAssertTrue(SCReadVideo(video, second, &pixels, 96, 64, 96 * 4))
+            return pixels
+        }
+        let head = frame(0.08)
+        let tail = frame(0.96)
+        XCTAssertNotEqual(head, tail)
+        XCTAssertEqual(frame(0.08), head)
+        var samples = [Float](repeating: 0, count: 48_000)
+        XCTAssertTrue(SCReadMonoAudio(audio, 0, 48_000, &samples))
+        for offset in [38_100, 4_800] {
+            var replay = [Float](repeating: 0, count: 240)
+            XCTAssertTrue(SCReadMonoAudio(audio, Int64(offset), 240, &replay))
+            XCTAssertGreaterThan(replay.map { abs($0) }.max() ?? 0, 0.05)
+            let error = zip(replay, samples[offset...]).map { abs($0 - $1) }.max() ?? 1
+            XCTAssertLessThan(error, 0.01)
+        }
+    }
+
     func testLongFractionalCutsCopyInteriorAcrossAdjacentSelections() async throws {
         let source = try movie("long-cuts", [
             "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30000/1001:duration=647",
@@ -208,9 +337,7 @@ final class ExportTimingTests: XCTestCase {
             } catch PacketMovie.Failure.unsupported {
                 XCTAssertGreaterThan(bFrames, 0)
             }
-            #if DEBUG
             XCTAssertEqual(session.decodedWriteCount, bFrames == 0 ? 2 : 0, source.lastPathComponent)
-            #endif
             if bFrames == 6 {
                 let fallback = ActiveExportSessionBox()
                 let output = try await MediaEngine.exportMixed(sourceURL: source, asset: asset, clips: clips,
@@ -219,9 +346,7 @@ final class ExportTimingTests: XCTestCase {
                 let timeline = try await ExportTimeline.native(asset: asset, clips: clips)
                 try await timeline.validate(exported)
                 try await timeline.validatePictures(exported, comparing: asset, clips: clips)
-                #if DEBUG
                 XCTAssertEqual(fallback.decodedWriteCount, 0)
-                #endif
             }
         }
     }

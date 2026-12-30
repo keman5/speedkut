@@ -502,7 +502,7 @@ extension ReviewRegressionTests {
         XCTAssertLessThanOrEqual(preview.cachedBytes, MobileScrubPreview.byteLimit)
     }
 
-    private func resumeWithBadRender(_ mode: ExportEncodingMode) async throws -> (ExportJob, URL, Data) {
+    private func resumeWithBadRender(_ mode: ExportEncodingMode, shared: Bool? = nil, timeout: Bool = false) async throws -> (ExportJob, URL, Data) {
         let library = store()
         let project = try await load(library)
         let first = ExportManager(jobsRootDir: jobs)
@@ -521,9 +521,17 @@ extension ReviewRegressionTests {
         job.renderedFile = try XCTUnwrap(ExportFileStamp(bad))
         if mode == .reencode {
             let chunk = try XCTUnwrap(job.chunks.first)
-            let encoded = try await MediaEngine.exportSingleChunk(sourceURL: source, chunk: chunk,
-                outputURL: part, sessionBox: ActiveExportSessionBox(), forceReencode: true, progressHandler: { _ in })
-            let checkpoint = try XCTUnwrap(ExportCheckpoint(chunk, at: encoded.outputURL))
+            let checkpointURL: URL
+            if let shared {
+                if shared { try fm.linkItem(at: bad, to: part) }
+                else { try fm.copyItem(at: bad, to: part) }
+                checkpointURL = part
+            } else {
+                let encoded = try await MediaEngine.exportSingleChunk(sourceURL: source, chunk: chunk,
+                    outputURL: part, sessionBox: ActiveExportSessionBox(), forceReencode: true, progressHandler: { _ in })
+                checkpointURL = encoded.outputURL
+            }
+            let checkpoint = try XCTUnwrap(ExportCheckpoint(chunk, at: checkpointURL))
             job.checkpoints = [0: checkpoint]
             job.forceReencode = true
             job.completedChunkIndices = [0]
@@ -533,6 +541,7 @@ extension ReviewRegressionTests {
         encoder.dateEncodingStrategy = .iso8601
         try encoder.encode([job]).write(to: jobs.appendingPathComponent("jobs.json"), options: .atomic)
         let reopened = ExportManager(jobsRootDir: jobs)
+        if timeout { reopened.verificationTimeout = .zero }
         if mode == .reencode { XCTAssertEqual(reopened.jobs.first?.completedChunkIndices, [0]) }
         reopened.attachStore(library)
         return (try await finish(reopened), part, bogusBytes)
@@ -551,6 +560,36 @@ extension ReviewRegressionTests {
         } else {
             XCTAssertEqual(result.status, .failed)
         }
+    }
+
+    private func checkRejectedCheckpoint(link: Bool) async throws {
+        let (result, _, _) = try await resumeWithBadRender(.reencode, shared: link)
+        XCTAssertEqual(result.status, .failed)
+        XCTAssertNil(result.renderedFile)
+        XCTAssertTrue(result.completedChunkIndices.isEmpty)
+        XCTAssertNil(result.checkpoints?[0])
+        let reopened = ExportManager(jobsRootDir: jobs)
+        XCTAssertEqual(reopened.jobs.first?.completedChunkIndices, [])
+        XCTAssertNil(reopened.jobs.first?.renderedFile)
+    }
+
+    func testCachedVerificationTimeoutReleasesStuckRender() async throws {
+        let (result, _, _) = try await resumeWithBadRender(.reencode, shared: true, timeout: true)
+        XCTAssertEqual(result.status, .failed)
+        XCTAssertEqual(result.errorMessage, L10n.t("export.error.verification_timeout"))
+        XCTAssertNil(result.renderedFile)
+        XCTAssertTrue(result.completedChunkIndices.isEmpty)
+        let reopened = ExportManager(jobsRootDir: jobs)
+        XCTAssertNil(reopened.jobs.first?.renderedFile)
+        XCTAssertEqual(reopened.jobs.first?.completedChunkIndices, [])
+    }
+
+    func testRejectedLinkedCheckpointIsInvalidated() async throws {
+        try await checkRejectedCheckpoint(link: true)
+    }
+
+    func testRejectedCopiedCheckpointIsInvalidated() async throws {
+        try await checkRejectedCheckpoint(link: false)
     }
 
     func testRejectedFinalMovieKeepsValidReencodedCheckpoint() async throws {

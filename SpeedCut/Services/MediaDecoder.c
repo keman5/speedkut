@@ -107,7 +107,22 @@ SCDecoder *SCOpen(const char *path, bool audio, SCMediaInfo *info) {
     if (v->disposition & AV_DISPOSITION_ATTACHED_PIC) goto fail;
     d->fps = av_q2d(av_guess_frame_rate(d->file, v, NULL));
     if (!isfinite(d->fps) || d->fps < 1 || d->fps > 240) d->fps = 30;
+    d->origin = d->file->start_time == AV_NOPTS_VALUE ? 0 : d->file->start_time / (double)AV_TIME_BASE;
     double duration = d->file->duration / (double)AV_TIME_BASE;
+    // A negative AAC lead-in can set the container start before movie zero.
+    // Keep a common origin for both decoders and preserve genuinely shifted video.
+    if (d->origin < 0 && v->start_time == 0 && sound >= 0) {
+        const AVStream *a = d->file->streams[sound];
+        if (a->codecpar->codec_id == AV_CODEC_ID_AAC && a->start_time != AV_NOPTS_VALUE &&
+            a->start_time < 0 && a->codecpar->sample_rate > 0 &&
+            fabs(a->start_time * av_q2d(a->time_base) - d->origin) <= 1.0 / AV_TIME_BASE &&
+            -d->origin <= 2112.0 / a->codecpar->sample_rate + av_q2d(a->time_base)) {
+            // Only shorten a duration measured from the negative start (e.g. TS).
+            if (v->duration > 0 && duration + d->origin >= v->duration * av_q2d(v->time_base))
+                duration += d->origin;
+            d->origin = 0;
+        }
+    }
     if (!isfinite(duration) || duration <= 0) {
         if (v->duration != AV_NOPTS_VALUE && v->duration > 0) {
             duration = v->duration * av_q2d(v->time_base);
@@ -148,7 +163,6 @@ SCDecoder *SCOpen(const char *path, bool audio, SCMediaInfo *info) {
         };
     }
 
-    d->origin = d->file->start_time == AV_NOPTS_VALUE ? 0 : d->file->start_time / (double)AV_TIME_BASE;
     d->stream = d->file->streams[audio ? sound : video];
     for (unsigned i = 0; i < d->file->nb_streams; i++) {
         if (d->file->streams[i] != d->stream) d->file->streams[i]->discard = AVDISCARD_ALL;

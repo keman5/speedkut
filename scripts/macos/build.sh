@@ -8,7 +8,13 @@ target="/Applications/SpeedCutMac.app"
 source_plist="$root/SpeedCut/macOS/Info.plist"
 installer="$HOME/.local/bin/install-macos-app"
 
-if [[ -d "$target" ]]; then
+cd "$root"
+xcodegen generate --spec project.yml
+validate="$root/scripts/macos/validate-app.sh"
+original=""
+if [[ -e "$target" || -L "$target" ]]; then
+  bash "$validate" "$target"
+  original="$(stat -f '%d:%i:%m' "$target")"
   source_plist="$target/Contents/Info.plist"
 fi
 version="$(plutil -extract CFBundleShortVersionString raw "$source_plist")"
@@ -43,7 +49,8 @@ xcodebuild -quiet -exportArchive -allowProvisioningUpdates \
   -archivePath "$build_dir/SpeedCutMac.xcarchive" \
   -exportPath "$build_dir/Export" -exportOptionsPlist "$options"
 
-codesign --verify --deep --strict "$app"
+bash "$validate" "$app"
+codesign -dv "$app" 2>&1 | grep -E 'flags=.*runtime' >/dev/null
 # Verify both the signed KVS identifier and the profile authorizing it before replacement.
 codesign -d --entitlements :- "$app" > "$build_dir/signed.plist" 2>/dev/null
 security cms -D -i "$app/Contents/embedded.provisionprofile" > "$build_dir/profile.plist"
@@ -62,7 +69,16 @@ built_plist="$app/Contents/Info.plist"
 [[ "$(plutil -extract CFBundleIdentifier raw "$built_plist")" == com.speedcut.clipflow.mac ]]
 [[ "$(plutil -extract CFBundleShortVersionString raw "$built_plist")" == "$version" ]]
 [[ "$(plutil -extract CFBundleVersion raw "$built_plist")" == "$number" ]]
-if [[ -e "$target" && -x "$installer" ]]; then
+check_destination() {
+  if [[ -n "$original" ]]; then
+    bash "$validate" "$target"
+    [[ "$(stat -f '%d:%i:%m' "$target")" == "$original" ]]
+  else
+    [[ ! -e "$target" && ! -L "$target" ]]
+  fi
+}
+if [[ -n "$original" && -x "$installer" ]]; then
+  check_destination
   "$installer" "$app" "$target"
 else
   staging="$(mktemp -d /Applications/.speedcut.XXXXXX)"
@@ -71,11 +87,10 @@ else
   ditto "$app" "$staged"
   if [[ -x "$installer" ]]; then
     "$installer" --check "$app" "$staged"
-  else
-    codesign --verify --deep --strict "$staged"
   fi
-  if [[ -e "$target" ]]; then
-    [[ "$(plutil -extract CFBundleIdentifier raw "$source_plist")" == com.speedcut.clipflow.mac ]]
+  bash "$validate" "$staged"
+  check_destination
+  if [[ -n "$original" ]]; then
     xcrun swift - "$target" "$staged" <<'SWIFT'
 import Foundation
 let urls = CommandLine.arguments.dropFirst().map { URL(fileURLWithPath: $0) }
@@ -85,5 +100,8 @@ SWIFT
     mv "$staged" "$target"
   fi
 fi
-codesign --verify --deep --strict "$target"
+bash "$validate" "$target"
+[[ "$(plutil -extract CFBundleVersion raw "$target/Contents/Info.plist")" == "$number" ]]
+[[ "$(plutil -extract CFBundleShortVersionString raw "$target/Contents/Info.plist")" == "$version" ]]
+if [[ -d "$root/.artifacts" && ! -L "$root/.artifacts" ]]; then rm -r -- "$root/.artifacts"; fi
 echo "已安装 $target $version ($number)"

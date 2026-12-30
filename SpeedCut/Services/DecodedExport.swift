@@ -6,7 +6,7 @@ import VideoToolbox
 enum DecodedExport {
     static func write(source: URL, clips: [ClipSegment], output: URL, edgeDecoder: VideoDecoder? = nil,
                       session: ActiveExportSessionBox, progress: @escaping @Sendable (Double) -> Void) async throws {
-        #if DEBUG
+        #if DEBUG || SPEEDCUT_REVIEW
         session.recordDecodedWrite()
         #endif
         let invalid = MediaEngineError.exportFailed(L10n.t("error.unsupported_video"))
@@ -22,8 +22,22 @@ enum DecodedExport {
         let directory = output.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let temporary = directory.appendingPathComponent("tmp_" + UUID().uuidString + ".mp4")
-        defer { try? FileManager.default.removeItem(at: temporary) }
+        // A successful move (or writer cancellation) already consumed the file.
+        var published = false
+        defer {
+            if !published && FileManager.default.fileExists(atPath: temporary.path) {
+                try? FileManager.default.removeItem(at: temporary)
+            }
+        }
         let writer = try AVAssetWriter(url: temporary, fileType: .mp4)
+        #if DEBUG || SPEEDCUT_REVIEW
+        defer {
+            if !published {
+                let failure = writer.error as NSError?
+                print("DecodedExport status=\(writer.status.rawValue) error=\(failure?.domain ?? "-")/\(failure?.code ?? 0) temporaryExists=\(FileManager.default.fileExists(atPath: temporary.path))")
+            }
+        }
+        #endif
         // Keep HDR in its native transfer function through P010 and HEVC Main10.
         // An unavailable HDR encoder must fail before an SDR-labelled file is delivered.
         let hdr = info.isPQ || info.isHLG
@@ -153,6 +167,7 @@ enum DecodedExport {
         } else {
             try FileManager.default.moveItem(at: temporary, to: output)
         }
+        published = true
         progress(1)
     }
 

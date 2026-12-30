@@ -40,6 +40,27 @@ if [[ "${1:-}" == --safety ]]; then
   done
   minimum=$((${#selectors[@]} + 14))
   selectors+=(-only-testing:SpeedCutMacTests/TimelineAndPlaybackTests)
+elif [[ "${1:-}" == --timing ]]; then
+  selectors=(-only-testing:SpeedCutMacTests/ExportTimingTests
+             -only-testing:SpeedCutMacTests/ReviewRegressionTests/testAdjacentFractionalFramesKeepOriginalDuration)
+  for test in HeadTrimKeepsExactLastTick PacketMovieAdjacentAndSubPacketCutsAtFractionalRate \
+      PacketMoviePreservesCutsAndAudioEdits MixedAudioTailAndAdjacentCuts MixedEdgeAllowsOnlyTimebaseRounding \
+      StitchDoesNotAccumulatePaddedAudio HierarchicalStitch35ChunksPreservesDurationAndMonotonicPTS \
+      PreExportCacheRejectsReplacedMedia PreExportPruneStalePreservesActiveTempFiles \
+      DirectPassthroughMultiClipExportAndValidation ExportSingleChunkAndStitchPreservePassthroughAndExtension \
+      InterruptedFastExportResumesWithoutEncodingWholeMovie ShortMixedFallbackCopiesIndependentlyAlignedChunk; do
+    selectors+=("-only-testing:SpeedCutMacTests/ExportAndCacheTests/test$test")
+  done
+  for test in BadPassthroughCannotBeDeliveredAsCopy RejectedFinalMovieKeepsValidReencodedCheckpoint \
+      RejectedLinkedCheckpointIsInvalidated RejectedCopiedCheckpointIsInvalidated CachedVerificationTimeoutReleasesStuckRender; do
+    selectors+=("-only-testing:SpeedCutMacTests/ReviewRegressionTests/test$test")
+  done
+  for test in MPEGTSNonZeroStartTimeAndNegativePTSAudio DecodedExportKeepsPQAndHLGInMain10 \
+      RotatedVideoMetadataAndDecodedExportPreservesOrientation ChangingTransportAudioLayoutAndRate; do
+    selectors+=("-only-testing:SpeedCutMacTests/DecoderAndLoaderTests/test$test")
+  done
+  selectors+=(-only-testing:SpeedCutMacTests/ExportAndCacheTests/testStalledVerificationReleasesWorkerBeforeLateCallback)
+  minimum=$((${#selectors[@]} + 10))
 elif [[ "${1:-}" == --audio ]]; then
   selectors=(-only-testing:SpeedCutMacTests/ScrubAudioEngineTests
              -only-testing:SpeedCutMacTests/TimelineAndPlaybackTests

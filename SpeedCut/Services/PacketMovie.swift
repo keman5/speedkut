@@ -73,16 +73,19 @@ enum PacketMovie {
             guard !eof, start <= position else { throw Failure.unsupported }
         }
 
-        func append(to track: AVMutableMovieTrack, at time: CMTime, length: CMTime, advancePacket: Bool = true) throws {
+        func append(to track: AVMutableMovieTrack, at time: CMTime, length: CMTime, padding: [UInt8]? = nil) throws {
             try autoreleasepool {
                 var block: CMBlockBuffer?
-                var size = Int(packet.size)
+                var size = padding?.count ?? Int(packet.size)
                 guard !eof, let bytes = packet.bytes, length > .zero,
                       CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: nil, blockLength: size,
                         blockAllocator: nil, customBlockSource: nil, offsetToData: 0, dataLength: size,
-                        flags: 0, blockBufferOut: &block) == noErr, let block,
-                      CMBlockBufferReplaceDataBytes(with: bytes, blockBuffer: block,
-                        offsetIntoDestination: 0, dataLength: size) == noErr else { throw Failure.sample }
+                        flags: 0, blockBufferOut: &block) == noErr, let block else { throw Failure.sample }
+                func copy(_ data: UnsafeRawPointer) -> OSStatus {
+                    CMBlockBufferReplaceDataBytes(with: data, blockBuffer: block, offsetIntoDestination: 0, dataLength: size)
+                }
+                let status = padding?.withUnsafeBytes { copy($0.baseAddress!) } ?? copy(bytes)
+                guard status == noErr else { throw Failure.sample }
                 let pts = CMTimeConvertScale(time, timescale: track.timescale, method: .default)
                 var timing = CMSampleTimingInfo(duration: length, presentationTimeStamp: pts,
                                                  decodeTimeStamp: track.mediaType == .audio ? .invalid : pts)
@@ -100,7 +103,7 @@ enum PacketMovie {
                 }
                 try track.append(sample, decodeTime: nil, presentationTime: nil)
             }
-            if advancePacket { try advance() }
+            if padding == nil { try advance() }
         }
     }
 
@@ -113,6 +116,8 @@ enum PacketMovie {
         var index = 0
         var mediaTime = CMTime.zero
         var editStart: CMTime?
+        var copiedThrough = CMTime.zero
+        let channels: UInt32
 
         init(source: URL, audio: AVAssetTrack, movie: AVMutableMovie, ranges: [CMTimeRange]) async throws {
             var edits = try await audio.load(.segments).map(\.timeMapping)
@@ -163,6 +168,7 @@ enum PacketMovie {
                   description.pointee.mFramesPerPacket == 1024,
                   description.pointee.mSampleRate == Double(reader.packet.timescale)
             else { throw Failure.unsupported }
+            channels = description.pointee.mChannelsPerFrame
             track.mediaDataStorage = movie.defaultMediaDataStorage
             track.timescale = reader.packet.timescale
             self.track = track
@@ -178,27 +184,40 @@ enum PacketMovie {
                     continue
                 }
                 if editStart == nil {
-                    try reader.skip(to: span.source.start, session: session)
-                    if mediaTime == .zero {
-                        // Keep QuickTime from automatically trimming 2112 samples.
-                        let length = CMTime(value: 1024, timescale: reader.packet.timescale)
-                        for _ in 0..<3 {
-                            try reader.append(to: track, at: mediaTime, length: length, advancePacket: false)
-                            mediaTime = mediaTime + length
+                    // Hide complete AAC packets before each edit. The decoder needs the
+                    // preceding transform window, even when the user cut is packet-aligned.
+                    let packet = CMTime(value: 1024, timescale: track.timescale)
+                    let first = mediaTime == .zero
+                    let lead = first ? CMTimeMultiply(packet, multiplier: 3) : packet
+                    let from = max(.zero, span.source.start - lead)
+                    if from > copiedThrough {
+                        try reader.skip(to: from, session: session)
+                        copiedThrough = reader.start
+                    }
+                    // QuickTime auto-trims 2112 samples at the head. When there are
+                    // too few real predecessors, prepend silent AAC-LC raw_data_blocks
+                    // (zero spectral bands, SCE or CPE), never repeat audible content.
+                    if first {
+                        while mediaTime + (span.source.start - copiedThrough) < lead {
+                            guard reader.format.mediaSubType.rawValue == kAudioFormatMPEG4AAC,
+                                  channels == 1 || channels == 2 else { throw Failure.unsupported }
+                            let silence: [UInt8] = channels == 1 ? [0x01, 0x18, 0x20, 0x07]
+                                : [0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c]
+                            try reader.append(to: track, at: mediaTime, length: packet, padding: silence)
+                            mediaTime = mediaTime + packet
                         }
                     }
-                    editStart = mediaTime + (span.source.start - reader.start)
+                    // Sub-packet gaps may reuse the last packet already in the movie.
+                    editStart = mediaTime + (span.source.start - copiedThrough)
                 }
                 let limit = span.source.start + (min(time, span.target.end) - span.target.start)
                 guard let start = editStart else { throw Failure.edit }
                 while !reader.eof && reader.start < limit && mediaTime < start + span.target.duration {
                     guard !session.isCancelled else { throw MediaEngineError.exportCancelled }
                     let length = reader.duration
-                    // The next edit may start in the very same AAC packet.
-                    let straddlesCut = reader.end > span.source.end
-                    try reader.append(to: track, at: mediaTime, length: length, advancePacket: !straddlesCut)
+                    copiedThrough = reader.end
+                    try reader.append(to: track, at: mediaTime, length: length)
                     mediaTime = mediaTime + length
-                    if straddlesCut { break }
                 }
                 guard time >= span.target.end else { return }
                 let media = CMTimeRange(start: start, duration: span.target.duration)
