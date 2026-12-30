@@ -126,6 +126,7 @@ final class ProjectStore: ObservableObject {
         migrateLocalProjectData()
         loadTrashIndex()
         restoreFolderBookmark()
+        projects = references.sorted(by: sortOrder.precedes)
     }
 
     deinit {
@@ -461,7 +462,7 @@ final class ProjectStore: ObservableObject {
         }
 
         activeScopedURL = url
-        if selectedFolderURL != url { projects = [] }
+        if selectedFolderURL != url { projects = references.sorted(by: sortOrder.precedes) }
         selectedFolderURL = url
 
         if let bookmark = try? url.bookmarkData(options: Self.bookmarkCreationOptions, includingResourceValuesForKeys: nil, relativeTo: nil) {
@@ -471,48 +472,75 @@ final class ProjectStore: ObservableObject {
         await refreshFolder()
     }
 
-    func refreshFolder(markCompletedFileName: String? = nil) async {
-        guard let folderURL = selectedFolderURL else {
-            projects = []
-            return
-        }
+    private var references: [VideoProject] {
+        savedProjectsByFile.values.filter { $0.referencedPath != nil }
+    }
 
+    private var pendingReferences = Set<URL>()
+
+    #if os(macOS)
+    static var videoContentTypes: [UTType] {
+        [.movie, .video] + supportedVideoExtensions.compactMap { UTType(filenameExtension: $0) }
+    }
+
+    func addVideoReferences(_ urls: [URL]) async {
+        guard !indexLocked else { return }
+        for url in urls where url.isFileURL {
+            let original = url.standardizedFileURL.resolvingSymlinksInPath()
+            if Self.isVideoFile(original) { pendingReferences.insert(original) }
+        }
+        guard !pendingReferences.isEmpty else { return }
+        await refreshFolder()
+    }
+    #endif
+
+    func refreshFolder(markCompletedFileName: String? = nil) async {
+        let folderURL = selectedFolderURL
         guard !indexLocked else { projects = []; return }
         scanGeneration &+= 1
         let generation = scanGeneration
         let scanStarted = Date()
-        let folder = folderKey(folderURL)
+        let selectedKey = folderURL.map(folderKey)
         var adopted = [ProjectKey]()
         isScanning = true
         defer { if scanGeneration == generation { isScanning = false; scanMessage = nil } }
         scanMessage = L10n.t("list.scanning")
 
         let keys: [URLResourceKey] = [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey]
-        let fileURLs: [URL]
-        do {
-            let contents = try fileManager.contentsOfDirectory(
-                at: folderURL,
-                includingPropertiesForKeys: keys,
-                options: [.skipsHiddenFiles]
-            )
-            fileURLs = contents.filter { Self.isVideoFile($0) }
-        } catch {
-            isScanning = false
-            scanMessage = nil
-            return
+        var fileURLs: [URL] = []
+        if let folderURL {
+            if let contents = try? fileManager.contentsOfDirectory(at: folderURL, includingPropertiesForKeys: keys,
+                                                                    options: [.skipsHiddenFiles]) {
+                fileURLs = contents.filter { Self.isVideoFile($0) }
+            } else if pendingReferences.isEmpty { return }
         }
-
+        let folderCount = fileURLs.count
         var scanned: [VideoProject] = []
+        for item in references {
+            let url = videoURL(for: item)
+            if Self.isVideoFile(url) { fileURLs.append(url) }
+            else { scanned.append(item) } // Keep edits when a drive is disconnected.
+        }
+        fileURLs.append(contentsOf: pendingReferences)
         let total = fileURLs.count
-        let localFolder = isInsideProjectDirectory(folderURL)
+        let localFolder = folderURL.map(isInsideProjectDirectory) ?? false
+        var seen = Set<ProjectKey>()
+        var files = Set<AnyHashable>()
 
         for (idx, fileURL) in fileURLs.enumerated() {
-            if localFolder { Self.setBackupExclusion(true, for: fileURL) }
+            let inFolder = idx < folderCount
+            if inFolder && localFolder { Self.setBackupExclusion(true, for: fileURL) }
+            let folder = (inFolder ? selectedKey : nil) ?? folderKey(fileURL.deletingLastPathComponent())
+            let markCompletedFileName = inFolder ? markCompletedFileName : nil
             let fileName = fileURL.lastPathComponent
             let metadata = try? fileURL.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
             let modDate = metadata?.contentModificationDate ?? Date()
 
             let key = ProjectKey(folder, fileName)
+            guard seen.insert(key).inserted else { continue }
+            if total > folderCount,
+               let identity = (try? fileURL.resourceValues(forKeys: [.fileResourceIdentifierKey]))?.fileResourceIdentifier as? NSObject,
+               !files.insert(identity).inserted { continue }
             let legacyKey = ProjectKey(nil, fileName)
             var match = savedProjectsByFile[key]
             if match == nil, var legacy = savedProjectsByFile[legacyKey] {
@@ -527,6 +555,7 @@ final class ProjectStore: ObservableObject {
                 }
             }
             if var existing = match {
+                if !inFolder { existing.referencedPath = fileURL.path }
                 let newSize = metadata?.fileSize
                 let sizeChanged = existing.fileSize != nil && newSize != nil && existing.fileSize != newSize
                 let mtimeChanged = existing.sourceModifiedAt.map { abs(modDate.timeIntervalSince($0)) > 1.5 } ?? false
@@ -574,6 +603,9 @@ final class ProjectStore: ObservableObject {
                 scanMessage = L10n.f("list.scanning.progress", idx + 1, total)
             }
 
+            if !inFolder {
+                guard (try? await EditorSource.open(fileURL)) != nil else { continue }
+            }
             let dur = await MediaEngine.shared.duration(for: fileURL)
             guard dur.isFinite, dur > 0.3 else { continue }
 
@@ -597,6 +629,7 @@ final class ProjectStore: ObservableObject {
                 videoFileName: fileName,
                 coverFileName: coverFileName,
                 duration: dur,
+                referencedPath: inFolder ? nil : fileURL.path,
                 folderKey: folder,
                 fileSize: metadata?.fileSize,
                 sourceModifiedAt: modDate,
@@ -610,6 +643,7 @@ final class ProjectStore: ObservableObject {
         }
 
         guard scanGeneration == generation, selectedFolderURL == folderURL else { return }
+        pendingReferences.removeAll()
         for key in adopted { savedProjectsByFile.removeValue(forKey: key) }
         // Edits can be saved while AVFoundation is awaiting another video's cover.
         projects = scanned.map { item in
@@ -630,8 +664,7 @@ final class ProjectStore: ObservableObject {
     }
 
     private func ensureSplitPointsJSON(for project: VideoProject, overwrite: Bool = false) {
-        guard let folderURL = selectedFolderURL else { return }
-        let videoFile = folderURL.appendingPathComponent(project.videoFileName)
+        let videoFile = videoURL(for: project)
         guard fileManager.fileExists(atPath: videoFile.path) else { return }
 
         let jsonURL = MediaEngine.splitPointsURL(for: videoFile)
@@ -723,6 +756,7 @@ final class ProjectStore: ObservableObject {
     // MARK: - 路径访问（直接指向选定文件夹内的原视频，零拷贝）
 
     func videoURL(for project: VideoProject) -> URL {
+        if let path = project.referencedPath { return URL(fileURLWithPath: path) }
         if let folder = selectedFolderURL {
             return folder.appendingPathComponent(project.videoFileName)
         }
@@ -789,7 +823,7 @@ final class ProjectStore: ObservableObject {
         }
 
         guard pendingTrash[id] == nil, !sanitizedBase.hasPrefix(".") else { return }
-        if let folderURL = selectedFolderURL,
+        if oldProject.referencedPath == nil, let folderURL = selectedFolderURL,
            !sanitizedBase.isEmpty,
            fileManager.fileExists(atPath: oldVideoURL.path) {
             let desiredFileName = ext.isEmpty ? sanitizedBase : "\(sanitizedBase).\(ext)"
@@ -875,6 +909,11 @@ final class ProjectStore: ObservableObject {
         }
     }
 
+    func removeReference(_ project: VideoProject) {
+        guard project.referencedPath != nil, pendingTrash[project.id] == nil else { return }
+        removeOriginalFromIndex(project, sourceURL: videoURL(for: project))
+    }
+
     func delete(_ id: UUID) {
         moveToTrash(id)
     }
@@ -898,6 +937,7 @@ final class ProjectStore: ObservableObject {
             backup.id = UUID()
             backup.coverFileName = nil
         }
+        backup.referencedPath = nil
         backup.deletedAt = Date()
         backup.trashBackupPending = true
         pendingTrash[projectID] = backup
@@ -1059,7 +1099,7 @@ final class ProjectStore: ObservableObject {
         project.folderKey = folderKey(folderURL)
         savedProjectsByFile[ProjectKey(project)] = project
         guard selectedFolderURL == folderURL else { saveIndex(); return true }
-        projects.removeAll { $0.videoFileName == project.videoFileName }
+        projects.removeAll { ProjectKey($0) == ProjectKey(project) }
         projects.insert(project, at: 0)
         projects.sort(by: sortOrder.precedes)
         saveIndex()

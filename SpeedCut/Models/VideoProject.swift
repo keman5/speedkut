@@ -7,6 +7,7 @@ struct VideoProject: Identifiable, Codable, Hashable {
     var videoFileName: String      // 仅保存相对文件名，避免容器路径变化失效
     var coverFileName: String?     // 相对 Covers 目录的文件名
     var duration: Double
+    var referencedPath: String? = nil // Individually added originals remain independent of the selected folder.
     var folderKey: String? = nil // Older indexes are migrated when the source folder is scanned.
     var fileSize: Int? = nil       // 原视频字节数，旧索引在扫描时补齐
     var sourceModifiedAt: Date? = nil // 原视频磁盘修改时间，用于精确检测同大小文件替换

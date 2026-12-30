@@ -55,7 +55,7 @@ private struct EditorContentView: View {
         onClose: @escaping () -> Void
     ) {
         let videoURL = store.videoURL(for: project)
-        let folderURL = store.selectedFolderURL
+        let folderURL = project.referencedPath == nil ? store.selectedFolderURL : videoURL.deletingLastPathComponent()
         let cacheDir = store.projectCacheDir(for: project)
         _vm = StateObject(
             wrappedValue: EditorViewModel(
@@ -153,7 +153,11 @@ private struct EditorContentView: View {
                             }
                         )
                     }
+                    #if os(macOS)
+                    .frame(height: (isLandscape ? 162 : 192) + TimelineFilmstrip.height)
+                    #else
                     .frame(height: isLandscape ? 162 : 192)
+                    #endif
                     .background(ClipFlowTheme.bgTrack)
                     .overlay(alignment: .top) {
                         Rectangle()

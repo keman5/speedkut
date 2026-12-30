@@ -130,6 +130,38 @@ struct ProjectListView: View {
     @Binding var showExportTasksSheet: Bool
 
     @State private var showFolderPicker = false
+    #if os(macOS)
+    @State private var dropTargeted = false
+
+    private func addVideos(_ urls: [URL]) {
+        Task {
+            await store.addVideoReferences(urls)
+            selectedFilter = .all
+        }
+    }
+
+    private var addVideosButton: some View {
+        Button {
+            let panel = NSOpenPanel()
+            panel.allowsMultipleSelection = true
+            panel.canChooseDirectories = false
+            panel.allowedContentTypes = ProjectStore.videoContentTypes
+            panel.prompt = L10n.t("list.add.videos")
+            panel.begin { result in
+                if result == .OK { addVideos(panel.urls) }
+            }
+        } label: {
+            Label(L10n.t("list.add.videos"), systemImage: "plus")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .frame(height: 32)
+                .background(ClipFlowTheme.iosBlue, in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+    }
+    #endif
     @AppStorage(PreferenceKey.filter.rawValue) private var selectedFilter: ProjectFilter = .all
     @State private var visitedFilters: Set<ProjectFilter> = []
     @State private var revealedRowID: UUID?
@@ -188,11 +220,11 @@ struct ProjectListView: View {
                         .padding(.horizontal)
                 }
 
-                if store.selectedFolderURL != nil && !store.projects.isEmpty {
+                if !store.projects.isEmpty {
                     filterBar
                 }
 
-                if store.selectedFolderURL == nil {
+                if store.selectedFolderURL == nil && store.projects.isEmpty {
                     noFolderEmptyState
                 } else if store.projects.isEmpty {
                     emptyFolderState
@@ -223,6 +255,23 @@ struct ProjectListView: View {
             }
         }
         .preferredColorScheme(.dark)
+        #if os(macOS)
+        .overlay {
+            if dropTargeted {
+                RoundedRectangle(cornerRadius: 16)
+                    .strokeBorder(ClipFlowTheme.iosBlue, lineWidth: 3)
+                    .background(ClipFlowTheme.iosBlue.opacity(0.1))
+                    .padding(8)
+                    .allowsHitTesting(false)
+            }
+        }
+        .dropDestination(for: URL.self) { urls, _ in
+            let files = urls.filter(\.isFileURL)
+            guard editingProject == nil, !files.isEmpty else { return false }
+            addVideos(files)
+            return true
+        } isTargeted: { dropTargeted = $0 }
+        #endif
         .fileImporter(
             isPresented: $showFolderPicker,
             allowedContentTypes: [.folder],
@@ -326,7 +375,10 @@ struct ProjectListView: View {
                 .focusEffectDisabled()
                 .accessibilityLabel(L10n.t("list.trash.title"))
 
-                if store.selectedFolderURL != nil {
+                #if os(macOS)
+                addVideosButton
+                #endif
+                if store.selectedFolderURL != nil || !store.projects.isEmpty {
                     Button {
                         Task { await store.refreshFolder() }
                     } label: {
@@ -433,6 +485,10 @@ struct ProjectListView: View {
                 .foregroundStyle(ClipFlowTheme.textMuted)
 
             VStack(spacing: 6) {
+                #if os(macOS)
+                Text(L10n.t("list.empty.title")).font(.headline).foregroundStyle(.white)
+                Text(L10n.t("list.add.hint")).font(.callout).foregroundStyle(ClipFlowTheme.textMuted)
+                #else
                 Text(L10n.t("list.empty.no_folder.title"))
                     .font(.system(size: 17, weight: .bold))
                     .foregroundStyle(.white)
@@ -440,8 +496,12 @@ struct ProjectListView: View {
                     .font(.system(size: 13))
                     .foregroundStyle(ClipFlowTheme.textMuted)
                     .multilineTextAlignment(.center)
+                #endif
             }
 
+            #if os(macOS)
+            addVideosButton
+            #endif
             Button {
                 showFolderPicker = true
             } label: {
@@ -619,24 +679,25 @@ struct ProjectListView: View {
                                 editingProject = project
                             }
                             .confirmationDialog(
-                                L10n.f("list.delete.confirm.title", project.title),
+                                L10n.f(project.referencedPath == nil ? "list.delete.confirm.title" : "list.unlink.title", project.title),
                                 isPresented: Binding(
                                     get: { selectedFilter == filter && deletingProject?.id == project.id },
                                     set: { if !$0 && deletingProject?.id == project.id { deletingProject = nil } }
                                 ),
                                 titleVisibility: .visible
                             ) {
-                                Button(L10n.t("common.delete"), role: .destructive) {
+                                Button(L10n.t(project.referencedPath == nil ? "common.delete" : "list.unlink"), role: .destructive) {
                                     deletingProject = nil
                                     withAnimation {
-                                        store.delete(project.id)
+                                        if project.referencedPath != nil { store.removeReference(project) }
+                                        else { store.delete(project.id) }
                                     }
                                 }
                                 Button(L10n.t("common.cancel"), role: .cancel) {
                                     deletingProject = nil
                                 }
                             } message: {
-                                Text(L10n.t("list.delete.confirm.message"))
+                                Text(L10n.t(project.referencedPath == nil ? "list.delete.confirm.message" : "list.unlink.message"))
                             }
                             .contextMenu {
                                 projectContextMenu(for: project, exists: exists)
@@ -759,7 +820,8 @@ struct ProjectListView: View {
         Button(role: .destructive) {
             deletingProject = project
         } label: {
-            Label(L10n.t("common.delete"), systemImage: "trash")
+            Label(L10n.t(project.referencedPath == nil ? "common.delete" : "list.unlink"),
+                  systemImage: project.referencedPath == nil ? "trash" : "minus.circle")
         }
     }
 

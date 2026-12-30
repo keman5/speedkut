@@ -1961,3 +1961,55 @@ extension ExportAndCacheTests {
         XCTAssertTrue(document.splitPoints.isEmpty)
     }
 }
+
+@MainActor
+extension ExportAndCacheTests {
+    func testBatchVideoReferencesPersistAndDeduplicate() async throws {
+        let fm = FileManager.default
+        let a = tempDir.appendingPathComponent("A", isDirectory: true)
+        let b = tempDir.appendingPathComponent("B", isDirectory: true)
+        for folder in [a, b] { try fm.createDirectory(at: folder, withIntermediateDirectories: true) }
+        let first = a.appendingPathComponent("same.mp4")
+        let second = b.appendingPathComponent("same.mp4")
+        try runFFmpeg(["-f", "lavfi", "-i", "testsrc2=size=96x54:duration=1", "-c:v", "libx264", first.path])
+        try fm.copyItem(at: first, to: second)
+        let link = tempDir.appendingPathComponent("link.mp4")
+        try fm.createSymbolicLink(at: link, withDestinationURL: first)
+        let hardLink = tempDir.appendingPathComponent("hard.mp4")
+        try fm.linkItem(at: second, to: hardLink)
+        let other = tempDir.appendingPathComponent("note.txt")
+        try Data("Hello".utf8).write(to: other)
+        let store = makeIsolatedStore()
+        await store.addVideoReferences([first, first, link, second, other, a])
+        XCTAssertNil(store.selectedFolderURL)
+        XCTAssertEqual(store.projects.count, 2)
+        let originals = Set([first, second].map { $0.resolvingSymlinksInPath().path })
+        XCTAssertEqual(Set(store.projects.map { store.videoURL(for: $0).path }), originals)
+        let item = try XCTUnwrap(store.projects.first)
+        store.rename(item.id, to: "Local title")
+        await store.addVideoReferences([hardLink, first, second])
+        XCTAssertEqual(store.projects.count, 2)
+        let reopened = makeIsolatedStore()
+        XCTAssertEqual(reopened.projects.first { $0.id == item.id }?.title, "Local title")
+        XCTAssertEqual(Set(reopened.projects.map { reopened.videoURL(for: $0).path }), originals)
+        reopened.removeReference(item)
+        XCTAssertEqual(makeIsolatedStore().projects.count, 1)
+        XCTAssertTrue(originals.allSatisfy { fm.fileExists(atPath: $0) })
+        XCTAssertTrue(reopened.trashedProjects.isEmpty)
+        let videos = fm.enumerator(atPath: store.rootDir.path)?.allObjects as? [String]
+        XCTAssertFalse(try XCTUnwrap(videos).contains { $0.hasSuffix(".mp4") })
+    }
+
+    func testBatchReferencesAndFolderShareOneList() async throws {
+        let (store, original, url) = try await reviewSource(video: 1, audio: 1)
+        let other = tempDir.appendingPathComponent(url.lastPathComponent)
+        try FileManager.default.copyItem(at: url, to: other)
+        await store.addVideoReferences([url, other])
+        await store.refreshFolder()
+        XCTAssertEqual(store.projects.count, 2)
+        XCTAssertEqual(store.projects.first { $0.referencedPath == nil }?.id, original.id)
+        let external = try XCTUnwrap(store.projects.first { $0.referencedPath != nil })
+        XCTAssertEqual(store.videoURL(for: external).path, other.resolvingSymlinksInPath().path)
+        XCTAssertEqual(store.originalForExport(sourceURL: store.videoURL(for: external), projectID: external.id)?.id, external.id)
+    }
+}

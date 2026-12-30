@@ -302,3 +302,8 @@
 "list.index.write_failed" = "编辑记录保存失败，请检查存储空间和文件权限。";
 "timeline.jump.start" = "跳到待删区域开始位置";
 "timeline.jump.end" = "跳到待删区域结束位置";
+"list.add.videos" = "添加视频";
+"list.add.hint" = "拖入视频或批量选择文件，仅引用原路径，不复制视频。";
+"list.unlink" = "从列表移除";
+"list.unlink.title" = "从列表移除「%@」？";
+"list.unlink.message" = "将移除项目和剪辑记录，原视频保留在原处。";

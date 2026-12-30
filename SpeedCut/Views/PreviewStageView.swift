@@ -49,6 +49,7 @@ struct PreviewStageView: View {
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)
+            .modifier(PreviewVolume(height: availH))
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -233,4 +234,118 @@ private struct AVPlayerLayerView: NSViewRepresentable {
         }
     }
 }
+#endif
+
+private struct PreviewVolume: ViewModifier {
+    let height: CGFloat
+    @State private var vertical: Bool?
+    @State private var previousY: CGFloat = 0
+    @State private var level: Float?
+    @State private var showLevel = false
+    @State private var hideTask: Task<Void, Never>?
+    #if os(iOS)
+    @StateObject private var control = SystemVolumeControl()
+    #endif
+
+    func body(content: Content) -> some View {
+        content
+            .contentShape(Rectangle())
+            #if os(iOS)
+            .background {
+                VolumeControl(view: control.view)
+                    .frame(width: 120, height: 32)
+                    .opacity(0.01).allowsHitTesting(false).accessibilityHidden(true)
+            }
+            #else
+            .background {
+                MacTrackScrollMonitor(onScroll: { _, dy, _ in adjust(Float(dy)) },
+                                      onScrollEnded: {}, volumeMode: true)
+            }
+            #endif
+            .simultaneousGesture(DragGesture(minimumDistance: 10)
+                .onChanged { value in
+                    let delta = value.translation
+                    if vertical == nil { vertical = abs(delta.height) > abs(delta.width) }
+                    guard vertical == true else { return }
+                    adjust(Float((previousY - delta.height) / max(160, height * 0.8)))
+                    previousY = delta.height
+                }
+                .onEnded { _ in
+                    previousY = 0
+                    vertical = nil
+                })
+            .overlay(alignment: .top) {
+                if showLevel {
+                    HStack(spacing: 8) {
+                        Image(systemName: (level ?? 0) > 0 ? "speaker.wave.2.fill" : "speaker.slash.fill")
+                        if let level {
+                            ProgressView(value: level).frame(width: 88).tint(.white)
+                            Text(level, format: .percent.precision(.fractionLength(0)))
+                        } else {
+                            Image(systemName: "lock.fill")
+                        }
+                    }
+                    .font(.system(size: 12, weight: .medium).monospacedDigit())
+                    .foregroundStyle(.white).padding(.horizontal, 14).padding(.vertical, 9)
+                    .background(.black.opacity(0.8), in: Capsule()).padding(.top, 32)
+                    .allowsHitTesting(false)
+                }
+            }
+            .onDisappear { hideTask?.cancel() }
+    }
+
+    private func adjust(_ delta: Float) {
+        guard delta != 0 else { return }
+        #if os(iOS)
+        if let slider = control.view.subviews.compactMap({ $0 as? UISlider }).first, slider.isEnabled {
+            slider.setValue(min(1, max(0, slider.value + delta)), animated: false)
+            slider.sendActions(for: .valueChanged)
+            level = slider.value
+        } else {
+            level = nil
+        }
+        #else
+        level = changeOutputVolume(delta)
+        #endif
+        showLevel = true
+        hideTask?.cancel()
+        hideTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1))
+            if !Task.isCancelled { showLevel = false }
+        }
+    }
+}
+
+#if os(iOS)
+import MediaPlayer
+
+@MainActor private final class SystemVolumeControl: ObservableObject {
+    let view = MPVolumeView()
+}
+
+private struct VolumeControl: UIViewRepresentable {
+    let view: MPVolumeView
+    func makeUIView(context: Context) -> MPVolumeView { view }
+    func updateUIView(_ uiView: MPVolumeView, context: Context) {}
+}
+#else
+import AudioToolbox
+import CoreAudio
+
+private func changeOutputVolume(_ delta: Float) -> Float? {
+    var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+        mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+    var device = AudioDeviceID(0)
+    var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+    guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &device) == noErr else { return nil }
+    address.mSelector = kAudioHardwareServiceDeviceProperty_VirtualMainVolume
+    address.mScope = kAudioDevicePropertyScopeOutput
+    var volume: Float = 0
+    size = UInt32(MemoryLayout<Float>.size)
+    guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &volume) == noErr else { return nil }
+    volume = min(1, max(0, volume + delta))
+    guard AudioObjectSetPropertyData(device, &address, 0, nil, size, &volume) == noErr else { return nil }
+    return volume
+}
+
 #endif

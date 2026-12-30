@@ -127,6 +127,8 @@ struct TimelineTrackView: View {
     @State private var cutFlashOpacity: Double = 0
     @State private var cutFlashScaleX: CGFloat = 1
     #if os(macOS)
+    @State private var reader = FilmstripReader()
+    @State private var frames: [Double: CGImage] = [:]
     @State private var isHoveringTrack = false
     @State private var isHoveringHandle = false
     #endif
@@ -141,6 +143,10 @@ struct TimelineTrackView: View {
                                         duration: total, time: curTime, fit: vm.fitsTimeline)
             let trackW = layout.width
             let offsetX = layout.offset
+            #if os(macOS)
+            let tiles = TimelineFilmstrip.tiles(clips: vm.clips, offset: offsetX, viewport: viewportW,
+                                                scale: max(1, trackW) / max(0.1, total))
+            #endif
             let contentTop: CGFloat = 18
             let contentBottom: CGFloat = 16
             let trackH = max(48, geo.size.height - contentTop - contentBottom)
@@ -149,6 +155,10 @@ struct TimelineTrackView: View {
                 // 单张视口尺寸 Canvas：仅渲染当前可见窗口内的刻度、胶片缩略图、波形、片段遮罩与拼接标记
                 // 统一使用零死区手势同时处理「极慢速 1:1 搓轨」与「轻点片段切换标删」，彻底消除多手势竞争与 6pt 启动死区
                 Canvas { ctx, size in
+                    #if os(macOS)
+                    TimelineFilmstrip.draw(tiles, frames: frames, in: &ctx, top: contentTop,
+                                           track: CGRect(x: offsetX, y: contentTop, width: trackW, height: trackH))
+                    #endif
                     drawTimeline(
                         ctx: &ctx,
                         viewportSize: size,
@@ -160,6 +170,18 @@ struct TimelineTrackView: View {
                     )
                 }
                 .frame(width: viewportW, height: geo.size.height)
+                #if os(macOS)
+                .task(id: tiles.map(\.time)) {
+                    let times = Set(tiles.map(\.time))
+                    frames = frames.filter { times.contains($0.key) }
+                    for tile in tiles where frames[tile.time] == nil {
+                        guard !Task.isCancelled else { return }
+                        let image = await reader.frame(url: vm.videoURL, time: tile.time)
+                        guard !Task.isCancelled else { return }
+                        if let image { frames[tile.time] = image }
+                    }
+                }
+                #endif
                 .background(ClipFlowTheme.bgTrack)
                 .contentShape(Rectangle())
                 #if os(iOS)
@@ -388,11 +410,15 @@ struct TimelineTrackView: View {
             }
         }
 
-        // 使用单次 value-copy clip 避免离屏 drawLayer 开销（纯音频波形占满整条轨道高度）
+        // 使用单次 value-copy clip 避免离屏 drawLayer 开销
         let trackRect = CGRect(x: offsetX, y: contentTop, width: safeTrackW, height: trackH)
         let trackPath = RoundedRectangle(cornerRadius: 9).path(in: trackRect)
+        #if os(macOS)
+        let waveY = contentTop + TimelineFilmstrip.height
+        #else
         let waveY = contentTop
-        let waveH = trackH
+        #endif
+        let waveH = trackH - (waveY - contentTop)
 
         do {
             var layerCtx = ctx
@@ -434,7 +460,7 @@ struct TimelineTrackView: View {
                 if !vm.waveform.isEmpty {
                     let envelope = TimelineWaveform.path(peaks: vm.waveform, binsPerSecond: binsPerSecond,
                                                           sourceStart: clip.srcStart, clipX: clipStartX,
-                                                          pointsPerSecond: pointsPerSecond, visible: visRect)
+                                                          pointsPerSecond: pointsPerSecond, visible: CGRect(x: visStart, y: waveY, width: visW, height: waveH))
                     layerCtx.fill(Path(envelope), with: .color(ClipFlowTheme.waveKeep))
                 } else if vm.isAnalyzingWave {
                     let first = preview.index(at: clip.srcStart + (visStart - clipStartX) / pointsPerSecond)
@@ -445,7 +471,7 @@ struct TimelineTrackView: View {
                         let x = clipStartX + (start - clip.srcStart) * pointsPerSecond
                         let left = max(x, visStart)
                         guard left < visEnd else { continue }
-                        let rect = CGRect(x: left, y: contentTop, width: visEnd - left, height: trackH)
+                        let rect = CGRect(x: left, y: waveY, width: visEnd - left, height: waveH)
                         let envelope = TimelineWaveform.path(peaks: peaks, binsPerSecond: binsPerSecond,
                                                               sourceStart: 0, clipX: x, pointsPerSecond: pointsPerSecond,
                                                               visible: rect, gain: preview.gain)
@@ -1133,12 +1159,14 @@ import AppKit
 /// 监听 macOS 鼠标滚轮与触控板双指滚动：
 /// - 普通滚动：沿时间轴丝滑搓轨（横滚优先，无横滚时纵滚映射为横向移动）
 /// - 按住 ⌥ / ⌘ 滚动：无级缩放时间轴
-private struct MacTrackScrollMonitor: NSViewRepresentable {
+struct MacTrackScrollMonitor: NSViewRepresentable {
     let onScroll: (_ deltaX: Double, _ deltaY: Double, _ isZoom: Bool) -> Void
     let onScrollEnded: () -> Void
+    var volumeMode = false
 
     func makeNSView(context: Context) -> ScrollMonitorView {
         let view = ScrollMonitorView()
+        view.volumeMode = volumeMode
         view.onScroll = onScroll
         view.onScrollEnded = onScrollEnded
         return view
@@ -1154,6 +1182,7 @@ private struct MacTrackScrollMonitor: NSViewRepresentable {
     }
 
     final class ScrollMonitorView: NSView {
+        var volumeMode = false
         var onScroll: ((_ deltaX: Double, _ deltaY: Double, _ isZoom: Bool) -> Void)?
         var onScrollEnded: (() -> Void)?
         private var monitor: Any?
@@ -1189,6 +1218,14 @@ private struct MacTrackScrollMonitor: NSViewRepresentable {
                     return event
                 }
 
+                if self.volumeMode {
+                    guard event.momentumPhase.isEmpty, abs(event.scrollingDeltaY) > abs(event.scrollingDeltaX)
+                    else { return event }
+                    let y = event.scrollingDeltaY
+                    let step = event.hasPreciseScrollingDeltas ? y / 420 : (y > 0 ? 0.05 : -0.05)
+                    self.onScroll?(0, event.isDirectionInvertedFromDevice ? -step : step, false)
+                    return nil
+                }
                 let isZoom = event.modifierFlags.contains(.option) || event.modifierFlags.contains(.command)
                 let scale: Double = event.hasPreciseScrollingDeltas ? 1.0 : 8.0
                 let dx = Double(event.scrollingDeltaX) * scale
@@ -1301,6 +1338,81 @@ private struct TrackTouchDownMonitor: UIViewRepresentable {
             super.touchesCancelled(touches, with: event)
             state = .cancelled
             onTouchUp()
+        }
+    }
+}
+#endif
+
+#if os(macOS)
+private actor FilmstripReader {
+    private var decoder: VideoDecoder?
+    private var source: URL?
+    private let cache = NSCache<NSNumber, CGImage>()
+
+    func frame(url: URL, time: Double) -> CGImage? {
+        guard !Task.isCancelled else { return nil }
+        if source != url {
+            source = url
+            cache.removeAllObjects()
+            cache.countLimit = 160
+            decoder = VideoDecoder(url, scrubOnly: true)
+        }
+        let key = NSNumber(value: time)
+        if let image = cache.object(forKey: key) { return image }
+        guard let image = decoder?.image(at: time, maxSize: 192) else { return nil }
+        cache.setObject(image, forKey: key)
+        return image
+    }
+}
+
+enum TimelineFilmstrip {
+    static let height: CGFloat = 52
+    struct Tile {
+        let time: Double
+        let rect: CGRect
+    }
+
+    static func tiles(clips: [ClipSegment], offset: CGFloat, viewport: CGFloat, scale: CGFloat) -> [Tile] {
+        guard scale.isFinite, scale > 0, offset.isFinite else { return [] }
+        let width: CGFloat = 88
+        var result = [Tile]()
+        var start = 0.0
+        for clip in clips {
+            let left = offset + start * scale
+            if left >= viewport { break }
+            start += clip.duration
+            let right = offset + start * scale
+            guard right > 0 else { continue }
+            // Anchor samples to the clip, independent of the playhead and viewport.
+            var local = max(0, floor(-left / width)) * width
+            while left + local < min(viewport, right) {
+                let span = min(width, clip.duration * scale - local)
+                guard span > 0 else { break }
+                let time = clip.srcStart + (local + span / 2) / scale
+                result.append(Tile(time: time, rect: CGRect(x: left + local, y: 0, width: span, height: height - 2)))
+                local += width
+            }
+        }
+        return result
+    }
+
+    static func draw(_ tiles: [Tile], frames: [Double: CGImage], in context: inout GraphicsContext,
+                     top: CGFloat, track: CGRect) {
+        var strip = context
+        strip.clip(to: RoundedRectangle(cornerRadius: 9).path(in: track))
+        for tile in tiles {
+            let rect = tile.rect.offsetBy(dx: 0, dy: top)
+            guard let image = frames[tile.time] else {
+                strip.fill(Path(rect), with: .color(.white.opacity(0.06)))
+                continue
+            }
+            let scale = max(rect.width / CGFloat(image.width), rect.height / CGFloat(image.height))
+            let w = CGFloat(image.width) * scale
+            let h = CGFloat(image.height) * scale
+            var cell = strip
+            cell.clip(to: Path(rect))
+            cell.draw(Image(decorative: image, scale: 1),
+                      in: CGRect(x: rect.midX - w / 2, y: rect.midY - h / 2, width: w, height: h))
         }
     }
 }

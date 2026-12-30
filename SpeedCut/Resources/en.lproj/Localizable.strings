@@ -302,3 +302,8 @@
 "list.index.write_failed" = "Could not save edits. Check storage and file permissions.";
 "timeline.jump.start" = "Jump to start of marked range";
 "timeline.jump.end" = "Jump to end of marked range";
+"list.add.videos" = "Add Videos";
+"list.add.hint" = "Drop videos here or select multiple files. Videos stay in their original locations.";
+"list.unlink" = "Remove from List";
+"list.unlink.title" = "Remove “%@” from the list?";
+"list.unlink.message" = "The project and its edits will be removed. The original video will stay in place.";
