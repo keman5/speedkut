@@ -11,7 +11,8 @@ enum PacketMovie {
         private(set) var format: CMFormatDescription
         private var configurations = [Data: CMFormatDescription]()
         var packet = SCMediaPacket()
-        var start: CMTime { CMTime(value: packet.start, timescale: packet.timescale) }
+        private let videoOffset: CMTime
+        var start: CMTime { CMTime(value: packet.start, timescale: packet.timescale) - videoOffset }
         var duration: CMTime { CMTime(value: packet.duration, timescale: packet.timescale) }
         var end: CMTime { start + duration }
         var eof = false
@@ -20,10 +21,16 @@ enum PacketMovie {
             let formats = try await track.load(.formatDescriptions)
             let audio = track.mediaType == .audio
             guard let first = formats.first, !audio || formats.count == 1 else { throw Failure.unsupported }
-            if !audio {
+            if audio {
+                videoOffset = .zero // AudioWriter applies the audio edits independently.
+            } else {
                 let segments = try await track.load(.segments)
-                guard segments.count == 1, segments[0].timeMapping.source == segments[0].timeMapping.target,
-                      segments[0].timeMapping.target.start == .zero else { throw Failure.unsupported }
+                guard segments.count == 1, let edit = segments.first?.timeMapping,
+                      edit.target.start == .zero, edit.source.start.isNumeric, edit.source.start >= .zero,
+                      edit.source.duration == edit.target.duration else { throw Failure.unsupported }
+                // smartParts uses presentation time. Shift raw DTS by the exact edit,
+                // including fractional frames that FFmpeg would round to a sample.
+                videoOffset = edit.source.start
                 // A previous mixed export switches between the source and
                 // encoded edges. Resolve the active sample entry by avcC,
                 // even when the corresponding GOP is skipped by this cut.

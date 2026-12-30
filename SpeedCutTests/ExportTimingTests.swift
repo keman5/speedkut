@@ -66,6 +66,64 @@ final class ExportTimingTests: XCTestCase {
         return result.split(separator: "\n").filter { !$0.hasPrefix("#") }.compactMap { $0.split(separator: ",").last }
     }
 
+    func testLongFractionalCutsCopyInteriorAcrossAdjacentSelections() async throws {
+        let source = try movie("long-cuts", [
+            "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30000/1001:duration=647",
+            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=647",
+            "-c:v", "libx264", "-preset", "ultrafast", "-g", "120", "-bf", "3", "-c:a", "aac"
+        ])
+        let clips = [clip(8.083333333333295, 132.47516636821567), clip(141.2085, 268.9296),
+                     clip(276.94627, 374.240515), clip(386.5905, 409.79695), clip(415.36362, 423.50357),
+                     clip(436.29, 619.90160075), clip(619.90160075, 646.63479)]
+        let asset = await AVURLAsset.editingAsset(for: source)
+        let track = try await videoTrack(asset)
+        let plan = await ExportTimeline.smartParts(source: source, track: track, clips: clips)
+        let parts = try XCTUnwrap(plan)
+        XCTAssertGreaterThan(parts.filter(\.copy).reduce(0.0) { $0 + $1.range.duration.seconds }, 530)
+        let output = try await MediaEngine.exportMixed(sourceURL: source, asset: asset, clips: clips,
+            outputDir: directory, sessionBox: ActiveExportSessionBox(), progressHandler: { _ in })
+        let file = try XCTUnwrap(output)
+        let timeline = try await ExportTimeline.native(asset: asset, clips: clips)
+        try await timeline.validate(file)
+        try await timeline.validatePictures(file, comparing: asset, clips: clips)
+    }
+
+    func testPacketMovieCopiesTrimmedVideoWithFractionalPreroll() async throws {
+        let base = try movie("uncut", [
+            "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=2997/100:duration=125",
+            "-f", "lavfi", "-i", "sine=sample_rate=44100:duration=125",
+            "-c:v", "libx264", "-preset", "ultrafast", "-bf", "0", "-g", "250",
+            "-sc_threshold", "0", "-video_track_timescale", "11988", "-c:a", "aac"
+        ])
+        let source = try movie("trimmed", ["-ss", "2.233", "-i", base.path, "-t", "120",
+                                            "-c", "copy", "-video_track_timescale", "11988"])
+        let asset = await AVURLAsset.editingAsset(for: source)
+        let track = try await videoTrack(asset)
+        let edits = try await track.load(.segments)
+        let offset = try XCTUnwrap(edits.first?.timeMapping.source.start)
+        XCTAssertEqual(offset.seconds, 2.233, accuracy: 0.001)
+        let clips = [clip(0, 51.41), clip(58.34, 104.75), clip(109.4, 120)]
+        let plan = await ExportTimeline.smartParts(source: source, track: track, clips: clips)
+        let parts = try XCTUnwrap(plan)
+        XCTAssertEqual(parts.first?.copy, false)
+        let work = directory.appendingPathComponent("edges")
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        let output = try await PacketMovie.write(source: source, asset: asset, video: track, parts: parts,
+            clips: clips, work: work, session: ActiveExportSessionBox(), progress: { _ in })
+        let timeline = try await ExportTimeline.native(asset: asset, clips: clips)
+        try await timeline.validate(output)
+        try await timeline.validatePictures(output, comparing: asset, clips: clips)
+
+        func payloads(_ file: URL) throws -> [Substring] {
+            let text = try run("ffprobe", ["-ignore_editlist", "1", "-select_streams", "v:0",
+                "-show_entries", "packet=data_hash", "-show_data_hash", "sha256", "-of", "csv=p=0", file.path])
+            return text.split(separator: "\n")
+        }
+        let original = Set(try payloads(source))
+        let copied = try payloads(output).filter { original.contains($0) }
+        XCTAssertGreaterThan(copied.count, 2000)
+    }
+
     func testPacketMovieRejectsReorderingBeforeEncodingEdges() async throws {
         // Repeat complete 100 s GOP sequences for long inputs without spending an hour encoding.
         for (bFrames, gop, repeats) in [(0, 24, 1), (2, 24, 6), (3, 120, 36), (6, 48, 1)] {

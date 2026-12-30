@@ -285,6 +285,7 @@
 "export.error.permission_denied" = "缺少原视频文件夹访问权限，请重新授权";
 "export.error.missing_chunk" = "部分导出分片已丢失或损坏，无法安全拼接";
 "export.error.validation_failed" = "导出成品校验未通过，未替换原视频";
+"export.error.verification_timeout" = "成品校验超时，已保留导出进度。点继续可重新校验。";
 "export.error.backup_failed" = "备份原视频失败，已中止替换以保护原文件";
 "export.tasks.action.relink" = "选择原目录";
 "export.error.legacy_source" = "旧任务缺少原片信息。选择原目录后将重新导出副本，保留原片。";

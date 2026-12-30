@@ -663,8 +663,8 @@ bool SCExtractWaveform(const char *path, double duration, int bins, float *outBi
                         NULL, NULL, shouldCancel, ctx);
 }
 
-// Read H.264 in presentation order. For AAC, PacketMovie projects the
-// original edit list onto the selected ranges and needs the raw media clock.
+// PacketMovie maps both tracks' edits itself. Applying video edits here
+// would return discarded preroll with negative DTS for a trimmed source.
 struct SCPacketReader {
     AVFormatContext *file;
     AVPacket *packet;
@@ -684,7 +684,7 @@ SCPacketReader *SCOpenPackets(const char *path, bool audio) {
     if (!r) return NULL;
     const AVInputFormat *mov = av_find_input_format("mov");
     AVDictionary *options = NULL;
-    if (!mov || (audio && av_dict_set(&options, "ignore_editlist", "1", 0) < 0) ||
+    if (!mov || av_dict_set(&options, "ignore_editlist", "1", 0) < 0 ||
         avformat_open_input(&r->file, path, mov, &options) < 0 || options ||
         !(r->packet = av_packet_alloc())) goto fail;
     r->index = -1;

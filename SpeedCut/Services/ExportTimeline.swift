@@ -122,7 +122,8 @@ struct ExportTimeline: Sendable {
         guard mapping.source.duration == mapping.target.duration else { return nil }
         let offset = mapping.source.start - mapping.target.start
         func inward(_ time: CMTime, direction: Int64) -> CMTime? {
-            if time == bounds.start || time == bounds.end { return time }
+            // A trimmed movie can begin or end inside a raw GOP.
+            if offset == .zero && (time == bounds.start || time == bounds.end) { return time }
             guard let cursor = track.makeSampleCursor(presentationTimeStamp: time + offset) else { return nil }
             for _ in 0..<600 {
                 let point = cursor.presentationTimeStamp - offset
@@ -169,6 +170,40 @@ struct ExportTimeline: Sendable {
         return parts
     }
 
+    struct VerificationTimeout: Error {}
+
+    // Only the read-only verifier may outlive a cancelled run. A task group would
+    // wait for AVFoundation to reply before releasing the serial export worker.
+    static func verifyOutput(session: ActiveExportSessionBox, timeout: Duration = .seconds(90),
+                             operation: @escaping @Sendable () async throws -> ExportSplitTiming?) async throws -> ExportSplitTiming? {
+        let (results, reply) = AsyncStream<Result<ExportSplitTiming?, Error>>.makeStream()
+        session.setCancelHandler { reply.yield(.failure(MediaEngineError.exportCancelled)) }
+        let reader = Task {
+            do {
+                try Task.checkCancellation()
+                let timing = try await operation()
+                reply.yield(.success(timing))
+            } catch {
+                reply.yield(.failure(error))
+            }
+        }
+        let timer = Task {
+            try await Task.sleep(for: timeout)
+            reply.yield(.failure(VerificationTimeout()))
+        }
+        defer {
+            session.setCancelHandler(nil)
+            reply.finish()
+            timer.cancel()
+            reader.cancel()
+        }
+        var iterator = results.makeAsyncIterator()
+        guard let result = await iterator.next(), !session.isCancelled else {
+            throw MediaEngineError.exportCancelled
+        }
+        return try result.get()
+    }
+
     // Check decoded pictures as well as container metadata. Before replacing a
     // source, compare low-resolution luminance at corresponding source/output times.
     func validatePictures(_ url: URL, comparing source: AVAsset?, decodedSource: URL? = nil,
@@ -181,6 +216,14 @@ struct ExportTimeline: Sendable {
             g.requestedTimeToleranceBefore = .zero
             g.requestedTimeToleranceAfter = .zero
             return g
+        }
+        func image(_ generator: AVAssetImageGenerator, at time: CMTime) async throws -> CGImage {
+            try Task.checkCancellation()
+            return try await withTaskCancellationHandler {
+                try await generator.image(at: time).image
+            } onCancel: {
+                generator.cancelAllCGImageGeneration()
+            }
         }
         let output = generator(AVURLAsset(url: url))
         let original = source.map(generator)
@@ -202,7 +245,7 @@ struct ExportTimeline: Sendable {
             if session?.isCancelled == true { throw MediaEngineError.exportCancelled }
             let seconds = positions[i * (positions.count - 1) / max(1, count - 1)]
             let time = CMTime(seconds: seconds, preferredTimescale: 60_000)
-            let picture = try await output.image(at: time).image
+            let picture = try await image(output, at: time)
             guard original != nil || decoder != nil else { continue }
             var offset = CMTime.zero
             for clip in clips {
@@ -210,7 +253,7 @@ struct ExportTimeline: Sendable {
                 if time < offset + range.duration {
                     let reference: CGImage
                     if let original {
-                        reference = try await original.image(at: range.start + (time - offset)).image
+                        reference = try await image(original, at: range.start + (time - offset))
                     } else if let decoder {
                         // Core Graphics and the decoder map HDR to SDR differently.
                         // The transfer check above protects HDR without comparing unlike images.

@@ -67,7 +67,7 @@ struct ExportJob: Identifiable, Codable, Equatable {
     var renderedFile: ExportFileStamp? = nil
     var preferCheckpoints: Bool? = nil
     var forceReencode: Bool? = nil
-    static let currentMixedRevision = 5
+    static let currentMixedRevision = 6
     var mixedExportRevision: Int? = nil
     var chunkModes: [Int: ExportEncodingMode]? = nil
     var checkpoints: [Int: ExportCheckpoint]? = nil
@@ -575,6 +575,7 @@ final class ExportManager: ObservableObject {
 
         if activeJobID == id {
             activeSessionBox?.cancel()
+            workerTask?.cancel()
             #if os(iOS)
             continuedTask.finish(for: activeRunToken, success: false)
             #endif
@@ -615,6 +616,7 @@ final class ExportManager: ObservableObject {
         userPausedJobIDs.remove(id)
         if activeJobID == id {
             activeSessionBox?.cancel()
+            workerTask?.cancel()
             #if os(iOS)
             continuedTask.finish(for: activeRunToken, success: false)
             #endif
@@ -740,6 +742,7 @@ final class ExportManager: ObservableObject {
             jobs[idx].updatedAt = now
             saveManifest()
             activeSessionBox?.cancel(forBackground: true)
+            workerTask?.cancel()
         }
         syncRuntimeState()
     }
@@ -1120,7 +1123,9 @@ final class ExportManager: ObservableObject {
               let plan = jobs.first(where: { $0.id == jobID }), plan.status == .running {
             let checkpoints = validCheckpoints(for: plan)
             let retryMixed = needsEdges && plan.shouldRetryMixedExport
-            let firstAttempt = plan.forceReencode != true && checkpoints.isEmpty && plan.preferCheckpoints != true
+            // Older builds set preferCheckpoints before the fast attempt even started.
+            // Only actual, verified chunks are a reason to skip a fresh fast attempt.
+            let firstAttempt = plan.forceReencode != true && checkpoints.isEmpty
             let rendered: URL
             let mode: ExportEncodingMode
             if let cached = renderedURL(for: plan) {
@@ -1132,12 +1137,8 @@ final class ExportManager: ObservableObject {
                                                          runToken: runToken, sessionBox: sessionBox) {
                 rendered = direct
                 mode = needsEdges ? .mixed : .passthrough
-            } else if needsEdges && plan.forceReencode != true && checkpoints.isEmpty {
-                guard isCurrentRun(jobID: jobID, runToken: runToken),
-                      jobs.first(where: { $0.id == jobID })?.status == .running,
-                      resetForEncoding(jobID, runToken: runToken) else { return }
-                continue
             } else {
+                // An unsupported mixed composition can still contain independently copyable chunks.
                 guard isCurrentRun(jobID: jobID, runToken: runToken),
                       jobs.first(where: { $0.id == jobID })?.status == .running,
                       let result = await renderCheckpoints(plan, sourceURL: sourceURL, sourceAsset: sourceAsset,
@@ -1159,18 +1160,29 @@ final class ExportManager: ObservableObject {
                 return
             }
 
+            let timing: ExportSplitTiming?
             do {
-                try await timeline.validate(rendered)
-                try await timeline.validatePictures(rendered,
-                    comparing: (plan.deleteOriginalAfterExport || mode == .mixed) && supportsEditing ? sourceAsset : nil,
-                    decodedSource: plan.deleteOriginalAfterExport && needsDecoder ? sourceURL : nil,
-                    clips: keptClips, session: sessionBox)
+                timing = try await ExportTimeline.verifyOutput(session: sessionBox) {
+                    try await timeline.validate(rendered)
+                    try Task.checkCancellation()
+                    try await timeline.validatePictures(rendered,
+                        comparing: supportsEditing ? sourceAsset : nil,
+                        decodedSource: plan.deleteOriginalAfterExport && needsDecoder ? sourceURL : nil,
+                        clips: keptClips, session: sessionBox)
+                    try Task.checkCancellation()
+                    return plan.isToFolder ? await ExportSplitTiming.read(rendered) : nil
+                }
+            } catch is ExportTimeline.VerificationTimeout {
+                // A stalled reader says nothing about the validity of the rendered file.
+                markFailed(jobID: jobID, runToken: runToken, message: L10n.t("export.error.verification_timeout"))
+                return
             } catch {
                 if handleInterruptionOrPause(jobID: jobID, runToken: runToken, error: error) { return }
                 // A rejected render must never be served again, even after a restart.
                 try? fileManager.removeItem(at: rendered)
                 let rejectedRetry = retryMixed && mode == .mixed
-                guard resetForEncoding(jobID, runToken: runToken, keepCheckpoints: rejectedRetry) else { return }
+                let keepChunks = rejectedRetry || mode == .reencode
+                guard resetForEncoding(jobID, runToken: runToken, keepCheckpoints: keepChunks) else { return }
                 if rejectedRetry || (plan.forceReencode != true && mode != .reencode) { continue }
                 markFailed(jobID: jobID, runToken: runToken, message: error.localizedDescription)
                 return
@@ -1183,7 +1195,6 @@ final class ExportManager: ObservableObject {
                 job.updatedAt = Date()
             }
             saveManifest()
-            let timing = plan.isToFolder ? await ExportSplitTiming.read(rendered) : nil
             await deliver(plan, sourceURL: sourceURL, rendered: rendered, mode: mode,
                           clips: keptClips, timing: timing, runToken: runToken)
             didCompleteSuccessfully = jobs.first(where: { $0.id == jobID })?.status == .completed
@@ -1195,6 +1206,7 @@ final class ExportManager: ObservableObject {
         guard isCurrentRun(jobID: id, runToken: runToken) else { return false }
         updateJob(id, runToken: runToken) { job in
             job.forceReencode = true
+            job.preferCheckpoints = true
             job.mixedExportRevision = ExportJob.currentMixedRevision
             job.renderedFile = nil
             if !keepCheckpoints {
@@ -1226,14 +1238,18 @@ final class ExportManager: ObservableObject {
         updateJob(jobID, runToken: runToken) { job in
             job.stageDetail = directStage
             job.encodingMode = .pending
-            if mixedAsset != nil { job.mixedExportRevision = ExportJob.currentMixedRevision }
-            // An interrupted long direct export has no partial file. Retry in resumable chunks.
-            job.preferCheckpoints = snapshot.chunks.count > 1
         }
         saveManifest()
         #if os(iOS)
         continuedTask.update(for: runToken, title: snapshot.title, subtitle: directStage, progress: snapshot.progress)
         #endif
+        // Pausing during the attempt must not consume a legacy job's one retry.
+        defer {
+            if mixed, isCurrentRun(jobID: jobID, runToken: runToken),
+               jobs.first(where: { $0.id == jobID })?.status == .running {
+                updateJob(jobID, runToken: runToken) { $0.mixedExportRevision = ExportJob.currentMixedRevision }
+            }
+        }
         do {
             let progress: @Sendable (Double) -> Void = { [weak self] prog in
                 Task { @MainActor [weak self] in

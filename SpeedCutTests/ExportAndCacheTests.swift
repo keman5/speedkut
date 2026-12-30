@@ -1,4 +1,5 @@
 import AVFoundation
+import Combine
 import XCTest
 @testable import SpeedCutMac
 
@@ -934,6 +935,62 @@ extension ExportAndCacheTests {
         try await timeline.validatePictures(output, comparing: asset, clips: clips)
     }
 
+    func testStalledVerificationReleasesWorkerBeforeLateCallback() async throws {
+        for cancel in [true, false] {
+            let session = ActiveExportSessionBox()
+            let (requests, started) = AsyncStream<CheckedContinuation<Void, Never>>.makeStream()
+            let verification = Task {
+                try await ExportTimeline.verifyOutput(session: session, timeout: cancel ? .seconds(2) : .milliseconds(50)) {
+                    await withCheckedContinuation { reply in
+                        started.yield(reply)
+                    }
+                    return nil
+                }
+            }
+            var iterator = requests.makeAsyncIterator()
+            let pending = await iterator.next()
+            defer { pending?.resume() }
+            if cancel { session.cancel(forBackground: true) }
+            do {
+                _ = try await verification.value
+                XCTFail("An unanswered verification cannot authorize delivery")
+            } catch MediaEngineError.exportCancelled {
+                XCTAssertTrue(cancel)
+            } catch is ExportTimeline.VerificationTimeout {
+                XCTAssertFalse(cancel)
+            }
+        }
+    }
+
+    func testPauseResumeWhileVerifyingDrainsBothJobs() async throws {
+        let (manager, project, source, waiting) = try await makeQueueFixture()
+        let next = await manager.enqueue(project: project, sourceURL: source, keptClips: project.clips,
+            destination: .originalFolder(tempDir), deleteOriginalAfterExport: false)
+        let active = try XCTUnwrap(next)
+        var pausedStamp: ExportFileStamp?
+        let observer = manager.$jobs.first { jobs in
+            jobs.contains { $0.id == active.id && $0.status == .running && $0.progress == 0.96 && $0.renderedFile != nil }
+        }.sink { _ in
+            Task { @MainActor in
+                manager.pauseJob(active.id)
+                let paused = manager.jobs.first { $0.id == active.id }
+                XCTAssertEqual(paused?.status, .paused)
+                pausedStamp = paused?.renderedFile
+                manager.resumeJob(active.id)
+                manager.resumeJob(waiting.id)
+            }
+        }
+        defer { observer.cancel() }
+        for _ in 0..<500 {
+            if manager.jobs.allSatisfy({ $0.status == .completed }) { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertNotNil(pausedStamp)
+        XCTAssertEqual(manager.jobs.map(\.status), [.completed, .completed])
+        XCTAssertEqual(manager.jobs.first?.renderedFile, pausedStamp)
+        XCTAssertEqual(manager.jobs.map(\.encodingMode), [.passthrough, .passthrough])
+    }
+
     func testImmediatePauseAndResumeKeepsNewRequestAndRunsDirectly() async throws {
         let (manager, _, source, job) = try await makeQueueFixture()
         let before = try Data(contentsOf: source)
@@ -1494,6 +1551,35 @@ extension ExportAndCacheTests {
         try await timeline.validate(output)
         try await timeline.validatePictures(output, comparing: asset, clips: clips)
         try runFFmpeg(["-xerror", "-i", output.path, "-f", "null", "-"])
+    }
+
+    func testShortMixedFallbackCopiesIndependentlyAlignedChunk() async throws {
+        let (manager, project, source, _) = try await makeQueueFixture()
+        let clips = [reviewClip(0, 1), reviewClip(2.25, 3.75)]
+        let queued = await manager.enqueue(project: project, sourceURL: source, keptClips: clips,
+            destination: .originalFolder(tempDir), deleteOriginalAfterExport: false)
+        let result = try await waitForExport(manager)
+        XCTAssertEqual(result.id, queued?.id)
+        XCTAssertEqual(result.status, .completed, result.errorMessage ?? "")
+        XCTAssertEqual(result.chunkModes, [0: .passthrough, 1: .reencode])
+    }
+
+    func testInterruptedFastExportResumesWithoutEncodingWholeMovie() async throws {
+        let (store, project, url) = try await reviewSource(video: 30, audio: 30)
+        let clips = [reviewClip(0.37, 12.5), reviewClip(15.25, 29.74)]
+        let (first, initial) = try await reviewEnqueue(store, project, url, clips: clips, replace: false)
+        first.pauseJob(initial.id)
+        var job = initial
+        job.status = .queued
+        job.preferCheckpoints = true
+        job.mixedExportRevision = 4
+        let manager = try reopenQueue(with: job)
+        manager.attachStore(store)
+        let result = try await waitForExport(manager)
+        XCTAssertEqual(result.status, .completed, result.errorMessage ?? "")
+        XCTAssertEqual(result.encodingMode, .mixed)
+        XCTAssertNil(result.chunkModes)
+        XCTAssertNotEqual(result.forceReencode, true)
     }
 
     func testSmartRenderCopiesInteriorAndPreservesCuts() async throws {

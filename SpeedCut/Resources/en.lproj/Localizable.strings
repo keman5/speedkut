@@ -285,6 +285,7 @@
 "export.error.permission_denied" = "Access to the source folder was denied. Please re-authorize.";
 "export.error.missing_chunk" = "One or more exported chunks are missing or corrupted.";
 "export.error.validation_failed" = "Output verification failed. Original file was not replaced.";
+"export.error.verification_timeout" = "Verification timed out. Your progress is saved. Tap Resume to verify again.";
 "export.error.backup_failed" = "Failed to back up the original video. Replacement aborted.";
 "export.tasks.action.relink" = "Locate Folder";
 "export.error.legacy_source" = "This older task cannot verify the source. Choose its folder to restart as a copy and keep the original.";
