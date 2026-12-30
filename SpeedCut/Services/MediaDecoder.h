@@ -48,6 +48,8 @@ SCDecoder *SCOpen(const char *path, bool audio, SCMediaInfo *info);
 void SCClose(SCDecoder *decoder);
 double SCVideoFrameTime(const SCDecoder *decoder);
 // Edge times in seconds relative to the first video PTS, before applying movie edits.
+// One result per requested edge. Unreadable and non-sync samples stay zero.
+void SCVideoSyncMask(const char *path, const double *edges, int count, uint8_t *results);
 bool SCVideoCutsAreSync(const char *path, const double *edges, int count);
 double SCNextVideoKeyframe(const SCDecoder *decoder, double seconds);
 void SCConfigureScrubDecoder(SCDecoder *decoder);
@@ -77,6 +79,9 @@ typedef struct {
     size_t configurationSize;
 } SCMediaPacket;
 SCPacketReader *SCOpenPackets(const char *path, bool audio);
+// Exact media-time sync index for zero-origin, non-reordered AVC only.
+int SCVideoIndexScale(const SCPacketReader *reader);
+int64_t SCVideoIndexSync(const SCPacketReader *reader, int64_t tick, bool backwards);
 void SCFreePackets(SCPacketReader *reader);
 // Returns 1 for a packet, 0 at EOF, -1 on failure or unsupported timing.
 int SCReadPacket(SCPacketReader *reader, SCMediaPacket *packet);

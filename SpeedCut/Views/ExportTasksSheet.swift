@@ -376,6 +376,11 @@ struct ExportTasksSheet: View {
                     actionButtons(for: job)
                 }
             }
+            if let reason = job.mixedFallback {
+                Text(fallbackMessage(reason))
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(ClipFlowTheme.textSecondary)
+            }
         }
         .padding(12)
         .background(ClipFlowTheme.bgCard)
@@ -384,6 +389,17 @@ struct ExportTasksSheet: View {
                 .stroke(job.status == .running ? ClipFlowTheme.iosBlue.opacity(0.45) : ClipFlowTheme.borderSubtle, lineWidth: 1)
         )
         .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func fallbackMessage(_ reason: String) -> String {
+        switch reason {
+        case "plan": return L10n.t("export.fallback.plan")
+        case "formats": return L10n.t("export.fallback.formats")
+        case "edge": return L10n.t("export.fallback.edge")
+        case "composition": return L10n.t("export.fallback.composition")
+        case "verification": return L10n.t("export.fallback.verification")
+        default: return L10n.f("export.fallback.system", reason)
+        }
     }
 
     private func elapsedBadge(for job: ExportJob, at date: Date) -> some View {

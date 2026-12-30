@@ -67,7 +67,8 @@ struct ExportJob: Identifiable, Codable, Equatable {
     var renderedFile: ExportFileStamp? = nil
     var preferCheckpoints: Bool? = nil
     var forceReencode: Bool? = nil
-    static let currentMixedRevision = 6
+    static let currentMixedRevision = 9
+    var mixedFallback: String? = nil
     var mixedExportRevision: Int? = nil
     var chunkModes: [Int: ExportEncodingMode]? = nil
     var checkpoints: [Int: ExportCheckpoint]? = nil
@@ -175,7 +176,8 @@ struct ExportJob: Identifiable, Codable, Equatable {
     // A pre-fix mixed export may already be encoding the entire movie. Give
     // the corrected edge path one attempt without losing its usable chunks.
     var shouldRetryMixedExport: Bool {
-        forceReencode == true && preferCheckpoints == true && (mixedExportRevision ?? 0) < Self.currentMixedRevision &&
+        ((forceReencode == true && preferCheckpoints == true) || mixedFallback == "plan") &&
+        (mixedExportRevision ?? 0) < Self.currentMixedRevision &&
         deliveryState == .pending && renderedFile == nil && completedChunkIndices.count < chunks.count
     }
 }
@@ -208,9 +210,9 @@ final class ExportManager: ObservableObject {
     @Published private(set) var manifestLocked = false
 
     #if SPEEDCUT_REVIEW
-    var verificationTimeout: Duration = .seconds(90)
+    var verificationTimeout = ExportTimeline.verificationIdleLimit
     #else
-    private let verificationTimeout: Duration = .seconds(90)
+    private let verificationTimeout = ExportTimeline.verificationIdleLimit
     #endif
     private var workerTask: Task<Void, Never>?
     private var activeJobID: UUID?
@@ -580,6 +582,7 @@ final class ExportManager: ObservableObject {
             jobs[idx].preferCheckpoints = nil
             jobs[idx].forceReencode = nil
             jobs[idx].mixedExportRevision = nil
+            jobs[idx].mixedFallback = nil
             jobs[idx].encodingMode = .pending
             jobs[idx].usedPassthrough = nil
             jobs[idx].renderedFile = nil
@@ -1214,13 +1217,14 @@ final class ExportManager: ObservableObject {
 
             let timing: ExportSplitTiming?
             do {
-                timing = try await ExportTimeline.verifyOutput(session: sessionBox, timeout: verificationTimeout) {
+                timing = try await ExportTimeline.verifyOutput(session: sessionBox, timeout: verificationTimeout) { didCheck in
                     try await timeline.validate(rendered)
+                    didCheck()
                     try Task.checkCancellation()
                     try await timeline.validatePictures(rendered,
                         comparing: supportsEditing ? sourceAsset : nil,
                         decodedSource: plan.deleteOriginalAfterExport && needsDecoder ? sourceURL : nil,
-                        clips: keptClips, session: sessionBox)
+                        clips: keptClips, session: sessionBox, didCheck: didCheck)
                     try Task.checkCancellation()
                     return plan.isToFolder ? await ExportSplitTiming.read(rendered) : nil
                 }
@@ -1253,6 +1257,9 @@ final class ExportManager: ObservableObject {
                     markFailed(jobID: jobID, runToken: runToken, message: timeoutMessage)
                     return
                 }
+                if mode == .mixed {
+                    updateJob(jobID, runToken: runToken) { $0.mixedFallback = "verification" }
+                }
                 let rejectedRetry = retryMixed && mode == .mixed
                 let keepChunks = !shared && (rejectedRetry || mode == .reencode)
                 guard resetForEncoding(jobID, runToken: runToken, keepCheckpoints: keepChunks) else { return }
@@ -1265,6 +1272,7 @@ final class ExportManager: ObservableObject {
                 job.deliveryState = .verified
                 if mode == .mixed { job.forceReencode = nil }
                 job.progress = 0.97
+                job.stageDetail = L10n.t("export.stage.delivering")
                 job.updatedAt = Date()
             }
             saveManifest()
@@ -1310,12 +1318,10 @@ final class ExportManager: ObservableObject {
         let muxStage = L10n.t("export.stage.mux")
         updateJob(jobID, runToken: runToken) { job in
             job.stageDetail = directStage
+            job.mixedFallback = nil
             job.encodingMode = .pending
         }
         saveManifest()
-        #if os(iOS)
-        continuedTask.update(for: runToken, title: snapshot.title, subtitle: directStage, progress: snapshot.progress)
-        #endif
         // Pausing during the attempt must not consume a legacy job's one retry.
         defer {
             if mixed, isCurrentRun(jobID: jobID, runToken: runToken),
@@ -1335,19 +1341,25 @@ final class ExportManager: ObservableObject {
                         job.stageDetail = stage
                         job.progress = mapped
                     }
-                    #if os(iOS)
-                    self.continuedTask.update(for: runToken, title: snapshot.title, subtitle: stage, progress: mapped)
-                    #endif
                 }
             }
             if let mixedAsset {
-                return try await MediaEngine.exportMixed(sourceURL: sourceURL, asset: mixedAsset, clips: keptClips,
+                let output = try await MediaEngine.exportMixed(sourceURL: sourceURL, asset: mixedAsset, clips: keptClips,
                     outputDir: jobDir, sessionBox: sessionBox, progressHandler: progress)
+                if output == nil {
+                    updateJob(jobID, runToken: runToken) { $0.mixedFallback = "composition" }
+                }
+                return output
             }
             return try await MediaEngine.exportDirectPassthrough(sourceURL: sourceURL, keptClips: keptClips,
                 outputDir: jobDir, sessionBox: sessionBox, progressHandler: progress)
         } catch {
             if handleInterruptionOrPause(jobID: jobID, runToken: runToken, error: error) { return nil }
+            if mixed {
+                let reason = (error as? MediaEngine.MixedFailure)?.rawValue
+                    ?? "\((error as NSError).domain) \((error as NSError).code)"
+                updateJob(jobID, runToken: runToken) { $0.mixedFallback = reason }
+            }
         }
         return nil
     }
@@ -1456,9 +1468,6 @@ final class ExportManager: ObservableObject {
                             guard job.status == .running, mapped >= job.progress else { return }
                             job.progress = mapped
                         }
-                        #if os(iOS)
-                        self.continuedTask.update(for: runToken, title: snapshot.title, subtitle: stageText, progress: mapped)
-                        #endif
                     }
                 }
 
@@ -1526,13 +1535,11 @@ final class ExportManager: ObservableObject {
                         let mapped = progress.map(chunkWeight + (0.96 - chunkWeight) * min(1.0, max(0.0, stitchProg)))
                         let stageText = L10n.f("export.stage.stitch", batchIdx, totalBatches)
                         self.updateJob(jobID, runToken: runToken) { job in
-                            guard job.status == .running, mapped >= job.progress else { return }
+                            guard job.status == .running, job.encodingMode == .pending,
+                                  mapped >= job.progress else { return }
                             job.progress = mapped
                             job.stageDetail = stageText
                         }
-                        #if os(iOS)
-                        self.continuedTask.update(for: runToken, title: snapshot.title, subtitle: stageText, progress: mapped)
-                        #endif
                     }
                 },
                 progressHandler: { _ in }
@@ -1794,6 +1801,13 @@ final class ExportManager: ObservableObject {
         }
         guard let idx = jobs.firstIndex(where: { $0.id == id }) else { return }
         mutate(&jobs[idx])
+        #if os(iOS)
+        // Publish the accepted job state, including verification and delivery.
+        // A stale renderer callback must not restore its own stage on iOS.
+        if let runToken, jobs[idx].status == .running, let stage = jobs[idx].stageDetail {
+            continuedTask.update(for: runToken, title: jobs[idx].title, subtitle: stage, progress: jobs[idx].progress)
+        }
+        #endif
     }
 
     // MARK: - 磁盘持久化与进度计算

@@ -538,6 +538,12 @@ final class ProjectStore: ObservableObject {
         fileURLs.append(contentsOf: pendingReferences)
         let total = fileURLs.count
         let localFolder = folderURL.map(isInsideProjectDirectory) ?? false
+        // An external provider's container path can change without moving the
+        // underlying files. Index possible moves once, never by basename alone.
+        let priorFiles = Dictionary(grouping: savedProjectsByFile.values.filter {
+            $0.folderKey != nil && $0.folderKey != selectedKey && $0.referencedPath == nil &&
+            !$0.isDeleted && $0.sourceFingerprint != nil && $0.sourceSample != nil
+        }, by: \.videoFileName)
         var seen = Set<ProjectKey>()
         var files = Set<AnyHashable>()
 
@@ -558,6 +564,28 @@ final class ProjectStore: ObservableObject {
             let fingerprint = ExportSourceIdentity.fingerprint(for: fileURL)
             let legacyKey = ProjectKey(nil, fileName)
             var match = savedProjectsByFile[key]
+            if inFolder, match == nil, let fingerprint, let size = metadata?.fileSize,
+               let candidates = priorFiles[fileName] {
+                let sameFile = candidates.filter { $0.sourceFingerprint == fingerprint && $0.fileSize == size }
+                // A copy, hard link or ambiguous history must keep independent edits.
+                if sameFile.count == 1, let prior = sameFile.first, prior.duration > 0,
+                   let info = try? fileURL.resourceValues(forKeys: [.isSymbolicLinkKey, .linkCountKey]),
+                   info.isSymbolicLink == false, info.linkCount == 1 {
+                    scanMessage = L10n.f("list.scanning.progress", idx + 1, total)
+                    let sample = await ExportSourceIdentity.editSample(for: fileURL, fingerprint: fingerprint)
+                    guard scanGeneration == generation, selectedFolderURL == folderURL else { return }
+                    // Don't create a blank destination record on a transient read failure.
+                    guard let sample else { continue }
+                    let priorKey = ProjectKey(prior)
+                    if sample == prior.sourceSample, var current = savedProjectsByFile[priorKey],
+                       current.id == prior.id, current.sourceFingerprint == fingerprint,
+                       current.sourceSample == sample {
+                        current.folderKey = folder
+                        match = current
+                        adopted.append(priorKey)
+                    }
+                }
+            }
             if match == nil, var legacy = savedProjectsByFile[legacyKey] {
                 // Never reset a legacy record just because another folder has a namesake.
                 let sameSize = legacy.fileSize == nil || legacy.fileSize == metadata?.fileSize

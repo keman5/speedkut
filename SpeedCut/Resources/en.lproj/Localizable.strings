@@ -276,6 +276,12 @@
 "export.mode.mixed" = "Mixed";
 "export.tasks.elapsed" = "%@";
 "export.status.needs_reauth" = "Needs Re-link";
+"export.fallback.plan" = "No safe keyframe ranges. Using chunked export.";
+"export.fallback.formats" = "Incompatible video formats. Using chunked export.";
+"export.fallback.edge" = "Cut frames do not match the source. Using chunked export.";
+"export.fallback.composition" = "Mixed assembly failed. Using chunked export.";
+"export.fallback.verification" = "Mixed output failed verification. Re-encoding.";
+"export.fallback.system" = "Mixed export failed (%@). Using chunked export.";
 "export.stage.edges" = "Processing cut points…";
 "export.stage.mux" = "Packaging video and audio…";
 "export.stage.direct_passthrough" = "Lossless export…";

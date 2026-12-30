@@ -276,6 +276,12 @@
 "export.mode.mixed" = "混合编码";
 "export.tasks.elapsed" = "耗时 %@";
 "export.status.needs_reauth" = "需重新关联";
+"export.fallback.plan" = "未找到可安全复制的关键帧区间，已改用分片导出";
+"export.fallback.formats" = "视频参数不兼容，已改用分片导出";
+"export.fallback.edge" = "切点片段与原视频不匹配，已改用分片导出";
+"export.fallback.composition" = "混合拼接失败，已改用分片导出";
+"export.fallback.verification" = "混合成品未通过校验，已改用重新编码";
+"export.fallback.system" = "混合导出失败（%@），已改用分片导出";
 "export.stage.edges" = "正在处理切点…";
 "export.stage.mux" = "正在封装音视频…";
 "export.stage.direct_passthrough" = "无损直出中…";

@@ -196,7 +196,7 @@ double SCVideoFrameTime(const SCDecoder *d) {
 
 // Inspect compressed packet PTS, not the keyframe index (which can be DTS
 // for reordered H.264/HEVC). No pictures need decoding for this check.
-bool SCVideoCutsAreSync(const char *path, const double *edges, int count) {
+static bool checkVideoCuts(const char *path, const double *edges, int count, uint8_t *results) {
     if (!path || !edges || count < 1) return false;
     AVFormatContext *file = NULL;
     AVPacket *packet = av_packet_alloc();
@@ -211,11 +211,12 @@ bool SCVideoCutsAreSync(const char *path, const double *edges, int count) {
     const AVStream *stream = file->streams[video];
     double tick = av_q2d(stream->time_base);
     if (!isfinite(tick) || tick <= 0 || stream->start_time == AV_NOPTS_VALUE) goto done;
+    ok = true;
     for (int i = 0; i < count; ++i) {
         double target = edges[i] / tick;
-        if (!isfinite(target) || target < 0 || target >= (double)INT64_MAX) goto done;
+        if (!isfinite(target) || target < 0 || target >= (double)INT64_MAX) goto rejected;
         int64_t offset = llround(target);
-        if (fabs(target - offset) > 0.0001 || stream->start_time > INT64_MAX - offset) goto done;
+        if (fabs(target - offset) > 0.0001 || stream->start_time > INT64_MAX - offset) goto rejected;
         int64_t pts = stream->start_time + offset;
         // MPEG-TS seeks by DTS and may otherwise skip a reordered sync picture.
         int64_t seek = pts;
@@ -223,7 +224,7 @@ bool SCVideoCutsAreSync(const char *path, const double *edges, int count) {
             int64_t lead = av_rescale_q(1, (AVRational){1, 1}, stream->time_base);
             seek -= FFMIN(offset, lead);
         }
-        if (av_seek_frame(file, video, seek, AVSEEK_FLAG_BACKWARD) < 0) goto done;
+        if (av_seek_frame(file, video, seek, AVSEEK_FLAG_BACKWARD) < 0) goto rejected;
         bool found = false;
         // A backward seek may land in the preceding GOP. DTS is monotonic, PTS is not.
         int remaining = 600;
@@ -239,14 +240,29 @@ bool SCVideoCutsAreSync(const char *path, const double *edges, int count) {
             }
             av_packet_unref(packet);
         }
-        if (!found) goto done;
+        if (found) {
+            if (results) results[i] = 1;
+            continue;
+        }
+    rejected:
+        ok = false;
+        if (!results) break;
     }
-    ok = true;
 done:
     av_dict_free(&options);
     av_packet_free(&packet);
     avformat_close_input(&file);
     return ok;
+}
+
+bool SCVideoCutsAreSync(const char *path, const double *edges, int count) {
+    return checkVideoCuts(path, edges, count, NULL);
+}
+
+void SCVideoSyncMask(const char *path, const double *edges, int count, uint8_t *results) {
+    if (!results || count < 1) return;
+    memset(results, 0, (size_t)count);
+    checkVideoCuts(path, edges, count, results);
 }
 
 double SCNextVideoKeyframe(const SCDecoder *d, double seconds) {
@@ -745,6 +761,25 @@ fail:
     av_dict_free(&options);
     SCFreePackets(r);
     return NULL;
+}
+
+int SCVideoIndexScale(const SCPacketReader *r) {
+    if (!r) return 0;
+    AVStream *s = r->file->streams[r->index];
+    const AVIndexEntry *first = avformat_index_get_entry(s, 0);
+    if (s->codecpar->codec_id != AV_CODEC_ID_H264 || s->codecpar->video_delay ||
+        s->start_time != 0 || !first || first->timestamp != 0 ||
+        !(first->flags & AVINDEX_KEYFRAME)) return 0;
+    return s->time_base.den;
+}
+
+int64_t SCVideoIndexSync(const SCPacketReader *r, int64_t tick, bool backwards) {
+    if (!SCVideoIndexScale(r) || tick < 0) return -1;
+    AVStream *s = r->file->streams[r->index];
+    const AVIndexEntry *entry = avformat_index_get_entry_from_timestamp(
+        s, tick, backwards ? AVSEEK_FLAG_BACKWARD : 0);
+    return entry && (entry->flags & AVINDEX_KEYFRAME) && !(entry->flags & AVINDEX_DISCARD_FRAME)
+        ? entry->timestamp : -1;
 }
 
 int SCReadPacket(SCPacketReader *r, SCMediaPacket *out) {

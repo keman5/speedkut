@@ -1334,13 +1334,15 @@ actor MediaEngine {
                                           preferMovie: false, progressHandler: progressHandler)
     }
 
+    enum MixedFailure: String, Error { case plan, formats, edge }
+
     /// Only render the partial GOPs. Keep the original audio continuous across internal joins.
     nonisolated static func exportMixed(sourceURL: URL, asset: AVURLAsset, clips: [ClipSegment],
                                         outputDir: URL, sessionBox: ActiveExportSessionBox,
                                         progressHandler: @escaping @Sendable (Double) -> Void) async throws -> URL? {
         guard let track = try await asset.loadTracks(withMediaType: .video).first,
               let parts = await ExportTimeline.smartParts(source: sourceURL, track: track, clips: clips)
-        else { return nil }
+        else { throw MixedFailure.plan }
         let composition = AVMutableComposition()
         guard let video = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)
         else { return nil }
@@ -1348,22 +1350,38 @@ actor MediaEngine {
         let size = try await track.load(.naturalSize)
         let formats = try await track.load(.formatDescriptions)
         let codec = formats.first?.mediaSubType
+        let multiEdit = try await track.load(.segments).count > 1
         let work = outputDir.appendingPathComponent("edges-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: work) }
         if codec == .h264, formats.count > 1 || clips.reduce(0.0, { $0 + $1.duration }) > 90 {
             do {
+                // The raw packet writer has a single media offset. An edited
+                // movie needs the complete edit list, including hidden pre-roll.
+                guard !multiEdit else { throw PacketMovie.Failure.unsupported }
                 return try await PacketMovie.write(source: sourceURL, asset: asset, video: track, parts: parts,
                                                    clips: clips, work: work, session: sessionBox, progress: progressHandler)
             } catch {
                 if sessionBox.isCancelled || Task.isCancelled || isMediaInterruptionError(error) {
                     throw MediaEngineError.exportCancelled
                 }
-                // The composition fallback only checks one source format.
-                guard formats.count == 1 else { return nil }
+                // Re-edited movies switch sample descriptions at the old cut points.
+                // AVComposition retains those descriptions and the audio edit list.
+                // Permit switches only within the same SDR H.264 picture geometry.
+                guard let first = formats.first else { throw MixedFailure.formats }
+                let dimensions = CMVideoFormatDescriptionGetDimensions(first)
+                guard formats.allSatisfy({ entry in
+                    let current = CMVideoFormatDescriptionGetDimensions(entry)
+                    return entry.mediaSubType == .h264 && current.width == dimensions.width &&
+                        current.height == dimensions.height &&
+                        CMVideoFormatDescriptionGetPresentationDimensions(entry, usePixelAspectRatio: true,
+                            useCleanAperture: true) == CMVideoFormatDescriptionGetPresentationDimensions(first,
+                            usePixelAspectRatio: true, useCleanAperture: true)
+                }) else { throw MixedFailure.formats }
             }
         }
-        let edgeCount = parts.filter { !$0.copy }.count
+        var edgeCount = parts.filter { !$0.copy }.count
+        var copied = false
         var completed = 0
         var cursor = CMTime.zero
         for (index, part) in parts.enumerated() {
@@ -1371,30 +1389,42 @@ actor MediaEngine {
             cursor = part.targetStart
             let range = part.range
             if part.copy {
-                try video.insertTimeRange(range, of: track, at: cursor)
-            } else {
-                let base = completed
-                let edge = try await exportSingleChunk(sourceURL: sourceURL,
-                    chunk: ExportChunk(index: index, srcStart: range.start.seconds, srcEnd: range.end.seconds),
-                    outputURL: work.appendingPathComponent("edge_\(index).mp4"), sessionBox: sessionBox,
-                    needsDecoder: false, forceReencode: true, exactRange: range, preloadedVideoTrack: track,
-                    preferredTransform: .identity,
-                    progressHandler: { progressHandler(0.5 * (Double(base) + $0) / Double(edgeCount)) })
-                let piece = AVURLAsset(url: edge.outputURL)
-                guard let encoded = try await piece.loadTracks(withMediaType: .video).first,
-                      try await encoded.load(.naturalSize) == size,
-                      try await encoded.load(.formatDescriptions).first?.mediaSubType == codec,
-                      let available = ExportTimeline.encodedEdgeRange(try await encoded.load(.timeRange),
-                                                                     requested: range.duration) else { return nil }
-                try video.insertTimeRange(available, of: encoded, at: cursor)
-                if available.duration < range.duration {
-                    // Restore only the rounding loss. Keep the next cut and audio on the original clock.
-                    video.scaleTimeRange(CMTimeRange(start: cursor, duration: available.duration),
-                                         toDuration: range.duration)
+                do {
+                    try video.insertTimeRange(range, of: track, at: cursor)
+                    copied = true
+                    continue
+                } catch {
+                    if sessionBox.isCancelled || Task.isCancelled || isMediaInterruptionError(error) {
+                        throw MediaEngineError.exportCancelled
+                    }
+                    // A verified sync point doesn't guarantee that AVFoundation
+                    // accepts this sample description. Encode just this span.
+                    edgeCount += 1
                 }
-                completed += 1
             }
+            let count = edgeCount
+            let base = completed
+            let edge = try await exportSingleChunk(sourceURL: sourceURL,
+                chunk: ExportChunk(index: index, srcStart: range.start.seconds, srcEnd: range.end.seconds),
+                outputURL: work.appendingPathComponent("edge_\(index).mp4"), sessionBox: sessionBox,
+                needsDecoder: false, forceReencode: true, exactRange: range, preloadedVideoTrack: track,
+                preferredTransform: .identity,
+                progressHandler: { progressHandler(0.5 * (Double(base) + $0) / Double(count)) })
+            let piece = AVURLAsset(url: edge.outputURL)
+            guard let encoded = try await piece.loadTracks(withMediaType: .video).first,
+                  try await encoded.load(.naturalSize) == size,
+                  try await encoded.load(.formatDescriptions).first?.mediaSubType == codec,
+                  let available = ExportTimeline.encodedEdgeRange(try await encoded.load(.timeRange),
+                                                                 requested: range.duration) else { throw MixedFailure.edge }
+            try video.insertTimeRange(available, of: encoded, at: cursor)
+            if available.duration < range.duration {
+                // Restore only the rounding loss. Keep the next cut and audio on the original clock.
+                video.scaleTimeRange(CMTimeRange(start: cursor, duration: available.duration),
+                                     toDuration: range.duration)
+            }
+            completed += 1
         }
+        guard copied else { return nil }
         if let sound = try await asset.loadTracks(withMediaType: .audio).first {
             guard let audio = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
             else { return nil }
@@ -1407,6 +1437,20 @@ actor MediaEngine {
                     try audio.insertTimeRange(overlap, of: sound, at: cursor + (overlap.start - range.start))
                 }
                 cursor = cursor + range.duration
+            }
+        }
+        if multiEdit, codec == .h264 {
+            do {
+                // Insert the entire mixed timeline once, so AVFoundation can
+                // retain old edits while copying the interior video samples.
+                let duration = try await composition.load(.duration)
+                return try await copyEditedMovie(composition, sources: [composition], durations: [duration],
+                    outputURL: outputDir.appendingPathComponent("stitched.mov"), session: sessionBox,
+                    progress: { progressHandler(0.5 + 0.5 * $0) })
+            } catch {
+                if sessionBox.isCancelled || Task.isCancelled || isMediaInterruptionError(error) {
+                    throw MediaEngineError.exportCancelled
+                }
             }
         }
         return try await writeComposition(composition, outputDir: outputDir, sessionBox: sessionBox,
@@ -1723,7 +1767,7 @@ actor MediaEngine {
         if chunkURLs.count <= maxBatchSize {
             let res = try await stitchBatchWithComposition(
                 chunkURLs: chunkURLs, durations: plannedDurations,
-                outputURL: outputURL,
+                singleBatch: true, outputURL: outputURL,
                 sessionBox: sessionBox
             ) { p in
                 stageProgressHandler?(1, 1, p)
@@ -1868,10 +1912,60 @@ actor MediaEngine {
         return (finalResult.outputURL, allPassthrough)
     }
 
+    // Repeated partial inserts from a composition can also insert its preceding
+    // edits. Copy each file from zero, using the composition only as a reference.
+    private nonisolated static func copyEditedMovie(_ composition: AVMutableComposition, sources: [AVAsset], durations: [CMTime],
+        outputURL: URL, session: ActiveExportSessionBox, progress: @Sendable (Double) -> Void) async throws -> URL {
+        let fm = FileManager.default
+        let temp = outputURL.deletingLastPathComponent().appendingPathComponent("tmp_stitch_\(UUID()).mov")
+        defer { try? fm.removeItem(at: temp) }
+        let movie = try AVMutableMovie(settingsFrom: nil, options: nil)
+        movie.timescale = 720_000
+        try movie.writeHeader(to: temp, fileType: .mov, options: .truncateDestinationToMovieHeaderOnly)
+        movie.defaultMediaDataStorage = AVMediaDataStorage(url: temp, options: nil)
+        let end = try await composition.load(.duration)
+        var cursor = CMTime.zero
+        for (index, duration) in durations.enumerated() {
+            guard !session.isCancelled, !Task.isCancelled else { throw MediaEngineError.exportCancelled }
+            let next = index == durations.count - 1 ? end : cursor + duration
+            guard next > cursor, next <= end else { throw MixedFailure.edge }
+            let source = sources[index]
+            let tracks = try await source.load(.tracks)
+            guard tracks.allSatisfy({ $0.mediaType == .video || $0.mediaType == .audio }),
+                  tracks.filter({ $0.mediaType == .video }).count == 1,
+                  tracks.filter({ $0.mediaType == .audio }).count <= 1 else { throw MixedFailure.formats }
+            try movie.insertTimeRange(CMTimeRange(start: .zero, duration: next - cursor), of: source,
+                                      at: cursor, copySampleData: true)
+            cursor = next
+            progress(0.99 * cursor.seconds / end.seconds)
+        }
+        try movie.writeHeader(to: temp, fileType: .mov, options: [])
+        let asset = AVURLAsset(url: temp)
+        for type in [AVMediaType.video, .audio] {
+            let expected = try await composition.loadTracks(withMediaType: type)
+            let actual = try await asset.loadTracks(withMediaType: type)
+            guard expected.count == actual.count else { throw MixedFailure.formats }
+            if let input = expected.first, let result = actual.first {
+                let range = try await input.load(.timeRange)
+                let copied = try await result.load(.timeRange)
+                guard abs((copied.start - range.start).seconds) < 0.001,
+                      abs((copied.end - range.end).seconds) < 0.001,
+                      try await input.load(.preferredTransform) == result.load(.preferredTransform)
+                else { throw MixedFailure.formats }
+            }
+        }
+        guard !session.isCancelled, !Task.isCancelled else { throw MediaEngineError.exportCancelled }
+        let final = outputURL.deletingPathExtension().appendingPathExtension("mov")
+        if fm.fileExists(atPath: final.path) { _ = try fm.replaceItemAt(final, withItemAt: temp) }
+        else { try fm.moveItem(at: temp, to: final) }
+        progress(1)
+        return final
+    }
+
     @discardableResult
     nonisolated private static func stitchBatchWithComposition(
         chunkURLs: [URL], durations: [CMTime]?,
-        outputURL: URL,
+        singleBatch: Bool = false, outputURL: URL,
         sessionBox: ActiveExportSessionBox,
         progressHandler: @escaping @Sendable (Double) -> Void
     ) async throws -> (outputURL: URL, usedPassthrough: Bool) {
@@ -1932,6 +2026,21 @@ actor MediaEngine {
         if !hasAudio, let compAudio { composition.removeTrack(compAudio) }
 
         let hdr = try await compVideo?.load(.mediaCharacteristics).contains(.containsHDRVideo) == true
+        if singleBatch, let durations, cursor.seconds > 90, !hdr,
+           let formats = try await compVideo?.load(.formatDescriptions), !formats.isEmpty,
+           formats.allSatisfy({ $0.mediaSubType == .h264 }) {
+            do {
+                let movie = try await copyEditedMovie(composition, sources: chunkURLs.map { AVURLAsset(url: $0) },
+                                                      durations: durations, outputURL: outputURL,
+                                                      session: sessionBox, progress: progressHandler)
+                return (movie, true)
+            } catch {
+                if sessionBox.isCancelled || Task.isCancelled || isMediaInterruptionError(error) {
+                    throw MediaEngineError.exportCancelled
+                }
+                // Some assets cannot supply sample references. Use the normal session below.
+            }
+        }
         let presets = [AVAssetExportPresetPassthrough, hdr ? AVAssetExportPresetHEVCHighestQuality : AVAssetExportPresetHighestQuality]
         var lastErrorMsg = L10n.t("error.unknown")
 

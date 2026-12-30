@@ -1,4 +1,5 @@
 import AVFoundation
+import os
 
 /// Expected media in output coordinates. Empty edits and a shorter soundtrack are legal.
 struct ExportTimeline: Sendable {
@@ -62,27 +63,39 @@ struct ExportTimeline: Sendable {
     // Edit lists can hide pre-roll without removing it. Only copy complete GOPs.
     // Keep the user's cuts fixed when the sync sample is missing or unknown.
     static func canCopyVideo(source: URL, track: AVAssetTrack, ranges: [CMTimeRange]) async -> Bool {
-        guard let bounds = try? await track.load(.timeRange) else { return false }
-        let edges = Set(ranges.flatMap { [$0.start, $0.end] }
-            .filter { $0 > bounds.start && $0 < bounds.end }).sorted()
-        guard !edges.isEmpty else { return true }
-        guard source.isFileURL, !Task.isCancelled,
-              let segments = try? await track.load(.segments),
-              let first = track.makeSampleCursor(presentationTimeStamp: .negativeInfinity)?.presentationTimeStamp,
-              first.isNumeric else { return false }
+        await copyableRanges(source: source, track: track, ranges: ranges, requireAll: true).allSatisfy { $0 }
+    }
 
-        // The editor uses movie time. Remove empty leading edits and restore trimmed
-        // media before measuring the distance from the first video sample.
-        var offsets = [Double]()
-        for edge in edges {
+    // One demuxer probe for all distinct cut points. A failed seek invalidates
+    // only the ranges using that point, including both sides of a shared cut.
+    static func copyableRanges(source: URL, track: AVAssetTrack, ranges: [CMTimeRange],
+                               indexedOrigin: CMTime? = nil, requireAll: Bool = false) async -> [Bool] {
+        let rejected = Array(repeating: false, count: ranges.count)
+        guard let bounds = try? await track.load(.timeRange) else { return rejected }
+        func interior(_ time: CMTime) -> Bool { time > bounds.start && time < bounds.end }
+        let edges = Set(ranges.flatMap { [$0.start, $0.end] }.filter(interior)).sorted()
+        guard !edges.isEmpty else { return Array(repeating: true, count: ranges.count) }
+        guard source.isFileURL, !Task.isCancelled, let count = Int32(exactly: edges.count),
+              let segments = try? await track.load(.segments),
+              let first = indexedOrigin ?? track.makeSampleCursor(presentationTimeStamp: .negativeInfinity)?.presentationTimeStamp,
+              first.isNumeric else { return rejected }
+
+        let offsets: [Double] = edges.map { edge in
             guard let segment = segments.first(where: { $0.timeMapping.target.containsTime(edge) }),
-                  !segment.isEmpty else { return false }
+                  !segment.isEmpty else { return .nan }
             let map = segment.timeMapping
-            guard map.source.duration == map.target.duration else { return false }
+            guard map.source.duration == map.target.duration else { return .nan }
             let mediaTime = map.source.start + (edge - map.target.start)
-            offsets.append((mediaTime - first).seconds)
+            return (mediaTime - first).seconds
         }
-        return SCVideoCutsAreSync(source.path, offsets, Int32(offsets.count))
+        if requireAll {
+            return Array(repeating: SCVideoCutsAreSync(source.path, offsets, count), count: ranges.count)
+        }
+        var mask = [UInt8](repeating: 0, count: edges.count)
+        SCVideoSyncMask(source.path, offsets, count, &mask)
+        let verified = Set(edges.indices.compactMap { mask[$0] == 1 ? edges[$0] : nil })
+        func safe(_ time: CMTime) -> Bool { !interior(time) || verified.contains(time) }
+        return ranges.map { safe($0.start) && safe($0.end) }
     }
 
     struct RenderPart {
@@ -103,21 +116,54 @@ struct ExportTimeline: Sendable {
     }
 
     static func smartParts(source: URL, track: AVAssetTrack, clips: [ClipSegment]) async -> [RenderPart]? {
-        guard let segments = try? await track.load(.segments), segments.count == 1,
+        guard let segments = try? await track.load(.segments), !segments.isEmpty,
               let traits = try? await track.load(.mediaCharacteristics), !traits.contains(.containsHDRVideo),
               let formats = try? await track.load(.formatDescriptions), !formats.isEmpty,
               formats.allSatisfy({ $0.mediaSubType == .h264 }) ||
                 (formats.count == 1 && formats[0].mediaSubType == .hevc),
               let bounds = try? await track.load(.timeRange) else { return nil }
-        let mapping = segments[0].timeMapping
-        guard mapping.source.duration == mapping.target.duration else { return nil }
-        let offset = mapping.source.start - mapping.target.start
+        // Use the original media clock for MOV/MP4 without B frames. The
+        // system cursor can be unavailable, and a 600-frame walk misses long GOPs.
+        var index: OpaquePointer?
+        if source.isFileURL, formats.first?.mediaSubType == .h264,
+           (try? await track.load(.requiresFrameReordering)) == false {
+            index = SCOpenPackets(source.path, false)
+        }
+        defer { if let index { SCFreePackets(index) } }
+        let scale = SCVideoIndexScale(index)
+        func indexedPoint(_ time: CMTime, offset: CMTime, direction: Int64) -> CMTime? {
+            guard scale > 0 else { return nil }
+            let backwards = direction < 0
+            func find(_ boundary: CMTime) -> CMTime? {
+                let tick = CMTimeConvertScale(boundary + offset, timescale: scale,
+                    method: backwards ? .roundTowardNegativeInfinity : .roundTowardPositiveInfinity)
+                guard tick.isNumeric else { return nil }
+                let value = SCVideoIndexSync(index, tick.value, backwards)
+                return value < 0 ? nil : CMTime(value: value, timescale: scale) - offset
+            }
+            guard let point = find(time) else { return nil }
+            if point == time { return point }
+            let limit = time + CMTime(value: direction, timescale: 10)
+            if backwards ? point <= limit : point >= limit { return point }
+            return find(limit)
+        }
         func inward(_ time: CMTime, direction: Int64) -> CMTime? {
-            // A trimmed movie can begin or end inside a raw GOP.
-            if offset == .zero && (time == bounds.start || time == bounds.end) { return time }
+            // Every prior cut can have a different media offset. Search inside
+            // the edit on the retained side. Never project hidden samples from
+            // one edit into the next. AVComposition preserves all interior edits.
+            guard let edit = segments.first(where: {
+                let target = $0.timeMapping.target
+                return direction > 0 ? target.start <= time && time < target.end
+                                     : target.start < time && time <= target.end
+            })?.timeMapping else { return nil }
+            let offset = edit.source.start - edit.target.start
+            if segments.count == 1 && offset == .zero && (time == bounds.start || time == bounds.end) { return time }
+            if let point = indexedPoint(time, offset: offset, direction: direction),
+               edit.target.containsTime(point) { return point }
             guard let cursor = track.makeSampleCursor(presentationTimeStamp: time + offset) else { return nil }
             for _ in 0..<600 {
                 let point = cursor.presentationTimeStamp - offset
+                if direction > 0 ? point >= edit.target.end : point < edit.target.start { break }
                 let distance = (point - time).seconds * Double(direction)
                 if cursor.currentSampleSyncInfo.sampleIsFullSync.boolValue,
                    distance == 0 || distance >= 0.1 { return point }
@@ -125,61 +171,100 @@ struct ExportTimeline: Sendable {
             }
             return nil
         }
-        var parts = [RenderPart]()
+        // Keep the original selection intact until both ends of its proposed
+        // copy have been verified. Missing sync points must not shift later clips.
+        var selections = [(range: CMTimeRange, target: CMTime, candidate: Int?)]()
+        var candidates = [CMTimeRange]()
         var cursor = CMTime.zero
         for clip in clips {
             let selection = range(start: clip.srcStart, duration: clip.duration)
-            let range = CMTimeRangeGetIntersection(selection, otherRange: bounds)
-            guard range.duration > .zero, !Task.isCancelled else { return nil }
-            let first = parts.count
-            defer {
-                for index in first..<parts.count {
-                    parts[index].targetStart = cursor + (parts[index].range.start - selection.start)
-                }
-                cursor = cursor + selection.duration
+            let span = CMTimeRangeGetIntersection(selection, otherRange: bounds)
+            guard span.duration > .zero, !Task.isCancelled else { return nil }
+            var candidate: Int?
+            var covered = span.start
+            for segment in segments {
+                let map = segment.timeMapping
+                let overlap = CMTimeRangeGetIntersection(span, otherRange: map.target)
+                guard overlap.duration > .zero else { continue }
+                guard !segment.isEmpty, map.source.start.isNumeric, map.source.duration == map.target.duration,
+                      overlap.start == covered else { break }
+                covered = overlap.end
             }
-            guard let start = inward(range.start, direction: 1),
-                  let end = inward(range.end, direction: -1), end > start else {
-                // Leave long unseekable spans to the resumable checkpoint path.
-                guard range.duration.seconds <= 90 else { return nil }
-                parts.append(RenderPart(range: range, copy: false))
+            if covered == span.end, let start = inward(span.start, direction: 1),
+               let end = inward(span.end, direction: -1), end > start {
+                candidate = candidates.count
+                candidates.append(CMTimeRange(start: start, end: end))
+            }
+            selections.append((span, cursor + (span.start - selection.start), candidate))
+            cursor = cursor + selection.duration
+        }
+        let verified = await copyableRanges(source: source, track: track, ranges: candidates,
+                                            indexedOrigin: scale > 0 ? .zero : nil)
+        guard !Task.isCancelled, verified.contains(true) else { return nil }
+        var parts = [RenderPart]()
+        for (span, target, candidate) in selections {
+            func append(_ range: CMTimeRange, copy: Bool) {
+                guard range.duration > .zero else { return }
+                parts.append(RenderPart(range: range, copy: copy, targetStart: target + (range.start - span.start)))
+            }
+            guard let candidate, verified[candidate] else {
+                append(span, copy: false)
                 continue
             }
-            if start > range.start {
-                parts.append(RenderPart(range: CMTimeRange(start: range.start, end: start), copy: false))
-            }
-            parts.append(RenderPart(range: CMTimeRange(start: start, end: end), copy: true))
-            if end < range.end {
-                parts.append(RenderPart(range: CMTimeRange(start: end, end: range.end), copy: false))
-            }
+            let middle = candidates[candidate]
+            append(CMTimeRange(start: span.start, end: middle.start), copy: false)
+            append(middle, copy: true)
+            append(CMTimeRange(start: middle.end, end: span.end), copy: false)
         }
-        let copied = parts.filter(\.copy).map(\.range)
-        // Avoid starting many encoder sessions to save only a few seconds of work.
-        let edges = parts.count - copied.count
-        guard edges > 0, copied.reduce(0, { $0 + $1.duration.seconds }) >= max(2, Double(edges)),
-              await canCopyVideo(source: source, track: track, ranges: copied) else { return nil }
+        guard parts.contains(where: { !$0.copy }) else { return nil }
+        // Tiny whole clips already get independent copy decisions in the checkpoint
+        // writer. Never discard a usable interior or split a long aligned copy.
+        if parts.count == clips.count, parts.allSatisfy({ $0.range.duration.seconds <= 90 }),
+           parts.filter(\.copy).reduce(0.0, { $0 + $1.range.duration.seconds }) < 2 { return nil }
         return parts
     }
 
     struct VerificationTimeout: Error {}
+    static let verificationIdleLimit: Duration = .seconds(6)
+    static let verificationBudget: Duration = .seconds(10)
 
     // Only the read-only verifier may outlive a cancelled run. A task group would
     // wait for AVFoundation to reply before releasing the serial export worker.
-    static func verifyOutput(session: ActiveExportSessionBox, timeout: Duration = .seconds(90),
-                             operation: @escaping @Sendable () async throws -> ExportSplitTiming?) async throws -> ExportSplitTiming? {
+    static func verifyOutput(session: ActiveExportSessionBox, timeout: Duration = verificationIdleLimit,
+                             budget: Duration = verificationBudget,
+                             operation: @escaping @Sendable (@escaping @Sendable () -> Void) async throws -> ExportSplitTiming?) async throws -> ExportSplitTiming? {
         let (results, reply) = AsyncStream<Result<ExportSplitTiming?, Error>>.makeStream()
         session.setCancelHandler { reply.yield(.failure(MediaEngineError.exportCancelled)) }
+        // Completing a probe can extend the idle deadline, never the total budget.
+        let clock = ContinuousClock()
+        let limit = clock.now.advanced(by: budget)
+        let deadline = OSAllocatedUnfairLock(initialState: min(limit, clock.now.advanced(by: timeout)))
         let reader = Task {
             do {
                 try Task.checkCancellation()
-                let timing = try await operation()
+                let timing = try await operation {
+                    deadline.withLock { end in
+                        let now = clock.now
+                        if now < end { end = min(limit, now.advanced(by: timeout)) }
+                    }
+                }
+                guard deadline.withLock({ clock.now < $0 }) else { throw VerificationTimeout() }
                 reply.yield(.success(timing))
             } catch {
-                reply.yield(.failure(error))
+                // A late decoder error is not evidence that the whole movie needs re-encoding.
+                if deadline.withLock({ clock.now >= $0 }) {
+                    reply.yield(.failure(VerificationTimeout()))
+                } else {
+                    reply.yield(.failure(error))
+                }
             }
         }
         let timer = Task {
-            try await Task.sleep(for: timeout)
+            while true {
+                let next = deadline.withLock { end in end > clock.now ? end : nil }
+                guard let next else { break }
+                try await clock.sleep(until: next)
+            }
             reply.yield(.failure(VerificationTimeout()))
         }
         defer {
@@ -195,17 +280,59 @@ struct ExportTimeline: Sendable {
         return try result.get()
     }
 
+    struct PictureSample {
+        let time: CMTime
+        let before: CMTime
+        let after: CMTime
+    }
+
+    // Sample the displayed timeline, not every edit in the source file. A gap
+    // at the midpoint uses the nearest visible range. Stay on one side of a cut.
+    func pictureSamples(clips: [ClipSegment]) -> [PictureSample] {
+        guard let first = video.first, let last = video.last else { return [] }
+        let midpoint = (first.start.seconds + last.end.seconds) / 2
+        func distance(_ range: CMTimeRange) -> Double {
+            max(0, range.start.seconds - midpoint, midpoint - range.end.seconds)
+        }
+        let middle = video.min { distance($0) < distance($1) } ?? first
+        var samples = [PictureSample]()
+        for (range, desired) in [(first, first.start.seconds), (middle, midpoint), (last, last.end.seconds)] {
+            var start = range.start
+            var end = range.end
+            // Decoder exports may represent multiple selected clips by one span.
+            var cursor = CMTime.zero
+            for clip in clips {
+                let next = cursor + Self.range(start: clip.srcStart, duration: clip.duration).duration
+                if next > start && cursor < end && (desired < next.seconds || next >= end) {
+                    start = max(start, cursor)
+                    end = min(end, next)
+                    break
+                }
+                cursor = next
+            }
+            guard end > start else { continue }
+            let margin = min(0.12, (end - start).seconds / 2)
+            let seconds = min(end.seconds - margin, max(start.seconds + margin, desired))
+            let time = CMTime(seconds: seconds, preferredTimescale: 720_000)
+            guard samples.last?.time != time else { continue }
+            let tolerance = CMTime(value: 1, timescale: 2)
+            samples.append(PictureSample(time: time,
+                before: min(tolerance, CMTimeMultiplyByFloat64(time - start, multiplier: 0.5)),
+                after: min(tolerance, CMTimeMultiplyByFloat64(end - time, multiplier: 0.5))))
+        }
+        return samples
+    }
+
     // Check decoded pictures as well as container metadata. Before replacing a
     // source, compare low-resolution luminance at corresponding source/output times.
     func validatePictures(_ url: URL, comparing source: AVAsset?, decodedSource: URL? = nil,
-                          clips: [ClipSegment], session: ActiveExportSessionBox? = nil) async throws {
+                          clips: [ClipSegment], session: ActiveExportSessionBox? = nil,
+                          didCheck: @Sendable () -> Void = {}) async throws {
         guard !video.isEmpty else { throw Self.invalid }
         func generator(_ asset: AVAsset) -> AVAssetImageGenerator {
             let g = AVAssetImageGenerator(asset: asset)
             g.appliesPreferredTrackTransform = true
             g.maximumSize = CGSize(width: 128, height: 128)
-            g.requestedTimeToleranceBefore = .zero
-            g.requestedTimeToleranceAfter = .zero
             return g
         }
         @Sendable func image(_ generator: AVAssetImageGenerator, at time: CMTime) async throws -> CGImage {
@@ -244,27 +371,31 @@ struct ExportTimeline: Sendable {
             }
             return nil
         }
-        var positions = [Double]()
-        for range in video {
-            let margin = min(0.12, range.duration.seconds / 2)
-            positions += [range.start.seconds + margin, range.start.seconds + range.duration.seconds / 2,
-                          range.end.seconds - margin]
-        }
-        let count = min(24, positions.count)
-        for i in 0..<count {
+        func matches(_ sample: PictureSample, exact: Bool) async throws -> Bool {
             try Task.checkCancellation()
             if session?.isCancelled == true { throw MediaEngineError.exportCancelled }
-            let seconds = positions[i * (positions.count - 1) / max(1, count - 1)]
-            let time = CMTime(seconds: seconds, preferredTimescale: 60_000)
-            // Decode the reference while AVFoundation seeks to the matching output frame.
-            async let picture = image(output, at: time)
-            let reference = try await reference(at: time)
+            for g in [output, original].compactMap({ $0 }) {
+                g.requestedTimeToleranceBefore = exact ? .zero : sample.before
+                g.requestedTimeToleranceAfter = exact ? .zero : sample.after
+            }
+            async let picture = image(output, at: sample.time)
+            let reference = try await reference(at: sample.time)
             let frame = try await picture
-            guard let reference else { continue }
+            guard let reference else { return true }
             let actual = try Self.luma(frame)
             let expected = try Self.luma(reference)
             let error = zip(actual, expected).reduce(0) { $0 + abs(Int($1.0) - Int($1.1)) }
-            guard error <= 48 * actual.count else { throw Self.invalid }
+            return error <= 48 * actual.count
+        }
+        let samples = pictureSamples(clips: clips)
+        guard !samples.isEmpty else { throw Self.invalid }
+        for sample in samples {
+            // Source and output may choose different nearby frames across a scene
+            // change. Confirm only a mismatch at the exact requested time.
+            if try await !matches(sample, exact: false) {
+                guard try await matches(sample, exact: true) else { throw Self.invalid }
+            }
+            didCheck()
         }
     }
 

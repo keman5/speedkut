@@ -195,6 +195,206 @@ final class ExportTimingTests: XCTestCase {
         }
     }
 
+    func testReeditMixedMovieWithShortAudioAndSubTenthCut() async throws {
+        let source = try movie("short-sound", [
+            "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=14",
+            "-f", "lavfi", "-i", "sine=sample_rate=44100:duration=13.6",
+            "-c:v", "libx264", "-preset", "ultrafast", "-g", "60", "-bf", "0", "-c:a", "aac"
+        ])
+        let asset = AVURLAsset(url: source)
+        let track = try await videoTrack(asset)
+        let clips = [clip(0, 4.5), clip(5.5, 14)]
+        let plan = await ExportTimeline.smartParts(source: source, track: track, clips: clips)
+        let work = directory.appendingPathComponent("first")
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        let first = try await PacketMovie.write(source: source, asset: asset, video: track,
+            parts: XCTUnwrap(plan), clips: clips, work: work, session: ActiveExportSessionBox(), progress: { _ in })
+        let expected = try await ExportTimeline.native(asset: asset, clips: clips)
+        try await expected.validate(first)
+        let edited = AVURLAsset(url: first)
+        let video = try await videoTrack(edited)
+        let formats = try await video.load(.formatDescriptions)
+        XCTAssertGreaterThan(formats.count, 1)
+        let audio = try await edited.loadTracks(withMediaType: .audio)
+        let sound = try await XCTUnwrap(audio.first).load(.timeRange)
+        XCTAssertEqual(sound.end.seconds, 12.6, accuracy: 0.025)
+        // The isolated 2-frame selection cannot use PacketMovie's 100 ms edge encoder.
+        let cuts = [clip(0, 2.0 / 30), clip(2, 11)]
+        let second = try await MediaEngine.exportMixed(sourceURL: first, asset: edited, clips: cuts,
+            outputDir: work, sessionBox: ActiveExportSessionBox(), progressHandler: { _ in })
+        let output = try XCTUnwrap(second)
+        let timeline = try await ExportTimeline.native(asset: edited, clips: cuts)
+        try await timeline.validate(output)
+        try await timeline.validatePictures(output, comparing: edited, clips: cuts)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: work.path).allSatisfy { !$0.hasPrefix("edges-") })
+    }
+
+    func testMixedPlanMapsDiscontinuousVideoEditsOnBothSidesOfCut() async throws {
+        let source = try movie("raw", [
+            "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=40",
+            "-c:v", "libx264", "-preset", "ultrafast", "-g", "60", "-bf", "0"
+        ])
+        let url = directory.appendingPathComponent("edited.mov")
+        let movie = try AVMutableMovie(settingsFrom: nil, options: nil)
+        try movie.writeHeader(to: url, fileType: .mov, options: .truncateDestinationToMovieHeaderOnly)
+        movie.defaultMediaDataStorage = AVMediaDataStorage(url: url, options: nil)
+        let input = AVURLAsset(url: source)
+        for (i, start) in [0.5, 13.25, 27.5].enumerated() {
+            try movie.insertTimeRange(ExportTimeline.range(start: start, duration: 10), of: input,
+                at: CMTime(value: Int64(10 * i), timescale: 1), copySampleData: true)
+        }
+        try movie.writeHeader(to: url, fileType: .mov, options: [])
+        let asset = AVURLAsset(url: url)
+        let video = try await videoTrack(asset)
+        let segments = try await video.load(.segments)
+        XCTAssertEqual(segments.count, 3)
+        let clips = [clip(0, 6.25), clip(12.5, 29.5)]
+        let plan = await ExportTimeline.smartParts(source: url, track: video, clips: clips)
+        let copies = try XCTUnwrap(plan).filter(\.copy)
+        XCTAssertEqual(copies.map { $0.range.start.seconds }, [1.5, 12.75])
+        XCTAssertEqual(copies.map { $0.range.end.seconds }, [5.5, 28.5])
+        let result = try await MediaEngine.exportMixed(sourceURL: url, asset: asset, clips: clips,
+            outputDir: directory, sessionBox: ActiveExportSessionBox(), progressHandler: { _ in })
+        let output = try XCTUnwrap(result)
+        let timeline = try await ExportTimeline.native(asset: asset, clips: clips)
+        try await timeline.validate(output)
+        try await timeline.validatePictures(output, comparing: asset, clips: clips)
+    }
+
+    func testLongUncopyableSelectionPreservesBothNeighbors() async throws {
+        let source = try movie("isolated-gop", [
+            "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=10:duration=108",
+            "-f", "lavfi", "-i", "sine=sample_rate=48000:duration=108",
+            "-c:v", "libx264", "-preset", "ultrafast", "-g", "3000", "-sc_threshold", "0",
+            "-bf", "0", "-force_key_frames", "0,4,100,104", "-c:a", "aac"
+        ])
+        let asset = AVURLAsset(url: source)
+        let track = try await videoTrack(asset)
+        let clips = [clip(0, 4), clip(5, 97), clip(100, 104)]
+        let ranges = clips.map { ExportTimeline.range(start: $0.srcStart, duration: $0.duration) }
+        let allowed = await ExportTimeline.copyableRanges(source: source, track: track, ranges: ranges)
+        XCTAssertEqual(allowed, [true, false, true])
+        let allSafe = await ExportTimeline.canCopyVideo(source: source, track: track, ranges: ranges)
+        XCTAssertFalse(allSafe)
+        let plan = await ExportTimeline.smartParts(source: source, track: track, clips: clips)
+        let parts = try XCTUnwrap(plan)
+        XCTAssertEqual(parts.map(\.copy), [true, false, true])
+        XCTAssertEqual(parts.map(\.range), ranges)
+        XCTAssertEqual(parts.map { $0.targetStart.seconds }, [0, 4, 96])
+        let result = try await MediaEngine.exportMixed(sourceURL: source, asset: asset, clips: clips,
+            outputDir: directory, sessionBox: ActiveExportSessionBox(), progressHandler: { _ in })
+        let output = try XCTUnwrap(result)
+        let timeline = try await ExportTimeline.native(asset: asset, clips: clips)
+        try await timeline.validate(output)
+        try await timeline.validatePictures(output, comparing: asset, clips: clips)
+        func packetHashes(_ file: URL) throws -> [String] {
+            let json = try run("ffprobe", ["-select_streams", "v:0", "-show_packets", "-show_data_hash", "sha256",
+                "-show_entries", "packet=data_hash", "-of", "json", file.path])
+            let object = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any]
+            let packets = try XCTUnwrap(object?["packets"] as? [[String: Any]])
+            return try packets.map { try XCTUnwrap($0["data_hash"] as? String) }
+        }
+        let original = try packetHashes(source)
+        let exported = try packetHashes(output)
+        XCTAssertEqual(original.count, 1080)
+        XCTAssertEqual(Array(exported.prefix(40)), Array(original.prefix(40)))
+        XCTAssertEqual(Array(exported.suffix(40)), Array(original.dropFirst(1000).prefix(40)))
+        let rejected = await ExportTimeline.smartParts(source: source, track: track, clips: [clips[1]])
+        XCTAssertNil(rejected)
+    }
+
+    func testOneBadSyncPointOnlyRejectsItsAdjacentRanges() async throws {
+        let source = try movie("shared-edge", [
+            "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=10",
+            "-c:v", "libx264", "-g", "48", "-sc_threshold", "0", "-bf", "3"
+        ])
+        let asset = AVURLAsset(url: source)
+        defer { withExtendedLifetime(asset) {} }
+        let video = try await videoTrack(asset)
+        let times = [0.0, 2, 4.25, 6, 8]
+        let ranges = zip(times, times.dropFirst()).map { ExportTimeline.range(start: $0, duration: $1 - $0) }
+        let checked = await ExportTimeline.copyableRanges(source: source, track: video, ranges: ranges)
+        XCTAssertEqual(checked, [true, false, false, true])
+        var mask = [UInt8](repeating: 1, count: 4)
+        SCVideoSyncMask(source.path, [2, .nan, 4.25, 6], 4, &mask)
+        XCTAssertEqual(mask, [1, 0, 0, 1])
+    }
+
+    func testLongCheckpointJoinCopiesSamplesAndPreservesEdits() async throws {
+        let source = try movie("checkpoint", [
+            "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=10:duration=48",
+            "-f", "lavfi", "-i", "sine=sample_rate=44100:duration=48",
+            "-c:v", "libx264", "-preset", "ultrafast", "-bf", "0", "-c:a", "aac"
+        ])
+        let clips = [clip(0, 46.5), clip(0, 47)]
+        let durations = clips.map { ExportTimeline.range(start: 0, duration: $0.duration).duration }
+        let result = try await MediaEngine.stitchChunks(chunkURLs: [source, source],
+            outputURL: directory.appendingPathComponent("joined.mp4"), sessionBox: ActiveExportSessionBox(),
+            plannedDurations: durations, progressHandler: { _ in })
+        XCTAssertTrue(result.usedPassthrough)
+        XCTAssertEqual(result.outputURL.pathExtension, "mov")
+        let asset = AVURLAsset(url: source)
+        let timeline = try await ExportTimeline.native(asset: asset, clips: clips)
+        try await timeline.validate(result.outputURL)
+        try await timeline.validatePictures(result.outputURL, comparing: asset, clips: clips)
+        let hashes = try frameHashes(source)
+        XCTAssertEqual(try frameHashes(result.outputURL), Array(hashes.prefix(465)) + Array(hashes.prefix(470)))
+    }
+
+    func testPictureSamplingStaysInsideEditsAndSkipsGaps() throws {
+        func range(_ start: Double, _ duration: Double) -> CMTimeRange {
+            ExportTimeline.range(start: start, duration: duration)
+        }
+        let edits = (0..<20).map { range(Double($0), 1) }
+        let movie = ExportTimeline(duration: 20, video: edits, audio: [])
+        let samples = movie.pictureSamples(clips: [clip(0, 20)])
+        XCTAssertEqual(samples.count, 3)
+        XCTAssertEqual(try XCTUnwrap(samples.first).time.seconds, 0.12, accuracy: 0.001)
+        XCTAssertEqual(try XCTUnwrap(samples.last).time.seconds, 19.88, accuracy: 0.001)
+        for sample in samples {
+            let edit = try XCTUnwrap(edits.first { $0.containsTime(sample.time) })
+            XCTAssertGreaterThan(sample.before, .zero)
+            XCTAssertGreaterThan(sample.after, .zero)
+            XCTAssertTrue(edit.containsTime(sample.time - sample.before))
+            XCTAssertTrue(edit.containsTime(sample.time + sample.after))
+        }
+        let gap = ExportTimeline(duration: 30, video: [range(1, 3), range(12, 2), range(25, 4)], audio: [])
+        let checks = gap.pictureSamples(clips: [clip(0, 30)])
+        XCTAssertEqual(checks.count, 3)
+        for (sample, span) in zip(checks, gap.video) {
+            XCTAssertTrue(span.containsTime(sample.time))
+        }
+        let full = ExportTimeline.full(duration: 20, video: true, audio: false)
+        let cut = full.pictureSamples(clips: [clip(0, 10), clip(13, 23)])
+        let middle = try XCTUnwrap(cut.dropFirst().first)
+        XCTAssertGreaterThan((middle.time - middle.before).seconds, 10)
+        XCTAssertLessThan((middle.time + middle.after).seconds, 11)
+    }
+
+    func testVerificationProgressCannotExtendTotalBudget() async throws {
+        do {
+            _ = try await ExportTimeline.verifyOutput(session: ActiveExportSessionBox(),
+                timeout: .seconds(1), budget: .milliseconds(150)) { checked in
+                for _ in 0..<20 {
+                    try await Task.sleep(for: .milliseconds(25))
+                    checked()
+                }
+                return nil
+            }
+            XCTFail("A late result must not authorize delivery")
+        } catch is ExportTimeline.VerificationTimeout {}
+    }
+
+    func testVerificationKeepsWorkingWhilePicturesComplete() async throws {
+        _ = try await ExportTimeline.verifyOutput(session: ActiveExportSessionBox(), timeout: .seconds(1)) { checked in
+            for _ in 0..<5 {
+                try await Task.sleep(for: .milliseconds(300))
+                checked()
+            }
+            return nil
+        }
+    }
+
     func testLongFractionalCutsCopyInteriorAcrossAdjacentSelections() async throws {
         let source = try movie("long-cuts", [
             "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30000/1001:duration=647",

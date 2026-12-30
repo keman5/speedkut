@@ -967,7 +967,7 @@ extension ExportAndCacheTests {
             let session = ActiveExportSessionBox()
             let (requests, started) = AsyncStream<CheckedContinuation<Void, Never>>.makeStream()
             let verification = Task {
-                try await ExportTimeline.verifyOutput(session: session, timeout: cancel ? .seconds(2) : .milliseconds(50)) {
+                try await ExportTimeline.verifyOutput(session: session, timeout: cancel ? .seconds(2) : .milliseconds(50)) { _ in
                     await withCheckedContinuation { reply in
                         started.yield(reply)
                     }
@@ -1016,6 +1016,23 @@ extension ExportAndCacheTests {
         XCTAssertEqual(manager.jobs.map(\.status), [.completed, .completed])
         XCTAssertEqual(manager.jobs.first?.renderedFile, pausedStamp)
         XCTAssertEqual(manager.jobs.map(\.encodingMode), [.passthrough, .passthrough])
+    }
+
+    func testVerificationAndDeliveryPublishTheirOwnStages() async throws {
+        let (manager, _, _, job) = try await makeQueueFixture()
+        var stages = [Int: String]()
+        let observer = manager.$jobs.sink { jobs in
+            guard let current = jobs.first(where: { $0.id == job.id }), current.status == .running,
+                  current.renderedFile != nil, let stage = current.stageDetail else { return }
+            stages[Int((current.progress * 100).rounded())] = stage
+        }
+        defer { observer.cancel() }
+        manager.resumeJob(job.id)
+        let result = try await waitForExport(manager)
+        XCTAssertEqual(result.status, .completed, result.errorMessage ?? "")
+        XCTAssertEqual(stages[96], L10n.t("export.stage.verifying"))
+        XCTAssertEqual(stages[97], L10n.t("export.stage.delivering"))
+        XCTAssertEqual(stages[98], L10n.t("export.stage.delivering"))
     }
 
     func testImmediatePauseAndResumeKeepsNewRequestAndRunsDirectly() async throws {
@@ -1530,6 +1547,62 @@ extension ExportAndCacheTests {
         }
     }
 
+    func testMovedFolderKeepsCompletedListCutsAndCoversAcrossRestart() async throws {
+        let (store, _, source) = try await reviewSource(video: 4, audio: 4)
+        let fm = FileManager.default
+        let folder = source.deletingLastPathComponent()
+        for n in 1...9 {
+            try fm.copyItem(at: source, to: folder.appendingPathComponent("copy-\(n).mp4"))
+        }
+        await store.refreshFolder()
+        let items = store.projects
+        XCTAssertEqual(items.count, 10)
+        let edited = [reviewClip(0, 1), reviewClip(1, 2), reviewClip(2, 4)]
+        for item in items.prefix(8) { store.toggleCompleted(item.id) }
+        for item in [try XCTUnwrap(items.first), try XCTUnwrap(items.last)] {
+            var cuts = edited
+            cuts[1].markedDelete = true
+            store.updateClips(projectID: item.id, clips: cuts)
+        }
+        let expected = store.projects
+        let covers = try fm.contentsOfDirectory(atPath: store.coversDir.path).sorted()
+        XCTAssertEqual(covers.count, 10)
+        let moved = tempDir.appendingPathComponent("new-container")
+        try fm.moveItem(at: folder, to: moved)
+        for _ in 0..<2 {
+            let reopened = makeIsolatedStore()
+            try await reopened.selectFolder(moved)
+            XCTAssertEqual(reopened.projects.count, 10)
+            XCTAssertEqual(reopened.projects.filter(\.completed).count, 8)
+            for old in expected {
+                let current = try XCTUnwrap(reopened.projects.first { $0.id == old.id })
+                XCTAssertNotEqual(current.folderKey, old.folderKey)
+                XCTAssertEqual(current.clips, old.clips)
+                XCTAssertEqual(current.completed, old.completed)
+                XCTAssertEqual(current.coverFileName, old.coverFileName)
+                XCTAssertEqual(reopened.projectCacheDir(for: current), store.projectCacheDir(for: old))
+            }
+            XCTAssertEqual(try fm.contentsOfDirectory(atPath: reopened.coversDir.path).sorted(), covers)
+            let index = try Data(contentsOf: reopened.rootDir.appendingPathComponent("projects.json"))
+            XCTAssertEqual((try JSONSerialization.jsonObject(with: index) as? [Any])?.count, 10)
+        }
+    }
+
+    func testHardLinkedNamesInDifferentFoldersDoNotStealCompletedProjects() async throws {
+        let (store, project, source) = try await reviewSource(video: 4, audio: 4)
+        store.toggleCompleted(project.id)
+        let other = tempDir.appendingPathComponent("other")
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+        try FileManager.default.linkItem(at: source, to: other.appendingPathComponent(source.lastPathComponent))
+        try await store.selectFolder(other)
+        let separate = try XCTUnwrap(store.projects.first)
+        XCTAssertNotEqual(separate.id, project.id)
+        XCTAssertFalse(separate.completed)
+        try await store.selectFolder(source.deletingLastPathComponent())
+        XCTAssertEqual(store.projects.first?.id, project.id)
+        XCTAssertEqual(store.projects.first?.completed, true)
+    }
+
     func testSameNameAndIdenticalBytesKeepIndependentEditsAfterMigration() async throws {
         let (store, project, source) = try await reviewSource(video: 4, audio: 4)
         let a = source.deletingLastPathComponent()
@@ -1774,6 +1847,14 @@ extension ExportAndCacheTests {
         let loaded = try XCTUnwrap(manager.jobs.first)
         XCTAssertEqual(loaded.completedChunkIndices, [0])
         XCTAssertTrue(loaded.shouldRetryMixedExport)
+        var interrupted = loaded
+        interrupted.mixedExportRevision = 7
+        interrupted.forceReencode = nil
+        interrupted.preferCheckpoints = nil
+        interrupted.mixedFallback = "plan"
+        XCTAssertTrue(interrupted.shouldRetryMixedExport)
+        interrupted.mixedExportRevision = ExportJob.currentMixedRevision
+        XCTAssertFalse(interrupted.shouldRetryMixedExport)
         job.mixedExportRevision = ExportJob.currentMixedRevision
         XCTAssertFalse(job.shouldRetryMixedExport)
         manager.attachStore(store)

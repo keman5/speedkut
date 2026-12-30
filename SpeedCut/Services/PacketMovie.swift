@@ -131,13 +131,24 @@ enum PacketMovie {
                 let first = CMTimeRange(start: .zero, end: edits[1].target.end)
                 edits.replaceSubrange(0...1, with: [CMTimeMapping(source: first, target: first)])
             }
+            // A real gap has no AAC packets. Keep it on the presentation clock,
+            // including the unrepresented tail after the last audio edit.
+            let bounds = try await audio.load(.timeRange)
             var mappings = [CMTimeMapping]()
             var cursor = CMTime.zero
             for range in ranges {
                 var position = range.start
+                func empty(until end: CMTime) {
+                    guard end > position else { return }
+                    let gap = CMTimeRange(start: cursor, duration: end - position)
+                    mappings.append(CMTimeMapping(source: .invalid, target: gap))
+                    cursor = gap.end
+                    position = end
+                }
                 for map in edits {
                     let overlap = CMTimeRangeGetIntersection(range, otherRange: map.target)
                     guard overlap.duration > .zero else { continue }
+                    if overlap.start <= bounds.start { empty(until: overlap.start) }
                     guard overlap.start == position else { throw Failure.unsupported }
                     let input: CMTimeRange
                     if map.source.isValid {
@@ -159,8 +170,13 @@ enum PacketMovie {
                     position = overlap.end
                     cursor = output.end
                 }
+                if position >= bounds.end || range.end <= bounds.start { empty(until: range.end) }
                 guard position == range.end else { throw Failure.unsupported }
             }
+            // A trailing empty edit is implicit. Do not extend the audio track
+            // or the movie beyond its last actual sample.
+            while mappings.last?.source.isValid == false { mappings.removeLast() }
+            guard !mappings.isEmpty else { throw Failure.unsupported }
             spans = mappings
             reader = try await Reader(source, track: audio)
             guard !reader.eof, let track = movie.addMutableTrack(withMediaType: .audio, copySettingsFrom: nil, options: nil),
