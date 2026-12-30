@@ -938,6 +938,54 @@ extension DecoderAndLoaderTests {
 #if SPEEDCUT_PREVIEW_GATE
 // 只在独立的优化构建中计时，不把 TSan 插桩开销混入换帧基线。
 extension DecoderAndLoaderTests {
+    // 同一实例经过多次长距离甩滑，再按原速度折返。跟踪像素，不能用解码回调次数代替。
+    @MainActor
+    func testLongSwipeAudit() async throws {
+        let file = tempDir.appendingPathComponent("long.mp4")
+        try runFFmpeg(["-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=30:duration=120",
+                       "-c:v", "libx264", "-crf", "33", "-preset", "ultrafast", "-g", "180",
+                       "-bf", "2", "-threads", "6", file.path])
+        let asset = AVURLAsset(url: file)
+        let preview = MobileScrubPreview(backgroundAllowed: { true })
+        defer { preview.reset() }
+        preview.layer.frame = CGRect(x: 0, y: 0, width: 160, height: 90)
+        let clip = ClipSegment(id: "all", srcStart: 0, srcEnd: 120, markedDelete: false, tag: "")
+        preview.prepare(at: 10, asset: asset)
+        try await Task.sleep(for: .seconds(2))
+        var position = 10.0, sign = 1.0
+        let steps = [0.075, 0.25, 0.6, 1.3, 2.3, 4.2, 0.075, 0.05, 0.6, 1.3, 2.3, 4.2, 0.05]
+        for (pass, step) in steps.enumerated() {
+            var last = try renderedPixels(preview.layer)
+            var hits = 0, changes = 0, repeats = 0, worst = 0, fallback = 0, peak = 0, timely = 0
+            let begin = CACurrentMediaTime()
+            for tick in 1...120 {
+                if !(1...119).contains(position + step * sign) { sign *= -1 }
+                position += step * sign
+                InteractionGate.shared.markActive()
+                if preview.hasCachedFrame(at: position, in: clip) { hits += 1 }
+                preview.show(position, in: clip, asset: asset) { _ in fallback += 1 }
+                let left = begin + Double(tick) / 120 - CACurrentMediaTime()
+                if left > 0 { try await Task.sleep(nanoseconds: UInt64(left * 1e9)) }
+                let image = try renderedPixels(preview.layer)
+                if image == last {
+                    repeats += 1
+                    worst = max(worst, repeats)
+                } else {
+                    changes += 1
+                    repeats = 0
+                }
+                if let time = preview.displayedTime, abs(time - position) < max(0.1, step * 5) { timely += 1 }
+                peak = max(peak, preview.cachedBytes)
+                last = image
+            }
+            print("STRESS pass=\(pass) step=\(step) changed=\(changes) hits=\(hits) worst=\(worst) near=\(timely) fallback=\(fallback) peak=\(peak)")
+            XCTAssertLessThanOrEqual(peak, MobileScrubPreview.byteLimit)
+            XCTAssertEqual(fallback, 0)
+            XCTAssertGreaterThanOrEqual(changes, step < 0.25 ? 90 : 30, "pass \(pass)")
+            XCTAssertLessThan(worst, 12, "pass \(pass)")
+        }
+    }
+
     @MainActor
     func testMobileScrub120() async throws {
         let normal = tempDir.appendingPathComponent("normal.mp4")

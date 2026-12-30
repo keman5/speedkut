@@ -29,6 +29,8 @@ private struct ScrubWindows: Sendable {
         boundaries.append(decoder.info.duration)
     }
 
+    var hasIndex: Bool { !boundaries.isEmpty }
+
     func index(at time: Double) -> Int {
         guard !boundaries.isEmpty else { return Int(max(0, time)) }
         var low = 0
@@ -162,6 +164,16 @@ private actor ScrubPage {
             case .video(let pixels): pixels.image()
             }
         }
+    }
+
+    // 大步跨页时只解一张。索引是 DTS，缓存、剪辑边界和显示仍使用实际 PTS。
+    func sample(at time: Double, tolerance: Double) -> Frame? {
+        guard checkedDecoder, let decoder, canRead(interactive: true) else { return nil }
+        let key = decoder.nextKeyframe(at: max(0, time - tolerance))
+        let request = abs(key - time) <= tolerance ? key + 0.000001 : time
+        guard let pixels = ScrubPixels(decoder: decoder, time: request, maxEdge: MobileScrubPreview.maxEdge),
+              decoder.frameTime.isFinite else { return nil }
+        return Frame(time: decoder.frameTime, content: .video(pixels))
     }
 
     private func canRead(interactive: Bool) -> Bool {
@@ -308,11 +320,45 @@ final class MobileScrubPreview {
     private(set) var cachedBytes = 0
     nonisolated static let byteLimit = 64 * 1024 * 1024
 
+    // 从快滑经过的页中每秒留一帧供折返。与整页共用预算，不能把稀疏帧当成已读完的页。
+    private var trail: [Int: ScrubPage.Frame] = [:]
+    private var fastMiss = false
+    private var fastMovement: Bool { windows.hasIndex && abs(step) >= 0.25 }
+
+    private func trimTrail(for cost: Int) {
+        while cachedBytes + cost > Self.byteLimit, let key = trail.keys.max(by: {
+            abs(Double($0) - (target?.time ?? preparedTime)) < abs(Double($1) - (target?.time ?? preparedTime))
+        }), let removed = trail.removeValue(forKey: key) {
+            cachedBytes -= removed.byteCount
+        }
+    }
+
+    private func remember(_ frame: ScrubPage.Frame) {
+        guard case .video = frame.content else { return }
+        let key = Int(frame.time)
+        guard trail[key] == nil else { return }
+        trimTrail(for: frame.byteCount)
+        guard cachedBytes + frame.byteCount <= Self.byteLimit else { return }
+        trail[key] = frame
+        cachedBytes += frame.byteCount
+    }
+
+    private func presentTrail(at time: Double, in clip: ClipSegment) {
+        let radius = min(5, abs(step) * 2)
+        let nearby = (Int(time - radius)...Int(time + radius)).compactMap { trail[$0] }
+        if let frame = nearby.filter({ contains($0.time, in: clip) && abs($0.time - time) <= radius })
+            .min(by: { abs($0.time - time) < abs($1.time - time) }) {
+            present(frame)
+        }
+    }
+
     // 保留各页连续的前缀。只裁低优先级页的尾部，续读才可以安全地从 last 开始。
     private func makeRoom(for cost: Int, in index: Int) -> Bool {
         guard cost <= Self.byteLimit, let rank = order.firstIndex(of: index) else { return false }
         if cachedBytes + cost <= Self.byteLimit { return true }
         for key in order.dropFirst(rank + 1).reversed() {
+            // 当前页和前方邻页优先于折返采样，其余远页优先退让。
+            if key == order[1] { trimTrail(for: cost) }
             while cachedBytes + cost > Self.byteLimit, let removed = pages[key]?.popLast() {
                 if loadingPage == key { stopLoading() }
                 completePages.remove(key)
@@ -321,6 +367,7 @@ final class MobileScrubPreview {
             }
             if cachedBytes + cost <= Self.byteLimit { break }
         }
+        trimTrail(for: cost)
         return cachedBytes + cost <= Self.byteLimit
     }
 
@@ -411,8 +458,15 @@ final class MobileScrubPreview {
             direction = step > 0 ? 1 : -1
         }
         target = (seconds, clip)
+        let wasFastMiss = fastMiss
+        fastMiss = fastMovement && !hasCachedFrame(at: seconds, in: clip)
+        if fastMiss != wasFastMiss { order.removeAll() }
         plan(around: seconds, direction: direction)
         let hit = presentCached()
+        if fastMiss {
+            presentTrail(at: seconds, in: clip)
+            loadNext()
+        }
         if hit { warmNextFrame(in: clip, at: seconds) }
         if !hit && randomRead == nil {
             readMissing(asset, fallback: fallback)
@@ -424,7 +478,8 @@ final class MobileScrubPreview {
         let center = windows.index(at: seconds)
         let sign = direction < 0 ? -1 : 1
         var wanted = [center]
-        for distance in 1...4 {
+        let reach = fastMovement ? 1 : 4
+        for distance in 1...reach {
             for key in [center + sign * distance, center - sign * distance]
                 where key >= 0 && windows.start(key) < windows.start(key + 1) {
                 wanted.append(key)
@@ -437,12 +492,31 @@ final class MobileScrubPreview {
             || !completePages.contains(center)) {
             stopLoading()
         }
-        for index in pages.keys where !wanted.contains(index) { evict(index) }
+        for index in pages.keys where !wanted.contains(index) { evict(index, keepSamples: fastMovement) }
         loadNext()
     }
 
     private func loadNext() {
         guard loading == nil, let asset, let center = order.first else { return }
+        // 单个在途读取不随每次跨页取消。下次触摸直接取最新目标，不排队追赶历史位置。
+        if fastMiss, let target {
+            let tolerance = min(5, abs(step))
+            loading = Task(priority: .userInitiated) { [weak self, reader] in
+                let frame = await reader.sample(at: target.time, tolerance: tolerance)
+                guard let self else { return }
+                self.loading = nil
+                if Task.isCancelled || !self.fastMiss {
+                    self.loadNext()
+                    return
+                }
+                if let frame, let latest = self.target, latest.clip.id == target.clip.id,
+                   self.contains(frame.time, in: latest.clip) {
+                    self.remember(frame)
+                    self.present(frame)
+                }
+            }
+            return
+        }
         let interactive = isScrubbing
         guard let index = order.first(where: {
             !completePages.contains($0) && (!interactive || $0 == center || $0 == center + direction)
@@ -542,8 +616,8 @@ final class MobileScrubPreview {
         let ready = nextImage?.time == frame.time ? nextImage?.image : nil
         guard let bitmap = ready ?? frame.makeImage() else { return false }
         if ready != nil { nextImage = nil }
-        // 细搓时用展开图替换原帧，同页反复折返无需再次转换。快滑保留紧凑格式。
-        if case .video = frame.content, abs(step) <= 0.050001, let key = order.first,
+        // 细搓时复用展开图。快滑刚减速时保留紧凑格式，避免展开图挤掉折返采样。
+        if trail.isEmpty, case .video = frame.content, abs(step) <= 0.050001, let key = order.first,
            let position = pages[key]?.firstIndex(where: { $0.time == frame.time }) {
             let expanded = ScrubPage.Frame(time: frame.time, content: .bitmap(bitmap))
             let extra = expanded.byteCount - frame.byteCount
@@ -567,9 +641,13 @@ final class MobileScrubPreview {
         }
         randomRead = Task { [weak self] in
             defer { if !Task.isCancelled { self?.randomRead = nil } }
-            if let index = self?.loadingPage, let start = self?.windows.start(index),
+            if self?.step == 0, let index = self?.loadingPage, let start = self?.windows.start(index),
                let time = self?.target?.time, abs(time - start) < 1 {
-                try? await Task.sleep(for: .milliseconds(100))
+                // 首次静止定位可等页首，手指一旦移动就让随机读取接手。
+                for _ in 0..<12 {
+                    guard !Task.isCancelled, self?.step == 0 else { break }
+                    try? await Task.sleep(for: .milliseconds(8))
+                }
             }
             while let request = self?.target, !Task.isCancelled {
                 if self?.presentCached() == true { return }
@@ -596,10 +674,13 @@ final class MobileScrubPreview {
     }
 
     // 集中释放一批预览图也可能超过一帧的预算，交给后台处理。
-    private func evict(_ index: Int) {
+    private func evict(_ index: Int, keepSamples: Bool = false) {
         completePages.remove(index)
         guard let frames = pages.removeValue(forKey: index), !frames.isEmpty else { return }
         cachedBytes -= frames.reduce(0) { $0 + $1.byteCount }
+        if keepSamples {
+            for frame in frames { remember(frame) }
+        }
         DispatchQueue.global(qos: .utility).async { withExtendedLifetime(frames) {} }
     }
 
@@ -613,6 +694,8 @@ final class MobileScrubPreview {
         cancelWarming()
         stopLoading()
         for index in pages.keys { evict(index) }
+        trail.removeAll()
+        cachedBytes = 0
         completePages.removeAll()
         order.removeAll()
     }
@@ -621,6 +704,9 @@ final class MobileScrubPreview {
         cancelWarming()
         stopLoading()
         order.removeAll()
+        fastMiss = false
+        for frame in trail.values { cachedBytes -= frame.byteCount }
+        trail.removeAll()
         step = 0
         direction = 0
         // 松手时若落点尚未解出，允许最后一次取图先显示，播放器就绪后再撤掉。

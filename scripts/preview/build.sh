@@ -12,6 +12,7 @@ mkdir -p "$run/home/Documents" "$run/home/Library/Caches"
 export TEST_RUNNER_CFFIXED_USER_HOME="$run/home"
 tests=(
   DecoderAndLoaderTests/testMobileScrub120
+  DecoderAndLoaderTests/testLongSwipeAudit
   DecoderAndLoaderTests/testMobileScrubReusesDisplayedFrames
   DecoderAndLoaderTests/testMobileScrubPreservesFineLinesAndColor
   DecoderAndLoaderTests/testMobileScrubKeepsUpdatingWhileWaveformIsPending
@@ -32,7 +33,7 @@ xcodebuild -project SpeedCut.xcodeproj -scheme SpeedCutMacTests \
   GENERATE_INFOPLIST_FILE=YES INFOPLIST_KEY_LSBackgroundOnly=YES CODE_SIGNING_ALLOWED=NO \
   'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) SPEEDCUT_REVIEW SPEEDCUT_PREVIEW_GATE' \
   SWIFT_OPTIMIZATION_LEVEL=-O "${selectors[@]}" test > "$run/test.log" 2>&1 || result=$?
-grep -E '^SCRUB120 |^Cache before return|: error:|^Test Case .* failed|^\*\* TEST' "$run/test.log" | head -35 || true
+grep -E '^STRESS |^SCRUB120 |^Cache before return|: error:|^Test Case .* failed|^\*\* TEST' "$run/test.log" | head -35 || true
 if [[ "$result" -ne 0 ]]; then tail -12 "$run/test.log"; exit "$result"; fi
 xcrun xcresulttool get test-results summary --path "$run/tests.xcresult" > "$run/summary.json"
 python3 - "$run" "${#tests[@]}" <<'PY'
