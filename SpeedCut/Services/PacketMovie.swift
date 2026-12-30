@@ -264,15 +264,20 @@ enum PacketMovie {
             }
         }
         guard next == parts.count else { throw Failure.unsupported }
+        // These edges are written serially in source order. Reuse the same decoder
+        // so each cut can seek without reopening and probing the entire source.
+        lazy var edgeDecoder = VideoDecoder(source)
         var encoded = [Int: Reader]()
         for (index, part) in parts.enumerated() where !part.copy {
+            guard !session.isCancelled, !Task.isCancelled else { throw MediaEngineError.exportCancelled }
+            guard let edgeDecoder else { throw Failure.unsupported }
             let range = part.range
             let clip = ClipSegment(id: ClipSegment.newID(), srcStart: range.start.seconds,
                                    srcEnd: range.end.seconds, markedDelete: false, tag: "")
             guard abs(clip.duration - range.duration.seconds) < 0.000001 else { throw Failure.unsupported }
             let url = work.appendingPathComponent("encoded_\(index).mp4")
             let done = Double(encoded.count)
-            try await DecodedExport.write(source: source, clips: [clip], output: url, videoOnly: true,
+            try await DecodedExport.write(source: source, clips: [clip], output: url, edgeDecoder: edgeDecoder,
                                           session: session) { progress(0.5 * (done + $0) / Double(edges.count)) }
             let edgeAsset = AVURLAsset(url: url)
             guard let edge = try await edgeAsset.loadTracks(withMediaType: .video).first

@@ -124,6 +124,34 @@ final class ExportTimingTests: XCTestCase {
         XCTAssertGreaterThan(copied.count, 2000)
     }
 
+    func testPacketMovieSeeksAcrossCutsAndChecksEachReference() async throws {
+        let source = try movie("alternating", [
+            "-f", "lavfi", "-i", "color=black:size=320x180:rate=24:duration=18",
+            "-vf", "negate=enable='between(t,6,12)'", "-c:v", "libx264", "-preset", "ultrafast",
+            "-bf", "0", "-g", "48", "-sc_threshold", "0"
+        ])
+        let asset = AVURLAsset(url: source)
+        let track = try await videoTrack(asset)
+        let clips = [clip(0.5, 5.5), clip(6.5, 11.5), clip(12.5, 17.5)]
+        let plan = await ExportTimeline.smartParts(source: source, track: track, clips: clips)
+        let parts = try XCTUnwrap(plan)
+        XCTAssertEqual(parts.filter { !$0.copy }.count, 6)
+        let work = directory.appendingPathComponent("edges")
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        let output = try await PacketMovie.write(source: source, asset: asset, video: track, parts: parts,
+            clips: clips, work: work, session: ActiveExportSessionBox(), progress: { _ in })
+        let timeline = try await ExportTimeline.native(asset: asset, clips: clips)
+        try await timeline.validate(output)
+        try await timeline.validatePictures(output, comparing: asset, clips: clips)
+        // Only the middle reference differs. Container duration and all cut times still match.
+        do {
+            try await timeline.validatePictures(output, comparing: asset, clips: [clips[0], clips[0], clips[2]])
+            XCTFail("Expected a mismatched middle picture to fail verification")
+        } catch MediaEngineError.exportFailed(let message) {
+            XCTAssertEqual(message, L10n.t("export.error.validation_failed"))
+        }
+    }
+
     func testPacketMovieRejectsReorderingBeforeEncodingEdges() async throws {
         // Repeat complete 100 s GOP sequences for long inputs without spending an hour encoding.
         for (bFrames, gop, repeats) in [(0, 24, 1), (2, 24, 6), (3, 120, 36), (6, 48, 1)] {

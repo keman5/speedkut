@@ -4,14 +4,15 @@ import VideoToolbox
 /// Encode only the selected ranges. Output chunks follow the same resume and stitching
 /// rules as native AVAssetExportSession chunks.
 enum DecodedExport {
-    static func write(source: URL, clips: [ClipSegment], output: URL, videoOnly: Bool = false,
+    static func write(source: URL, clips: [ClipSegment], output: URL, edgeDecoder: VideoDecoder? = nil,
                       session: ActiveExportSessionBox, progress: @escaping @Sendable (Double) -> Void) async throws {
         #if DEBUG
         session.recordDecodedWrite()
         #endif
         let invalid = MediaEngineError.exportFailed(L10n.t("error.unsupported_video"))
-        guard let decoder = VideoDecoder(source) else { throw invalid }
+        guard let decoder = edgeDecoder ?? VideoDecoder(source) else { throw invalid }
         let info = decoder.info
+        let videoOnly = edgeDecoder != nil
         let audio = info.hasAudio && !videoOnly ? SCOpen(source.path, true, nil) : nil
         defer { SCClose(audio) }
         if info.hasAudio && !videoOnly && audio == nil { throw invalid }

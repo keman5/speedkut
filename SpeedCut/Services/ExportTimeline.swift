@@ -217,7 +217,7 @@ struct ExportTimeline: Sendable {
             g.requestedTimeToleranceAfter = .zero
             return g
         }
-        func image(_ generator: AVAssetImageGenerator, at time: CMTime) async throws -> CGImage {
+        @Sendable func image(_ generator: AVAssetImageGenerator, at time: CMTime) async throws -> CGImage {
             try Task.checkCancellation()
             return try await withTaskCancellationHandler {
                 try await generator.image(at: time).image
@@ -233,6 +233,26 @@ struct ExportTimeline: Sendable {
             guard let result = VideoDecoder(url), result.info.isPQ == decoder.info.isPQ,
                   result.info.isHLG == decoder.info.isHLG else { throw Self.invalid }
         }
+        func reference(at time: CMTime) async throws -> CGImage? {
+            guard original != nil || decoder != nil else { return nil }
+            var offset = CMTime.zero
+            for clip in clips {
+                let range = Self.range(start: clip.srcStart, duration: clip.duration)
+                if time < offset + range.duration {
+                    if let original {
+                        return try await image(original, at: range.start + (time - offset))
+                    }
+                    // Core Graphics and the decoder map HDR to SDR differently.
+                    // The transfer check above protects HDR without comparing unlike images.
+                    guard let decoder, !decoder.info.isPQ, !decoder.info.isHLG else { return nil }
+                    let sourceTime = clip.srcStart + (time - offset).seconds
+                    guard let frame = decoder.image(at: sourceTime, maxSize: 128) else { throw Self.invalid }
+                    return frame
+                }
+                offset = offset + range.duration
+            }
+            return nil
+        }
         var positions = [Double]()
         for range in video {
             let margin = min(0.12, range.duration.seconds / 2)
@@ -245,31 +265,15 @@ struct ExportTimeline: Sendable {
             if session?.isCancelled == true { throw MediaEngineError.exportCancelled }
             let seconds = positions[i * (positions.count - 1) / max(1, count - 1)]
             let time = CMTime(seconds: seconds, preferredTimescale: 60_000)
-            let picture = try await image(output, at: time)
-            guard original != nil || decoder != nil else { continue }
-            var offset = CMTime.zero
-            for clip in clips {
-                let range = Self.range(start: clip.srcStart, duration: clip.duration)
-                if time < offset + range.duration {
-                    let reference: CGImage
-                    if let original {
-                        reference = try await image(original, at: range.start + (time - offset))
-                    } else if let decoder {
-                        // Core Graphics and the decoder map HDR to SDR differently.
-                        // The transfer check above protects HDR without comparing unlike images.
-                        if decoder.info.isPQ || decoder.info.isHLG { break }
-                        let sourceTime = clip.srcStart + (time - offset).seconds
-                        guard let frame = decoder.image(at: sourceTime, maxSize: 128) else { throw Self.invalid }
-                        reference = frame
-                    } else { throw Self.invalid }
-                    let actual = try Self.luma(picture)
-                    let expected = try Self.luma(reference)
-                    let error = zip(actual, expected).reduce(0) { $0 + abs(Int($1.0) - Int($1.1)) }
-                    guard error <= 48 * actual.count else { throw Self.invalid }
-                    break
-                }
-                offset = offset + range.duration
-            }
+            // Decode the reference while AVFoundation seeks to the matching output frame.
+            async let picture = image(output, at: time)
+            let reference = try await reference(at: time)
+            let frame = try await picture
+            guard let reference else { continue }
+            let actual = try Self.luma(frame)
+            let expected = try Self.luma(reference)
+            let error = zip(actual, expected).reduce(0) { $0 + abs(Int($1.0) - Int($1.1)) }
+            guard error <= 48 * actual.count else { throw Self.invalid }
         }
     }
 
