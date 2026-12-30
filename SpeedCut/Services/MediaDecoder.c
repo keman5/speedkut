@@ -555,7 +555,20 @@ static bool extractAudio(
 
     // A fresh demuxer already has the first packets buffered. Seeking to zero
     // on a delayed Matroska track can land in the following cluster instead.
-    while ((status = nextFrame(d)) == 0) {
+    // The fallback analysis may bridge isolated bad packets. Never certify a
+    // damaged stream as a complete playback cache, or swallow I/O/cancel errors.
+    int badPackets = 0, consecutive = 0;
+    int64_t gapStart = -1;
+    for (;;) {
+        status = nextFrame(d);
+        if (peaks && status == AVERROR_INVALIDDATA && ++badPackets <= 16 && ++consecutive <= 3) {
+            if (shouldCancel && shouldCancel(ctx)) { ok = false; break; }
+            if (gapStart < 0) gapStart = cursor;
+            continue;
+        }
+        if (status != 0) break;
+        consecutive = 0;
+        if (gapStart >= 0 && d->frame->best_effort_timestamp == AV_NOPTS_VALUE) { ok = false; break; }
         if ((iter == 0 || (iter & 7) == 0) && shouldCancel && shouldCancel(ctx)) {
             ok = false;
             break;
@@ -597,6 +610,13 @@ static bool extractAudio(
             int64_t ptsSample = sample >= (double)maxSamples ? maxSamples : llround(sample);
             if (ptsSample - cursor > 240) cursor = ptsSample;
         }
+        if (gapStart >= 0) {
+            // Keep the gap and its boundary bins out of silence detection.
+            int first = (int)(gapStart * bins / maxSamples);
+            int last = (int)(cursor * bins / maxSamples);
+            for (int i = first; i <= last && i < bins; ++i) peaks[i] = INFINITY;
+            gapStart = -1;
+        }
         if (cursor >= maxSamples) {
             status = AVERROR_EOF; // Audio can outlast the video timeline.
             break;
@@ -619,7 +639,7 @@ static bool extractAudio(
         }
     }
 
-    if (status != AVERROR_EOF) ok = false;
+    if (status != AVERROR_EOF || gapStart >= 0) ok = false;
     SwrContext *swr = d->resample;
     if (ok && swr && cursor < maxSamples) {
         int tailCap = swr_get_out_samples(swr, 0);

@@ -1,5 +1,7 @@
 /* App & Project List */
 "app.name" = "SpeedCut";
+"window.pin" = "Always on Top";
+"window.unpin" = "Turn Off Always on Top";
 "app.subtitle" = "Fast Scrubbing · Batch Trim";
 "lang.system" = "System Default";
 "lang.zh_hans" = "简体中文";
@@ -308,3 +310,6 @@
 "list.unlink" = "Remove from List";
 "list.unlink.title" = "Remove “%@” from the list?";
 "list.unlink.message" = "The project and its edits will be removed. The original video will stay in place.";
+
+"settings.decoder.licenses" = "Decoder licenses";
+"export.error.disk_space" = "Not enough free space to export. Free up space and try again.";

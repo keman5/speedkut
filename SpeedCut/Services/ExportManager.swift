@@ -460,7 +460,8 @@ final class ExportManager: ObservableObject {
 
         guard let sourceIdentity = await Self.readSource(sourceURL).identity, !Task.isCancelled, stillCurrent() else { throw EnqueueError.sourceUnavailable }
 
-        guard let expected = project.sourceFingerprint, sourceIdentity.fingerprint == expected else {
+        guard let expected = project.sourceFingerprint, sourceIdentity.fingerprint == expected,
+              project.sourceSample == nil || project.sourceSample == sourceIdentity.editSample else {
             throw EnqueueError.sourceChanged
         }
 
@@ -1133,6 +1134,16 @@ final class ExportManager: ObservableObject {
         defer { withExtendedLifetime(sourceAsset) {} }
         let supportsEditing = await sourceAsset.supportsEditing
         let needsDecoder = !supportsEditing
+        if snapshot.completedChunkIndices.isEmpty, snapshot.renderedFile == nil {
+            let duration = (try? await sourceAsset.load(.duration))?.seconds ?? 0
+            let kept = keptClips.reduce(0.0) { $0 + $1.duration }
+            let fraction = duration.isFinite && duration > 0 ? min(1, kept / duration) : 0
+            let estimate = Int64(exactly: ceil(Double(snapshot.sourceIdentity?.fileSize ?? 0) * fraction)) ?? 0
+            guard MediaDiskSpace.permits(estimate, in: jobDir) else {
+                markFailed(jobID: jobID, runToken: runToken, message: L10n.t("export.error.disk_space"))
+                return
+            }
+        }
         let timeline: ExportTimeline
         do {
             if needsDecoder {

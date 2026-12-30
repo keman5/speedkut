@@ -1826,6 +1826,9 @@ private struct SettingsView: View {
     @AppStorage(ExportManager.keepScreenAwakeKey) private var keepScreenAwake = true
     #endif
 
+    @State private var showDecoderLicenses = false
+    @State private var decoderLicenses = ""
+
     private var appVersion: String {
         (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
     }
@@ -2026,6 +2029,40 @@ private struct SettingsView: View {
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 11)
 
+                            rowDivider
+
+                            Button {
+                                showDecoderLicenses = true
+                            } label: {
+                                aboutRow(icon: "doc.text", color: ClipFlowTheme.iosBlue,
+                                         title: L10n.t("settings.decoder.licenses"), value: "›")
+                            }
+                            .buttonStyle(.plain)
+                            .sheet(isPresented: $showDecoderLicenses) {
+                                VStack(alignment: .leading, spacing: 14) {
+                                    HStack {
+                                        Text(L10n.t("settings.decoder.licenses")).font(.headline)
+                                        Spacer()
+                                        Button(L10n.t("common.ok")) { showDecoderLicenses = false }
+                                            .buttonStyle(.plain)
+                                    }
+                                    ScrollView {
+                                        Text(verbatim: decoderLicenses).font(.callout)
+                                            .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                                    }
+                                }
+                                .padding()
+                                #if os(macOS)
+                                .frame(width: 620, height: 500)
+                                #endif
+                                .task {
+                                    let text = await Task.detached(priority: .utility) {
+                                        Bundle.main.url(forResource: "DecoderLicenses", withExtension: "txt")
+                                            .flatMap { try? String(contentsOf: $0, encoding: .utf8) }
+                                    }.value
+                                    decoderLicenses = text ?? L10n.t("error.unknown")
+                                }
+                            }
                             rowDivider
 
                             aboutRow(

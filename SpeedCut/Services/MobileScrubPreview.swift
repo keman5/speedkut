@@ -84,8 +84,8 @@ private struct ScrubPixels: Sendable {
         self.height = height
         self.stride = stride
         self.bytes = data
-        uses709 = decoder.info.uses709Matrix
-        isP3 = decoder.info.isDisplayP3
+        uses709 = decoder.isHDR || decoder.info.uses709Matrix
+        isP3 = !decoder.isHDR && decoder.info.isDisplayP3
     }
 
     // 与解码器输出的有限范围及高清、标清色彩矩阵配对。
@@ -295,7 +295,7 @@ private actor ScrubPage {
     }
 
     private static func thumbnail(_ buffer: CVPixelBuffer, orientation: CGAffineTransform) -> CGImage? {
-        let raw = CIImage(cvPixelBuffer: buffer).transformed(by: orientation)
+        let raw = CIImage(cvPixelBuffer: buffer, options: [.toneMapHDRtoSDR: true]).transformed(by: orientation)
         let size = raw.extent.size
         let scale = min(1, MobileScrubPreview.maxEdge / max(size.width, size.height))
         let image = raw.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
@@ -487,10 +487,12 @@ final class MobileScrubPreview {
         if fastMiss != wasFastMiss { order.removeAll() }
         plan(around: seconds, direction: direction)
         let hit = presentCached()
-        if fastMiss {
+        // A fast swipe can stop between pages. Use the nearest retained sample
+        // while the accurate page and random reader catch up, including on reversal.
+        if !hit && direction != 0 && !trail.isEmpty {
             presentTrail(at: seconds, in: clip)
-            loadNext()
         }
+        if fastMiss { loadNext() }
         if hit { warmNextFrame(in: clip, at: seconds) }
         if !hit && randomRead == nil {
             readMissing(asset) { fallback($0 + input.offset) }
@@ -676,7 +678,11 @@ final class MobileScrubPreview {
             while let request = self?.target, !Task.isCancelled {
                 if self?.presentCached() == true { return }
                 let time = request.time
-                let tolerance = min(5.0, max(0.02, abs(self?.step ?? 0) * 4))
+                // After a fling the previous wide tolerance can return the same
+                // keyframe for many slow ticks. Bound it to one step on deceleration.
+                let stride = abs(self?.step ?? 0)
+                let slowing = stride < 0.1 && self?.trail.isEmpty == false
+                let tolerance = min(5.0, max(0.02, stride * (slowing ? 1 : 4)))
                 images.requestedTimeToleranceBefore = CMTime(
                     seconds: max(0, min(tolerance, time - request.clip.srcStart)), preferredTimescale: 60_000)
                 images.requestedTimeToleranceAfter = CMTime(

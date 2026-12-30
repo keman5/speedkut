@@ -237,6 +237,20 @@ final class ActiveExportSessionBox: @unchecked Sendable {
     }
 }
 
+enum MediaDiskSpace {
+    // Some file providers don't report capacity. Keep their normal write/error path.
+    static func permits(_ bytes: Int64, in folder: URL) -> Bool {
+        guard bytes >= 0 else { return false }
+        guard let available = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity else { return true }
+        return Int64(available) - 64 * 1024 * 1024 >= bytes
+    }
+
+    static func permitsProxy(seconds: Double, in folder: URL) -> Bool {
+        guard let bytes = Int64(exactly: ceil(seconds * 5_500_000 / 8 * 1.1)) else { return false }
+        return permits(bytes, in: folder)
+    }
+}
+
 enum MediaEngineError: LocalizedError {
     case noKeptClips
     case exportSessionCreationFailed
@@ -456,7 +470,7 @@ actor MediaEngine {
     // Decode the initial viewport even while dragging, then yield to scrubbing.
     private nonisolated static func shouldYieldAudio(after samples: Int) -> Bool {
         let gate = InteractionGate.shared
-        return gate.isActive && (samples >= 12 * 48_000 || gate.isExportActive)
+        return samples >= 12 * 48_000 && gate.isActive
     }
 
     // Subdivide each original silence-detection window into display bins, up
@@ -680,6 +694,11 @@ actor MediaEngine {
             return nil
         }
 
+        let duration: Double
+        if let decodedInfo { duration = decodedInfo.duration }
+        else if let time = try? await AVURLAsset(url: url).load(.duration) { duration = time.seconds }
+        else { return nil }
+        guard MediaDiskSpace.permitsProxy(seconds: duration, in: cacheDir) else { return nil }
         let tmpURL = cacheDir.appendingPathComponent("tmp_proxy_\(fp)_\(UUID().uuidString).mp4")
         try? fm.removeItem(at: tmpURL)
 
@@ -705,6 +724,14 @@ actor MediaEngine {
         }
     }
 
+    nonisolated static func waitForProxyRecovery() async -> Bool {
+        guard !Task.isCancelled, !canRunBackgroundMediaWork() else { return false }
+        repeat {
+            do { try await Task.sleep(for: .seconds(2)) } catch { return false }
+        } while !canRunBackgroundMediaWork() && !Task.isCancelled
+        return !Task.isCancelled
+    }
+
     nonisolated static func canRunBackgroundMediaWork() -> Bool {
         guard !Task.isCancelled else { return false }
         guard !InteractionGate.shared.isExportActive else { return false }
@@ -728,7 +755,7 @@ actor MediaEngine {
     nonisolated static func scrubWindow(for url: URL, cacheDir: URL, duration: Double,
                                        playhead: Double) async -> (url: URL, start: Double)? {
         let fp = sourceFingerprint(for: url)
-        guard duration > 60, canRunBackgroundMediaWork(),
+        guard duration > 60, canRunBackgroundMediaWork(), MediaDiskSpace.permitsProxy(seconds: 60, in: cacheDir),
               !FileManager.default.fileExists(atPath: proxyURL(in: cacheDir, fingerprint: fp).path) else { return nil }
         let start = floor(max(0, min(duration - 60, playhead - 30)))
         let file = cacheDir.appendingPathComponent("tmp_window_\(fp)_\(UUID().uuidString).mp4")
@@ -752,8 +779,9 @@ actor MediaEngine {
 
         guard let reader = try? AVAssetReader(asset: asset) else { return false }
         if let range { reader.timeRange = range }
+        let hdr = (try? await vTrack.load(.mediaCharacteristics))?.contains(.containsHDRVideo) == true
         let readSettings: [String: Any] = [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            kCVPixelBufferPixelFormatTypeKey as String: hdr ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
             kCVPixelBufferWidthKey as String: targetW,
             kCVPixelBufferHeightKey as String: targetH,
         ]
@@ -783,7 +811,7 @@ actor MediaEngine {
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(
             assetWriterInput: writerInput,
             sourcePixelBufferAttributes: [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                kCVPixelBufferPixelFormatTypeKey as String: hdr ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
                 kCVPixelBufferWidthKey as String: targetW,
                 kCVPixelBufferHeightKey as String: targetH,
             ]
@@ -820,7 +848,17 @@ actor MediaEngine {
             guard let sb = readerOutput.copyNextSampleBuffer() else { break }
             let pts = CMSampleBufferGetPresentationTimeStamp(sb)
             guard pts.isNumeric, let pb = CMSampleBufferGetImageBuffer(sb) else { cancelled = true; break }
-            if !adaptor.append(pb, withPresentationTime: pts) {
+            var output = pb
+            if hdr {
+                var mapped: CVPixelBuffer?
+                guard let pool = adaptor.pixelBufferPool,
+                      CVPixelBufferPoolCreatePixelBuffer(nil, pool, &mapped) == kCVReturnSuccess,
+                      let mapped else { cancelled = true; break }
+                let image = CIImage(cvPixelBuffer: pb, options: [.toneMapHDRtoSDR: true])
+                VideoDecoder.previewContext.render(image, to: mapped, bounds: image.extent, colorSpace: VideoDecoder.sRGB)
+                output = mapped
+            }
+            if !adaptor.append(output, withPresentationTime: pts) {
                 cancelled = true
                 break
             }
@@ -958,12 +996,21 @@ actor MediaEngine {
         guard url.isFileURL, bins > 0, !Task.isCancelled else { return [] }
         var peaks = [Float](repeating: 0, count: bins)
         let ok = SCExtractWaveform(url.path, duration, Int32(bins), &peaks, { _ in Task.isCancelled }, nil)
-        return ok && !Task.isCancelled ? normalizedPeaks(peaks) : []
+        guard ok, !Task.isCancelled else { return [] }
+        // A corrupt packet has unknown content. Treat it as speech, never silence.
+        let maximum = peaks.lazy.filter { $0.isFinite }.max() ?? 0
+        let gain: Float = 0.95 / max(0.001, maximum)
+        return peaks.map { $0.isFinite ? $0 * gain : 1 }
     }
 
     /// 自动识别静音低能量区间（返回原片起止时间数组）
     static func detectSilentRanges(waveform: [Float], duration: Double, threshold: Float = 0.14, minDuration: Double = 1.2) -> [(Double, Double)] {
         guard !waveform.isEmpty, duration > 1 else { return [] }
+        // Ignore isolated transients without raising the existing threshold in noisy clips.
+        let sorted = waveform.filter { $0.isFinite && $0 < 1 }.sorted()
+        guard !sorted.isEmpty else { return [] }
+        let reference = sorted[Int(Double(sorted.count - 1) * 0.95)]
+        let threshold = min(threshold, max(0.005, reference * threshold / 0.95))
         let binDur = duration / Double(waveform.count)
         var ranges: [(Double, Double)] = []
         var runStart: Int?
@@ -1162,8 +1209,8 @@ actor MediaEngine {
     }
 
     nonisolated private static func sanitizeBaseFileName(_ raw: String) -> String {
-        let withoutExt = URL(fileURLWithPath: raw).deletingPathExtension().lastPathComponent
-        let candidate = withoutExt.isEmpty ? raw : withoutExt
+        // Import already removed the extension. Dates and dotted titles are part of the stem.
+        let candidate = raw
         let illegal = CharacterSet(charactersIn: "/:\\?%*|\"<>")
             .union(.controlCharacters)
             .union(.newlines)
@@ -1987,12 +2034,20 @@ actor MediaEngine {
             return namedTempURL
 
         case .originalFolder(let folderURL):
-            let stagedURL = folderURL.appendingPathComponent(".speedcut_export_\(UUID().uuidString).\(ext)")
-            try? fm.removeItem(at: stagedURL)
+            // Use a system-managed temporary directory on the destination volume.
+            // A killed process must not strand hidden video copies next to user files.
+            let staging = try fm.url(for: .itemReplacementDirectory, in: .userDomainMask,
+                                     appropriateFor: folderURL, create: true)
+            defer { try? fm.removeItem(at: staging) }
+            let stagedURL = staging.appendingPathComponent("output.\(ext)")
             do {
                 do {
                     try fm.linkItem(at: stitchedURL, to: stagedURL)
                 } catch {
+                    if let stamp = ExportFileStamp(stitchedURL),
+                       !MediaDiskSpace.permits(Int64(stamp.size), in: staging) {
+                        throw MediaEngineError.exportFailed(L10n.t("export.error.disk_space"))
+                    }
                     try fm.copyItem(at: stitchedURL, to: stagedURL)
                 }
                 let size = (try? fm.attributesOfItem(atPath: stagedURL.path)[.size] as? NSNumber)?.int64Value ?? 0

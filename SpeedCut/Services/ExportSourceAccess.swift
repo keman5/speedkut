@@ -57,6 +57,20 @@ struct ExportSourceIdentity: Codable, Equatable, Sendable {
         )
     }
 
+    // For restoring edit decisions only. Export still validates the exact file identity.
+    var editSample: String? {
+        contentSampleHash.map { $0 + ":" + (middleSampleHash ?? "") }
+    }
+
+    static func editSample(for url: URL, fingerprint: String?) async -> String? {
+        guard let fingerprint else { return nil }
+        return await Task.detached(priority: .utility) {
+            guard let record = capture(for: url), record.fingerprint == fingerprint,
+                  Self.fingerprint(for: url) == fingerprint else { return nil }
+            return record.editSample
+        }.value
+    }
+
     func matches(url: URL) -> Bool {
         guard let current = Self.capture(for: url) else { return false }
         return matches(current)

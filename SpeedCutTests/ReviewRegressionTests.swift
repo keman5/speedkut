@@ -224,6 +224,62 @@ final class ReviewRegressionTests: XCTestCase {
         }
     }
 
+    func testDottedNameAndQuietSpeech() throws {
+        XCTAssertEqual(MediaEngine.nextVersionedURL(in: folder, baseFileName: "录制 2026.12.30").lastPathComponent,
+                       "录制 2026.12.30.mp4")
+        var levels = [Float](repeating: 0.05, count: 60)
+        levels[0] = 0.95
+        levels.append(contentsOf: repeatElement(0, count: 40))
+        let ranges = MediaEngine.detectSilentRanges(waveform: levels, duration: 5)
+        XCTAssertEqual(ranges.count, 1)
+        XCTAssertEqual(try XCTUnwrap(ranges.first).0, 3, accuracy: 0.01)
+        XCTAssertFalse(MediaDiskSpace.permits(Int64.max, in: folder))
+    }
+
+    func testDamagedAACPacketProtectsGapAndContinues() throws {
+        try movie(source)
+        let probe = Process(), pipe = Pipe()
+        let tool = ["/opt/homebrew/bin/ffprobe", "/usr/local/bin/ffprobe"].first { fm.isExecutableFile(atPath: $0) }
+        probe.executableURL = URL(fileURLWithPath: try XCTUnwrap(tool))
+        probe.arguments = ["-v", "error", "-select_streams", "a:0", "-show_entries",
+                           "packet=pos,size", "-of", "json", source.path]
+        probe.standardOutput = pipe
+        try probe.run()
+        let json = pipe.fileHandleForReading.readDataToEndOfFile()
+        probe.waitUntilExit()
+        let result = try XCTUnwrap(try JSONSerialization.jsonObject(with: json) as? [String: Any])
+        let packets = try XCTUnwrap(result["packets"] as? [[String: Any]])
+        let packet = try XCTUnwrap(packets.dropFirst(90).first)
+        let pos = try XCTUnwrap(Int(packet["pos"] as? String ?? ""))
+        let size = try XCTUnwrap(Int(packet["size"] as? String ?? ""))
+        var data = try Data(contentsOf: source)
+        data.resetBytes(in: pos..<(pos + size))
+        try data.write(to: source)
+        let peaks = MediaEngine.uncachedWaveform(for: source, duration: 4, bins: 400)
+        XCTAssertEqual(peaks.count, 400)
+        XCTAssertTrue(peaks.dropFirst(180).prefix(20).contains(1))
+        XCTAssertTrue(peaks.suffix(60).contains { $0 > 0.1 && $0 < 1 })
+    }
+
+    func testIdenticalReplacementRetainsEdit() async throws {
+        let library = store()
+        try movie(source)
+        let date = Date(timeIntervalSince1970: 1_750_000_000)
+        try fm.setAttributes([.modificationDate: date], ofItemAtPath: source.path)
+        try await library.selectFolder(folder)
+        let project = try XCTUnwrap(library.projects.first)
+        library.updateClips(projectID: project.id, clips: [clip(1, 3)])
+        try Data(contentsOf: source).write(to: source, options: .atomic)
+        try fm.setAttributes([.modificationDate: date], ofItemAtPath: source.path)
+        let reopened = store()
+        try await reopened.selectFolder(folder)
+        let item = try XCTUnwrap(reopened.projects.first)
+        XCTAssertNotEqual(item.sourceFingerprint, project.sourceFingerprint)
+        XCTAssertEqual(item.id, project.id)
+        XCTAssertEqual(item.clips.first?.srcStart, 1)
+        XCTAssertEqual(item.clips.first?.srcEnd, 3)
+    }
+
     func testSameMetadataReplacementInvalidatesEditsAndMedia() async throws {
         let library = store()
         try movie(source)
@@ -256,6 +312,13 @@ final class ReviewRegressionTests: XCTestCase {
         try await reopened.selectFolder(folder)
         let item = try XCTUnwrap(reopened.projects.first)
         XCTAssertFalse(item.hasEditedSpans, "Old 1...3 s edit attached to a different 4 s movie")
+        let backups = root.appendingPathComponent("Documents/ClipFlow/EditBackups")
+        let file = try XCTUnwrap(fm.contentsOfDirectory(at: backups, includingPropertiesForKeys: nil).first)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let saved = try decoder.decode(VideoProject.self, from: Data(contentsOf: file))
+        XCTAssertEqual(saved.clips.first?.srcStart, 1)
+        XCTAssertEqual(saved.clips.first?.srcEnd, 3)
     }
 
     func testLegacyMigrationWhenOtherFolderScannedFirst() async throws {
@@ -402,6 +465,13 @@ extension ReviewRegressionTests {
         XCTAssertFalse(engine.hasSamples(at: 0.5))
         engine.rejectStartForTesting = false
         engine.setInterrupted(false)
+        XCTAssertTrue(engine.hasSamples(at: 0.5))
+        engine.setInterrupted(true)
+        engine.rejectStartForTesting = true
+        engine.recoverAudio()
+        XCTAssertFalse(engine.hasSamples(at: 0.5))
+        engine.rejectStartForTesting = false
+        engine.recoverAudio()
         XCTAssertTrue(engine.hasSamples(at: 0.5))
         engine.stopForTesting()
         XCTAssertFalse(engine.hasSamples(at: 0.5))

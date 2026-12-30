@@ -1,5 +1,7 @@
 /* App & Project List */
 "app.name" = "轻剪";
+"window.pin" = "窗口置顶";
+"window.unpin" = "取消置顶";
 "app.subtitle" = "极速搓轨 · 批量删段";
 "lang.system" = "跟随系统";
 "lang.zh_hans" = "简体中文";
@@ -308,3 +310,6 @@
 "list.unlink" = "从列表移除";
 "list.unlink.title" = "从列表移除「%@」？";
 "list.unlink.message" = "将移除项目和剪辑记录，原视频保留在原处。";
+
+"settings.decoder.licenses" = "解码器开源许可";
+"export.error.disk_space" = "剩余空间不足，请清理空间后重新导出。";

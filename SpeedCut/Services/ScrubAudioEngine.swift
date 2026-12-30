@@ -64,6 +64,8 @@ final class MappedPCMFile: @unchecked Sendable {
         guard sampleCount >= 2, sampleCount <= Int.max / MemoryLayout<Float>.size else { return nil }
         let fm = FileManager.default
         try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        guard MediaDiskSpace.permits(Int64(sampleCount * MemoryLayout<Float>.size),
+                                     in: url.deletingLastPathComponent()) else { return nil }
 
         Self.publicationLock.lock()
         defer { Self.publicationLock.unlock() }
@@ -472,8 +474,7 @@ final class ScrubAudioEngine {
         interrupted = value
         if value {
             cancelPreview()
-            if let state = renderState,
-               SCAtomicLoadU64(&state.shared.pointee.mode) == ScrubAudioRenderState.modeScrub {
+            if let state = renderState {
                 SCAtomicStoreU64(&state.shared.pointee.mode, ScrubAudioRenderState.modePaused)
             }
             isReady = false
@@ -754,8 +755,28 @@ final class ScrubAudioEngine {
         renderState = nil
     }
 
-    func ensureRunning() {
-        guard !isTornDown, !interrupted, let node = sourceNode else { return }
+    // A suspended app may miss .ended. Only an explicit gesture or a foreground
+    // transition can retry activation. Never retry from the per-frame path.
+    func recoverAudio(foreground: Bool = false) {
+        guard !isTornDown else { return }
+        if !interrupted {
+            if !foreground { ensureRunning() }
+            return
+        }
+        #if os(iOS)
+        if foreground && AVAudioSession.sharedInstance().isOtherAudioPlaying { return }
+        #endif
+        engineNeedsReconnect = true
+        if sourceNode != nil {
+            ensureRunning(recovering: true)
+            if isReady { interrupted = false }
+        } else if startAudioSessionAndEngine(recovering: true) {
+            interrupted = false
+        }
+    }
+
+    func ensureRunning(recovering: Bool = false) {
+        guard !isTornDown, !interrupted || recovering, let node = sourceNode else { return }
         if engineNeedsReconnect {
             cancelPreview()
             if engine.isRunning { engine.stop() }
@@ -772,13 +793,13 @@ final class ScrubAudioEngine {
             engineNeedsReconnect = false
         }
         if !isReady || !engine.isRunning {
-            isReady = startAudioSessionAndEngine()
+            isReady = startAudioSessionAndEngine(recovering: recovering)
             if isReady { refreshCachedLatency() }
         }
     }
 
-    private func startAudioSessionAndEngine() -> Bool {
-        guard !interrupted else { return false }
+    private func startAudioSessionAndEngine(recovering: Bool = false) -> Bool {
+        guard !interrupted || recovering else { return false }
         #if SPEEDCUT_REVIEW
         if rejectStartForTesting { return false }
         #endif

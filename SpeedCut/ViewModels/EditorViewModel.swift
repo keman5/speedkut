@@ -411,6 +411,7 @@ final class EditorViewModel: ObservableObject {
                 await MainActor.run { [weak self] in
                     guard let self, !self.isTornDown, !Task.isCancelled else { return }
                     self.waveform = wave
+                    self.canSmartMark = !wave.isEmpty
                     self.isAnalyzingWave = false
                     self.scrubMediaReady = silent
                     self.schedulePreExport()
@@ -449,7 +450,7 @@ final class EditorViewModel: ObservableObject {
             await MainActor.run { [weak self] in
                 guard let self, !self.isTornDown, !Task.isCancelled else { return }
                 self.waveform = result
-                self.canSmartMark = completed
+                self.canSmartMark = !result.isEmpty
                 self.isAnalyzingWave = false
                 if completed { self.scrubAudio.finishStreaming(context, duration: duration) }
                 self.scrubMediaReady = completed && (attached || self.scrubAudio.isEngineRunning)
@@ -477,12 +478,18 @@ final class EditorViewModel: ObservableObject {
                         duration: 60, playhead: self.currentResolution?.srcTime ?? playhead)
                 }
             }
-            guard !Task.isCancelled,
-                  let full = await MediaEngine.generateAllIntraProxy(for: url, decodedInfo: nil, cacheDir: cache) else { return }
-            await MainActor.run { [weak self] in
-                guard let self, !self.isTornDown, !Task.isCancelled else { return }
-                self.seekChaser.mobilePreview.installProxy(full, for: self.asset, start: 0,
-                    duration: duration, playhead: self.currentResolution?.srcTime ?? playhead)
+            // Keep a single cancellable worker. A temporary gate can close before
+            // startup or during encoding. Permanent encoder failures must not loop.
+            while !Task.isCancelled {
+                if let full = await MediaEngine.generateAllIntraProxy(for: url, decodedInfo: nil, cacheDir: cache) {
+                    await MainActor.run { [weak self] in
+                        guard let self, !self.isTornDown, !Task.isCancelled else { return }
+                        self.seekChaser.mobilePreview.installProxy(full, for: self.asset, start: 0,
+                            duration: duration, playhead: self.currentResolution?.srcTime ?? playhead)
+                    }
+                    return
+                }
+                guard await MediaEngine.waitForProxyRecovery() else { return }
             }
         }
     }
@@ -838,7 +845,7 @@ final class EditorViewModel: ObservableObject {
         isPlaying = true
         if let res = currentResolution {
             let clip = clips[res.index]
-            scrubAudio.ensureRunning()
+            scrubAudio.recoverAudio()
             let useScrubAudio = scrubAudio.hasSamples(at: res.srcTime)
             activePlaybackClipIndex = res.index
             activePlaybackUsesScrubAudio = useScrubAudio
@@ -928,8 +935,12 @@ final class EditorViewModel: ObservableObject {
         requestExactSettleCoalesced()
     }
 
+    func recoverForegroundAudio() {
+        scrubAudio.recoverAudio(foreground: true)
+    }
+
     func beginScrub(initialDx: Double) {
-        scrubAudio.ensureRunning()
+        scrubAudio.recoverAudio()
         InteractionGate.shared.markActive()
         preExport.suspendForInteraction()
         cancelFingerHold()

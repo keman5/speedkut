@@ -237,6 +237,8 @@ private struct EditorContentView: View {
             if phase == .background {
                 vm.flushPersist()
                 vm.pause()
+            } else if phase == .active {
+                vm.recoverForegroundAudio()
             }
         }
         .sheet(isPresented: $showExportTasks) {

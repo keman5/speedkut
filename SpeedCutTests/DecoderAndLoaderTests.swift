@@ -831,6 +831,11 @@ extension DecoderAndLoaderTests {
                            "-x265-params", "colorprim=9:transfer=\(transfer == "smpte2084" ? 16 : 18):colormatrix=9:log-level=error", url.path])
             let input = try XCTUnwrap(VideoDecoder(url))
             XCTAssertTrue(input.info.isPQ || input.info.isHLG)
+            var luma = [UInt8](repeating: 0, count: 160 * 90)
+            var chroma = [UInt8](repeating: 0, count: 160 * 45)
+            XCTAssertTrue(input.readBiPlanar(at: 0.5, yPlane: &luma, yStride: 160,
+                                             uvPlane: &chroma, uvStride: 160, width: 160, height: 90))
+            XCTAssertGreaterThan(Int(luma.max() ?? 0) - Int(luma.min() ?? 0), 20)
             let output = tempDir.appendingPathComponent(transfer + ".mp4")
             let clip = ClipSegment(id: "hdr", srcStart: 0, srcEnd: 1, markedDelete: false, tag: "")
             try await DecodedExport.write(source: url, clips: [clip], output: output,

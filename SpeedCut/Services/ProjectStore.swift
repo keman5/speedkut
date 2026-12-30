@@ -500,6 +500,14 @@ final class ProjectStore: ObservableObject {
     }
     #endif
 
+    private func archiveEdits(_ project: VideoProject) throws {
+        let folder = rootDir.appendingPathComponent("EditBackups", isDirectory: true)
+        try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
+        guard Self.isLocalDirectory(folder) else { throw CocoaError(.fileWriteNoPermission) }
+        let url = folder.appendingPathComponent("\(project.id)-\(UUID()).json")
+        try writeLocalData(encoder.encode(project), to: url)
+    }
+
     func refreshFolder(markCompletedFileName: String? = nil) async {
         let folderURL = selectedFolderURL
         guard !indexLocked else { projects = []; return }
@@ -561,13 +569,27 @@ final class ProjectStore: ObservableObject {
                     adopted.append(legacyKey)
                 }
             }
-            if var existing = match {
+            if let previous = match {
+                var existing = previous
                 if !inFolder { existing.referencedPath = fileURL.path }
                 let newSize = metadata?.fileSize
                 let sizeChanged = existing.fileSize != nil && newSize != nil && existing.fileSize != newSize
                 let mtimeChanged = existing.sourceModifiedAt.map { abs(modDate.timeIntervalSince($0)) > 1.5 } ?? false
                 let identityChanged = fingerprint.map { existing.sourceFingerprint != nil && existing.sourceFingerprint != $0 } ?? false
-                let fileReplaced = identityChanged || sizeChanged || mtimeChanged || existing.duration <= 0
+                let changed = identityChanged || sizeChanged || mtimeChanged
+                let sample = changed || existing.sourceSample == nil
+                    ? await ExportSourceIdentity.editSample(for: fileURL, fingerprint: fingerprint)
+                    : existing.sourceSample
+                guard scanGeneration == generation, selectedFolderURL == folderURL else { return }
+                // A provider can temporarily refuse reads or swap the file mid-scan.
+                // Keep the last known identity until a later scan can compare it safely.
+                if changed && existing.sourceSample != nil && sample == nil {
+                    scanned.append(previous)
+                    continue
+                }
+                let sameContent = !sizeChanged && sample != nil && sample == existing.sourceSample
+                let fileReplaced = (changed && !sameContent) || existing.duration <= 0
+                existing.sourceSample = sample
                 existing.sourceFingerprint = fingerprint ?? existing.sourceFingerprint
                 existing.fileSize = newSize
                 existing.sourceModifiedAt = modDate
@@ -577,6 +599,16 @@ final class ProjectStore: ObservableObject {
                     let newDur = await MediaEngine.shared.duration(for: fileURL)
                     guard scanGeneration == generation, selectedFolderURL == folderURL else { return }
                     guard newDur.isFinite, newDur > 0.3 else { continue }
+                    // Never overwrite an edit made during the asynchronous scan.
+                    let current = savedProjectsByFile[key] ?? previous
+                    if current.updatedAt >= scanStarted { scanned.append(current); continue }
+                    do {
+                        try archiveEdits(current)
+                    } catch {
+                        indexWarning = "list.index.write_failed"
+                        return
+                    }
+                    existing.isCompleted = nil
                     existing.duration = newDur
                     existing.createdAt = modDate
                     existing.updatedAt = modDate
@@ -630,6 +662,7 @@ final class ProjectStore: ObservableObject {
                 tag: ""
             )
 
+            let sample = await ExportSourceIdentity.editSample(for: fileURL, fingerprint: fingerprint)
             let project = VideoProject(
                 id: id,
                 title: title,
@@ -641,6 +674,7 @@ final class ProjectStore: ObservableObject {
                 folderKey: folder,
                 fileSize: metadata?.fileSize,
                 sourceFingerprint: fingerprint,
+                sourceSample: sample,
                 sourceModifiedAt: modDate,
                 createdAt: modDate,
                 updatedAt: modDate,
@@ -1096,6 +1130,7 @@ final class ProjectStore: ObservableObject {
 
         project.folderKey = folderKey(folderURL)
         project.sourceFingerprint = ExportSourceIdentity.fingerprint(for: targetURL)
+        project.sourceSample = nil // Re-sample on the next scan after the restore transaction.
         guard saveIndex(restoring: project) else {
             // Keep the original trash record until the restored edits are durable.
             await Task.detached(priority: .utility) {

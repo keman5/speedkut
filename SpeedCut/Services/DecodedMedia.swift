@@ -1,4 +1,6 @@
 import AVFoundation
+import Accelerate
+import CoreImage
 import SwiftUI
 
 extension AVURLAsset {
@@ -26,7 +28,52 @@ extension AVURLAsset {
 final class VideoDecoder {
     static let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
     static let displayP3 = CGColorSpace(name: CGColorSpace.displayP3)!
-    var colorSpace: CGColorSpace { info.isDisplayP3 ? Self.displayP3 : Self.sRGB }
+    var isHDR: Bool { info.isPQ || info.isHLG }
+    var colorSpace: CGColorSpace { !isHDR && info.isDisplayP3 ? Self.displayP3 : Self.sRGB }
+
+    // Preserve PQ/HLG until Core Image maps the highlights. The native Main10
+    // export path requests hdr=true and never passes through this conversion.
+    static let previewContext = CIContext(options: [.cacheIntermediates: false])
+    private var hdrBuffer: CVPixelBuffer?
+
+    private func readSDR(at seconds: Double, into bytes: UnsafeMutableRawPointer,
+                         width: Int, height: Int, stride: Int) -> Bool {
+        guard width > 0, height > 0, stride >= width * 4 else { return false }
+        let w = (width + 1) & ~1, h = (height + 1) & ~1
+        if hdrBuffer.map({ CVPixelBufferGetWidth($0) != w || CVPixelBufferGetHeight($0) != h }) ?? true {
+            let options = [kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any]]
+            guard CVPixelBufferCreate(nil, w, h, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+                                      options as CFDictionary, &hdrBuffer) == kCVReturnSuccess,
+                  let buffer = hdrBuffer else { return false }
+            CVBufferSetAttachment(buffer, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_2020, .shouldPropagate)
+            CVBufferSetAttachment(buffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_2020, .shouldPropagate)
+            CVBufferSetAttachment(buffer, kCVImageBufferTransferFunctionKey,
+                info.isPQ ? kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ : kCVImageBufferTransferFunction_ITU_R_2100_HLG,
+                .shouldPropagate)
+        }
+        guard let buffer = hdrBuffer, CVPixelBufferLockBaseAddress(buffer, []) == kCVReturnSuccess else { return false }
+        let ok = SCReadVideoBiPlanar(handle, seconds, true,
+            CVPixelBufferGetBaseAddressOfPlane(buffer, 0)?.assumingMemoryBound(to: UInt8.self),
+            Int32(CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)),
+            CVPixelBufferGetBaseAddressOfPlane(buffer, 1)?.assumingMemoryBound(to: UInt8.self),
+            Int32(CVPixelBufferGetBytesPerRowOfPlane(buffer, 1)), Int32(w), Int32(h))
+        CVPixelBufferUnlockBaseAddress(buffer, [])
+        guard ok else { return false }
+        let image = CIImage(cvPixelBuffer: buffer, options: [.toneMapHDRtoSDR: true])
+        Self.previewContext.render(image, toBitmap: bytes, rowBytes: stride,
+            bounds: CGRect(x: 0, y: 0, width: width, height: height), format: .BGRA8, colorSpace: Self.sRGB)
+        return true
+    }
+
+    private static let rec709: vImage_ARGBToYpCbCr? = {
+        var range = vImage_YpCbCrPixelRange(Yp_bias: 16, CbCr_bias: 128, YpRangeMax: 235,
+                                            CbCrRangeMax: 240, YpMax: 235, YpMin: 16, CbCrMax: 240, CbCrMin: 16)
+        var conversion = vImage_ARGBToYpCbCr()
+        let status = vImageConvert_ARGBToYpCbCr_GenerateConversion(
+            kvImage_ARGBToYpCbCrMatrix_ITU_R_709_2, &range, &conversion,
+            kvImageARGB8888, kvImage420Yp8_CbCr8, vImage_Flags(kvImageNoFlags))
+        return status == kvImageNoError ? conversion : nil
+    }()
     let info: SCMediaInfo
     private let handle: OpaquePointer
 
@@ -49,6 +96,7 @@ final class VideoDecoder {
     func read(at seconds: Double, into bytes: UnsafeMutableRawPointer,
               width: Int, height: Int, stride: Int, fast: Bool = false) -> Bool {
         let time = max(0, min(seconds, info.duration - 1 / info.fps))
+        if isHDR { return readSDR(at: time, into: bytes, width: width, height: height, stride: stride) }
         if fast {
             return SCReadVideoFast(handle, time, bytes.assumingMemoryBound(to: UInt8.self),
                                    Int32(width), Int32(height), Int32(stride))
@@ -68,6 +116,22 @@ final class VideoDecoder {
         height: Int
     ) -> Bool {
         let time = max(0, min(seconds, info.duration - 1 / info.fps))
+        if !hdr && isHDR {
+            guard width > 0, height > 0, width % 2 == 0, height % 2 == 0,
+                  width <= 16384, height <= 16384, yStride >= width, uvStride >= width,
+                  var conversion = Self.rec709 else { return false }
+            let stride = (width * 4 + 63) & ~63
+            var data = Data(count: stride * height)
+            return data.withUnsafeMutableBytes { raw in
+                guard let base = raw.baseAddress, readSDR(at: time, into: base, width: width,
+                                                          height: height, stride: stride) else { return false }
+                var src = vImage_Buffer(data: base, height: UInt(height), width: UInt(width), rowBytes: stride)
+                var y = vImage_Buffer(data: yPlane, height: UInt(height), width: UInt(width), rowBytes: yStride)
+                var uv = vImage_Buffer(data: uvPlane, height: UInt(height / 2), width: UInt(width / 2), rowBytes: uvStride)
+                return vImageConvert_ARGB8888To420Yp8_CbCr8(&src, &y, &uv, &conversion, [3, 2, 1, 0],
+                    vImage_Flags(kvImageDoNotTile)) == kvImageNoError
+            }
+        }
         return SCReadVideoBiPlanar(
             handle,
             time, hdr,
