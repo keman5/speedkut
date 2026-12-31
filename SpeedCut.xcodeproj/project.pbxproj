@@ -69,7 +69,9 @@
 		936362686F71B6F50B69C36F /* ExportTasksSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = BAD61A4FE7B2876B63689798 /* ExportTasksSheet.swift */; };
 		973C6C0492633C5B35A66BA9 /* WindowPinTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 29400C677DFD944AAA61D3FB /* WindowPinTests.swift */; };
 		A17CA965FB453673304F5A9B /* DecodedExport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 44C34475F59D779A3D99B9C4 /* DecodedExport.swift */; };
+		A29068249C3144C0BD8541B9 /* ExportHistorySheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = FDC0F70DBB61730A5F3C1B27 /* ExportHistorySheet.swift */; };
 		AD8693142689C443841BD62E /* ExportTimingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF7AA6EA90A68B7D7D39CDDB /* ExportTimingTests.swift */; };
+		AE71608C5F5ED30C077442D9 /* ExportHistorySheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = FDC0F70DBB61730A5F3C1B27 /* ExportHistorySheet.swift */; };
 		AF8624D35F8846BA4338BC3B /* ProjectStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7FDB9921BE5494010CAE9DA7 /* ProjectStore.swift */; };
 		B563D138C8F7D23F92570DAA /* BatchOperationsSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4872AFC982D4DFEDC49C7AC6 /* BatchOperationsSheet.swift */; };
 		C1E7933E9DFFF33488A3B634 /* ClipFlowTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2A0FDE01C71C34AD0CFF02E8 /* ClipFlowTheme.swift */; };
@@ -176,6 +178,7 @@
 		F3271A4576D71505247FC66B /* ExportSourceAccess.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExportSourceAccess.swift; sourceTree = "<group>"; };
 		F581E05D51B1EA04A7D83683 /* ReviewRegressionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReviewRegressionTests.swift; sourceTree = "<group>"; };
 		FB0403558FDD334132EF2013 /* MediaCacheManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaCacheManager.swift; sourceTree = "<group>"; };
+		FDC0F70DBB61730A5F3C1B27 /* ExportHistorySheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExportHistorySheet.swift; sourceTree = "<group>"; };
 		FF79AE56D669B01B82CD4C78 /* SettingsSync.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsSync.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -302,6 +305,7 @@
 			children = (
 				4872AFC982D4DFEDC49C7AC6 /* BatchOperationsSheet.swift */,
 				A912EE0020ED8E8821A1CAB3 /* EditorRootView.swift */,
+				FDC0F70DBB61730A5F3C1B27 /* ExportHistorySheet.swift */,
 				BAD61A4FE7B2876B63689798 /* ExportTasksSheet.swift */,
 				296A24D5CD267ECFA92C7064 /* HeaderBarView.swift */,
 				A3CEBBCF2D3569DD46137775 /* PreviewStageView.swift */,
@@ -496,6 +500,7 @@
 				762FAEFD45FCA21E2D2D99D3 /* EditorRootView.swift in Sources */,
 				27A8C58006313CF1287C19A2 /* EditorViewModel.swift in Sources */,
 				DE62444F0602E43BA5B2DB6A /* ExportBackgroundTask.swift in Sources */,
+				A29068249C3144C0BD8541B9 /* ExportHistorySheet.swift in Sources */,
 				1E4723B7E6A7B1840825ABE4 /* ExportManager.swift in Sources */,
 				F77765D6D468AFF1E64EA1FF /* ExportSourceAccess.swift in Sources */,
 				0A1E829BCE7ABEF913E60B49 /* ExportTasksSheet.swift in Sources */,
@@ -539,6 +544,7 @@
 				DD8D4C42B525AEEDCD6F78A3 /* EditorRootView.swift in Sources */,
 				891828CCF8FCAD04F7252D7B /* EditorViewModel.swift in Sources */,
 				D4F3D6D24BFD0A0167053723 /* ExportBackgroundTask.swift in Sources */,
+				AE71608C5F5ED30C077442D9 /* ExportHistorySheet.swift in Sources */,
 				837A6883279DD46BD68EFC66 /* ExportManager.swift in Sources */,
 				0B5079E27729B27F377E9CBA /* ExportSourceAccess.swift in Sources */,
 				936362686F71B6F50B69C36F /* ExportTasksSheet.swift in Sources */,

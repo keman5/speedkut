@@ -327,3 +327,10 @@
 "export.history.title" = "历史导出片段（点击回退）";
 "export.history.item_summary" = "%@ · 保留 %d/%d 段（%@）";
 "toast.restored_export_snapshot" = "已回退至该次导出的片段状态（可撤销）";
+"export.history.sheet_title" = "导出记录";
+"export.history.latest_badge" = "上次导出";
+"export.history.default_name" = "第 %d 次导出";
+"export.history.action.restore" = "回退";
+"export.history.single_range" = "保留 1 段 · 原片 %@ – %@";
+"export.history.multi_summary" = "保留 %d/%d 段 · 标删 %d 段";
+"export.history.empty" = "暂无导出记录";

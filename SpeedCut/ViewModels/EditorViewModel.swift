@@ -160,6 +160,7 @@ final class EditorViewModel: ObservableObject {
     @Published var showZoomHud: Bool = false
     @Published var cutFlashToken: Int = 0
     @Published var showBatchModal: Bool = false
+    @Published var showExportHistory: Bool = false
     @Published var isExporting: Bool = false
     @Published var exportProgress: Double = 0
     @Published var exportTitle: String = L10n.t("export.title.running")

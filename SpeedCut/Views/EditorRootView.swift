@@ -152,7 +152,7 @@ private struct EditorContentView: View {
 
                     // 底部 100% 全宽一体化轨道（操作条位于最底部，方便单手大拇指操作）
                     VStack(spacing: 0) {
-                        TimelineTrackView(vm: vm, clock: vm.clock, blocked: vm.showBatchModal || showExportTasks || showShortcutSettings)
+                        TimelineTrackView(vm: vm, clock: vm.clock, blocked: vm.showBatchModal || vm.showExportHistory || showExportTasks || showShortcutSettings)
                         TrackToolbarView(
                             vm: vm,
                             isLandscape: isLandscape,
@@ -252,6 +252,10 @@ private struct EditorContentView: View {
         }
         .sheet(isPresented: $showExportTasks) {
             ExportTasksSheet(manager: ExportManager.shared)
+                .environmentObject(languageManager)
+        }
+        .sheet(isPresented: $vm.showExportHistory) {
+            ExportHistorySheet(vm: vm)
                 .environmentObject(languageManager)
         }
         .onDisappear {

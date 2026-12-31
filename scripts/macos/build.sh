@@ -41,13 +41,13 @@ xcodebuild -quiet -project "$root/SpeedCut.xcodeproj" \
   ARCHS="$(uname -m)" ONLY_ACTIVE_ARCH=YES ENABLE_HARDENED_RUNTIME=YES archive
 
 # Let Xcode provision the shared iCloud key-value store for Developer ID.
-options="$build_dir/ExportOptions.plist"
-plutil -create xml1 "$options"
-plutil -insert method -string developer-id "$options"
-plutil -insert signingStyle -string automatic "$options"
+export_options="$build_dir/ExportOptions.plist"
+plutil -create xml1 "$export_options"
+plutil -insert method -string developer-id "$export_options"
+plutil -insert signingStyle -string automatic "$export_options"
 xcodebuild -quiet -exportArchive -allowProvisioningUpdates \
   -archivePath "$build_dir/SpeedCutMac.xcarchive" \
-  -exportPath "$build_dir/Export" -exportOptionsPlist "$options"
+  -exportPath "$build_dir/Export" -exportOptionsPlist "$export_options"
 
 bash "$validate" "$app"
 codesign -dv "$app" 2>&1 | grep -E 'flags=.*runtime' >/dev/null

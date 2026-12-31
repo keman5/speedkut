@@ -327,3 +327,10 @@
 "export.history.title" = "Export Snapshots (Tap to Revert)";
 "export.history.item_summary" = "%@ · %d/%d kept (%@)";
 "toast.restored_export_snapshot" = "Reverted to exported clip state (undoable)";
+"export.history.sheet_title" = "Export History";
+"export.history.latest_badge" = "Latest";
+"export.history.default_name" = "Export #%d";
+"export.history.action.restore" = "Revert";
+"export.history.single_range" = "1 clip · Source %@ – %@";
+"export.history.multi_summary" = "%d/%d kept · %d marked";
+"export.history.empty" = "No Export History";

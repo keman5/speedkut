@@ -49,4 +49,14 @@ struct ExportClipSnapshot: Identifiable, Codable, Hashable {
     var markedDeleteCount: Int { clips.filter(\.markedDelete).count }
     var keptDuration: Double { clips.filter { !$0.markedDelete }.reduce(0) { $0 + $1.duration } }
     var totalDuration: Double { clips.reduce(0) { $0 + $1.duration } }
+
+    var thumbnailSampleTime: Double {
+        guard let first = clips.first(where: { !$0.markedDelete }) ?? clips.first else { return 0 }
+        return first.srcStart + min(1.0, first.duration * 0.25)
+    }
+
+    var firstKeptRange: (start: Double, end: Double)? {
+        guard let first = clips.first(where: { !$0.markedDelete }) else { return nil }
+        return (first.srcStart, first.srcEnd)
+    }
 }

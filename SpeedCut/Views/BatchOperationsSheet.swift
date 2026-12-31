@@ -123,13 +123,16 @@ struct BatchOperationsSheet: View {
                     .opacity(vm.hasAnyCuts ? 1.0 : 0.35)
 
                 if !vm.exportSnapshots.isEmpty {
-                    Menu {
-                        ExportHistoryMenuContent(vm: vm)
+                    Button {
+                        vm.showBatchModal = false
+                        vm.showExportHistory = true
                     } label: {
                         HStack(spacing: 3) {
                             Image(systemName: "clock.arrow.circlepath")
                                 .font(.system(size: 9.5, weight: .semibold))
-                            Text(L10n.t("header.export_history"))
+                            Text(vm.exportSnapshots.count > 1
+                                 ? "\(L10n.t("header.export_history")) (\(vm.exportSnapshots.count))"
+                                 : L10n.t("header.export_history"))
                                 .font(.system(size: 10.5, weight: .semibold))
                         }
                         .foregroundStyle(ClipFlowTheme.textPrimary)
@@ -142,7 +145,7 @@ struct BatchOperationsSheet: View {
                         )
                         .clipShape(RoundedRectangle(cornerRadius: 7))
                     }
-                    .menuStyle(.borderlessButton)
+                    .buttonStyle(.plain)
                     .fixedSize()
                 }
 
