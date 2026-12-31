@@ -180,6 +180,7 @@
 "export.dest.folder" = "导出到原路径";
 "export.dest.photos" = "导出到相册";
 "export.delete_original" = "导出并删除原文件";
+"export.by_segment" = "按分段导出";
 "export.title.running" = "正在导出保留片段...";
 "export.subtitle.running" = "硬件加速无损封装中，请稍候...";
 "export.title.done" = "导出完成，已保存至相册";
@@ -254,6 +255,7 @@
 
 /* Background Export Queue */
 "export.toast.queued" = "已加入后台导出队列，可继续剪辑";
+"export.toast.queued_segments" = "已按分段加入 %d 个导出任务（_0, _1, ...）";
 "export.error.source_missing" = "源视频文件不存在，无法继续导出";
 "export.tasks.title" = "导出任务";
 "export.tasks.clear_completed" = "清除已完成";

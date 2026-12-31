@@ -180,6 +180,7 @@
 "export.dest.folder" = "Export to Original Path";
 "export.dest.photos" = "Export to Photos";
 "export.delete_original" = "Delete original after export";
+"export.by_segment" = "Export by segment";
 "export.title.running" = "Exporting kept clips...";
 "export.subtitle.running" = "Hardware-accelerated remuxing, please wait...";
 "export.title.done" = "Export complete, saved to Photos";
@@ -254,6 +255,7 @@
 
 /* Background Export Queue */
 "export.toast.queued" = "Added to background export queue — keep editing!";
+"export.toast.queued_segments" = "Queued %d segment export jobs (_0, _1, ...)";
 "export.error.source_missing" = "Source video file is missing and cannot be exported.";
 "export.tasks.title" = "Export Tasks";
 "export.tasks.clear_completed" = "Clear Done";

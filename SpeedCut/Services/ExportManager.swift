@@ -442,10 +442,14 @@ final class ExportManager: ObservableObject {
         keptClips: [ClipSegment],
         destination: ExportDestination,
         deleteOriginalAfterExport: Bool,
+        baseFileNameOverride: String? = nil,
+        titleOverride: String? = nil,
         stillCurrent: () -> Bool = { true }
     ) async -> ExportJob? {
         try? await enqueueChecked(project: project, sourceURL: sourceURL, keptClips: keptClips,
                                   destination: destination, deleteOriginalAfterExport: deleteOriginalAfterExport,
+                                  baseFileNameOverride: baseFileNameOverride,
+                                  titleOverride: titleOverride,
                                   stillCurrent: stillCurrent)
     }
 
@@ -455,6 +459,8 @@ final class ExportManager: ObservableObject {
         keptClips: [ClipSegment],
         destination: ExportDestination,
         deleteOriginalAfterExport: Bool,
+        baseFileNameOverride: String? = nil,
+        titleOverride: String? = nil,
         stillCurrent: () -> Bool = { true }
     ) async throws -> ExportJob {
         guard !manifestLocked else { throw EnqueueError.manifest }
@@ -508,8 +514,8 @@ final class ExportManager: ObservableObject {
         let job = ExportJob(
             id: UUID(),
             projectID: project.id,
-            title: project.title,
-            baseFileName: project.originalBaseName ?? project.title,
+            title: titleOverride ?? project.title,
+            baseFileName: baseFileNameOverride ?? project.originalBaseName ?? project.title,
             sourceFilePath: sourceURL.path,
             destinationType: destType,
             destinationFolderPath: destPath,

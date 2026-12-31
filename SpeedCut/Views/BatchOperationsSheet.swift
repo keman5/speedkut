@@ -166,8 +166,24 @@ struct BatchOperationsSheet: View {
             }
             .frame(minHeight: 70, maxHeight: isLandscape ? 140 : 320)
 
-            // 导出并删除原文件 & 导出并返回选项（永久记住勾选状态）
+            // 按分段导出、导出并删除原文件 & 导出并返回选项（永久记住勾选状态）
             HStack(spacing: 14) {
+                Button {
+                    vm.exportBySegment.toggle()
+                } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: vm.exportBySegment ? "checkmark.square.fill" : "square")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(vm.exportBySegment ? ClipFlowTheme.iosBlue : ClipFlowTheme.textMuted)
+                        Text(L10n.t("export.by_segment"))
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(vm.exportBySegment ? .white : ClipFlowTheme.textSecondary)
+                    }
+                    .contentShape(Rectangle())
+                    .padding(.vertical, 2)
+                }
+                .buttonStyle(.plain)
+
                 Button {
                     vm.deleteOriginalAfterExport.toggle()
                 } label: {
@@ -183,6 +199,8 @@ struct BatchOperationsSheet: View {
                     .padding(.vertical, 2)
                 }
                 .buttonStyle(.plain)
+                .disabled(vm.exportBySegment)
+                .opacity(vm.exportBySegment ? 0.45 : 1.0)
 
                 Button {
                     vm.returnHomeAfterExport.toggle()

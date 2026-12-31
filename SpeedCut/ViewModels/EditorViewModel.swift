@@ -68,6 +68,7 @@ final class EditorViewModel: ObservableObject {
     private var lastExportedToFolder: Bool = false
     private static let deleteOriginalPrefKey = PreferenceKey.deleteOriginal.rawValue
     private static let returnHomePrefKey = PreferenceKey.returnHomeAfterExport.rawValue
+    private static let exportBySegmentPrefKey = PreferenceKey.exportBySegment.rawValue
     private var persistWorkItem: DispatchWorkItem?
     private var persistZoomWorkItem: DispatchWorkItem?
     private var loadWaveTask: Task<Void, Never>?
@@ -177,6 +178,11 @@ final class EditorViewModel: ObservableObject {
     @Published var returnHomeAfterExport: Bool = (UserDefaults.standard.object(forKey: EditorViewModel.returnHomePrefKey) as? Bool) ?? true {
         didSet {
             UserDefaults.standard.set(returnHomeAfterExport, forKey: Self.returnHomePrefKey)
+        }
+    }
+    @Published var exportBySegment: Bool = (UserDefaults.standard.object(forKey: EditorViewModel.exportBySegmentPrefKey) as? Bool) ?? false {
+        didSet {
+            UserDefaults.standard.set(exportBySegment, forKey: Self.exportBySegmentPrefKey)
         }
     }
 
@@ -327,6 +333,9 @@ final class EditorViewModel: ObservableObject {
             }
             if keys.contains(.returnHomeAfterExport) {
                 self.returnHomeAfterExport = (UserDefaults.standard.object(forKey: Self.returnHomePrefKey) as? Bool) ?? true
+            }
+            if keys.contains(.exportBySegment) {
+                self.exportBySegment = UserDefaults.standard.bool(forKey: Self.exportBySegmentPrefKey)
             }
         }
     }
@@ -2029,6 +2038,7 @@ final class EditorViewModel: ObservableObject {
         defer { preparingExport = false }
         let snapshot = clips
         let replace = deleteOriginalAfterExport
+        let bySegment = exportBySegment
         let kept = clips.filter { !$0.markedDelete }
         guard !kept.isEmpty else {
             toast(L10n.t("toast.keep_at_least_one"))
@@ -2036,6 +2046,66 @@ final class EditorViewModel: ObservableObject {
         }
 
         let manager = manager ?? .shared
+        let destType: String
+        switch destination {
+        case .photos: destType = "photos"
+        case .originalFolder: destType = "folder"
+        }
+
+        if bySegment {
+            let rawBase = project.originalBaseName ?? project.title
+            var queuedJobs: [ExportJob] = []
+            for (index, clip) in kept.enumerated() {
+                let queued: ExportJob
+                do {
+                    queued = try await manager.enqueueChecked(
+                        project: project,
+                        sourceURL: videoURL,
+                        keptClips: [clip],
+                        destination: destination,
+                        // 分段导出期间禁止单个分段任务提前删除原文件，以免后续分段读取失败
+                        deleteOriginalAfterExport: false,
+                        baseFileNameOverride: "\(rawBase)_\(index)",
+                        titleOverride: "\(project.title)_\(index)",
+                        stillCurrent: { !self.isTornDown && self.clips == snapshot && self.exportBySegment == bySegment }
+                    )
+                } catch {
+                    guard !isTornDown else { return }
+                    haptics.notifyWarning()
+                    switch error {
+                    case ExportManager.EnqueueError.manifest: toast(L10n.t("export.error.save_manifest"))
+                    case ExportManager.EnqueueError.sourceChanged: toast(L10n.t("export.error.source_identity_mismatch"))
+                    default: toast(L10n.t("export.error.source_unavailable"))
+                    }
+                    if queuedJobs.isEmpty { return }
+                    break
+                }
+                queuedJobs.append(queued)
+                let exportSnap = ExportClipSnapshot(
+                    id: queued.id,
+                    exportedAt: Date(),
+                    clips: snapshot,
+                    currentTime: currentTime,
+                    selectedDeleteIDs: selectedDeleteIDs,
+                    destinationType: destType,
+                    outputFileName: nil
+                )
+                exportSnapshots.removeAll { $0.id == exportSnap.id }
+                exportSnapshots.insert(exportSnap, at: 0)
+                persistExportSnapshot?(exportSnap)
+            }
+            guard !queuedJobs.isEmpty else { return }
+            showBatchModal = false
+            haptics.notifySuccess()
+            if returnHomeAfterExport {
+                returnHome(onClose: onCloseEditor)
+            } else {
+                flushPersist()
+                toast(L10n.f("export.toast.queued_segments", queuedJobs.count))
+            }
+            return
+        }
+
         let previous = manager.jobs.map(\.id)
         let queued: ExportJob
         do {
@@ -2061,11 +2131,6 @@ final class EditorViewModel: ObservableObject {
             haptics.notifyWarning()
             toast(L10n.t("export.error.already_queued"))
             return
-        }
-        let destType: String
-        switch destination {
-        case .photos: destType = "photos"
-        case .originalFolder: destType = "folder"
         }
         let exportSnap = ExportClipSnapshot(
             id: queued.id,

@@ -143,9 +143,13 @@ struct TrackToolbarView: View {
                 Label(L10n.t("export.dest.photos"), systemImage: "photo.on.rectangle")
             }
             Divider()
+            Toggle(isOn: $vm.exportBySegment) {
+                Label(L10n.t("export.by_segment"), systemImage: "square.split.2x1")
+            }
             Toggle(isOn: $vm.deleteOriginalAfterExport) {
                 Label(L10n.t("export.delete_original"), systemImage: "trash")
             }
+            .disabled(vm.exportBySegment)
             Toggle(isOn: $vm.returnHomeAfterExport) {
                 Label(L10n.t("export.return_home"), systemImage: "arrow.uturn.backward")
             }

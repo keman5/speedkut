@@ -11,6 +11,7 @@ enum PreferenceKey: String, CaseIterable {
     case hideCovers = "speedcut.projectList.hideCovers"
     case deleteOriginal = "speedcut.export.deleteOriginalAfterExport"
     case returnHomeAfterExport = "speedcut.export.returnHomeAfterExport"
+    case exportBySegment = "speedcut.export.bySegment"
     case jsonTimeBasedOnOriginal = "speedcut.export.jsonTimeBasedOnOriginal"
     case keepAwake = "speedcut.export.keepScreenAwake"
     case shortcuts = "clipflow.shortcuts.v3"
@@ -24,7 +25,7 @@ enum PreferenceKey: String, CaseIterable {
             guard let raw = value as? String, ProjectSort.Field(rawValue: raw) != nil else { return nil }
         case .filter:
             guard let raw = value as? String, ProjectFilter(rawValue: raw) != nil else { return nil }
-        case .sortAscending, .hideCovers, .deleteOriginal, .returnHomeAfterExport, .jsonTimeBasedOnOriginal, .keepAwake:
+        case .sortAscending, .hideCovers, .deleteOriginal, .returnHomeAfterExport, .exportBySegment, .jsonTimeBasedOnOriginal, .keepAwake:
             guard CFGetTypeID(value) == CFBooleanGetTypeID() else { return nil }
         case .shortcuts:
             guard let data = value as? Data, data.count < 16384,
