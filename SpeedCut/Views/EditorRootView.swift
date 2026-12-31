@@ -154,7 +154,7 @@ private struct EditorContentView: View {
                         )
                     }
                     #if os(macOS)
-                    .frame(height: (isLandscape ? 162 : 192) + TimelineFilmstrip.height)
+                    .frame(height: isLandscape ? 214 : 244)
                     #else
                     .frame(height: isLandscape ? 162 : 192)
                     #endif

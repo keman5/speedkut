@@ -610,7 +610,7 @@ extension DecoderAndLoaderTests {
     @MainActor
     private func captureTimeline(_ vm: EditorViewModel, name: String, toolbar: Bool = false) throws -> NSBitmapImageRep {
         // ImageRenderer can't capture a live Canvas. Host it offscreen.
-        let size = CGSize(width: toolbar ? 860 : 520, height: toolbar ? 174 : 132)
+        let size = CGSize(width: toolbar ? 860 : 520, height: toolbar ? 214 : 172)
         let host = NSHostingView(rootView: VStack(spacing: 0) {
             TimelineTrackView(vm: vm, clock: vm.clock)
             if toolbar {
@@ -718,11 +718,11 @@ extension DecoderAndLoaderTests {
         let bitmap = try captureTimeline(vm, name: "Waveform before full analysis")
         // The macOS filmstrip occupies the top of the track. Preserve the
         // original 12 pt distance from the waveform axis and check both halves.
-        let center = (18 + Int(TimelineFilmstrip.height) + 132 - 16) / 2
+        let center = (18 + Int(TimelineFilmstrip.height) + 172 - 16) / 2
         for row in [center - 12, center + 12] {
             func blue(at point: Int) throws -> CGFloat {
                 let color = try XCTUnwrap(bitmap.colorAt(x: point * bitmap.pixelsWide / 520,
-                                                         y: bitmap.pixelsHigh * row / 132)?.usingColorSpace(.sRGB))
+                                                         y: bitmap.pixelsHigh * row / 172)?.usingColorSpace(.sRGB))
                 return color.blueComponent
             }
             // At 160 pt/s the 300 ms burst runs from x=244 to 292.

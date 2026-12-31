@@ -1415,14 +1415,14 @@ private actor FilmstripReader {
         }
         let key = NSNumber(value: time)
         if let image = cache.object(forKey: key) { return image }
-        guard let image = decoder?.image(at: time, maxSize: 192) else { return nil }
+        guard let image = decoder?.image(at: time, maxSize: 260) else { return nil }
         cache.setObject(image, forKey: key)
         return image
     }
 }
 
 enum TimelineFilmstrip {
-    static let height: CGFloat = 52
+    static let height: CGFloat = 76
     struct Tile {
         let time: Double
         let rect: CGRect
@@ -1430,7 +1430,7 @@ enum TimelineFilmstrip {
 
     static func tiles(clips: [ClipSegment], offset: CGFloat, viewport: CGFloat, scale: CGFloat) -> [Tile] {
         guard scale.isFinite, scale > 0, offset.isFinite else { return [] }
-        let width: CGFloat = 88
+        let width: CGFloat = 130
         var result = [Tile]()
         var start = 0.0
         for clip in clips {
