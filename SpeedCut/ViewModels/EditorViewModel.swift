@@ -49,6 +49,7 @@ struct ScrubFrameClock {
 @MainActor
 final class EditorViewModel: ObservableObject {
     // 常量（对齐原型参数）
+    static let maxUndoHistory = 200
     let maxZoom: Double = 8.0
     let basePxPerSec: Double = 20.0
 
@@ -58,12 +59,17 @@ final class EditorViewModel: ObservableObject {
     let sourceFolderURL: URL?
     let cacheDir: URL?
     private let persist: ([ClipSegment]) -> Void
+    private let persistZoom: ((Double, Bool) -> Void)?
+    private let persistHistory: (([HistorySnapshot], [HistorySnapshot]) -> Void)?
+    private let persistExportSnapshot: ((ExportClipSnapshot) -> Void)?
     private let onExportedToFolder: ((URL, Bool) -> Void)?
     private let onDeleteOriginal: (() -> Void)?
     private let onRestoreOriginal: (() -> Void)?
     private var lastExportedToFolder: Bool = false
     private static let deleteOriginalPrefKey = PreferenceKey.deleteOriginal.rawValue
+    private static let returnHomePrefKey = PreferenceKey.returnHomeAfterExport.rawValue
     private var persistWorkItem: DispatchWorkItem?
+    private var persistZoomWorkItem: DispatchWorkItem?
     private var loadWaveTask: Task<Void, Never>?
     private var scrubWindowURL: URL?
     private var loadProxyTask: Task<Void, Never>?
@@ -167,10 +173,16 @@ final class EditorViewModel: ObservableObject {
             UserDefaults.standard.set(deleteOriginalAfterExport, forKey: Self.deleteOriginalPrefKey)
         }
     }
+    @Published var returnHomeAfterExport: Bool = (UserDefaults.standard.object(forKey: EditorViewModel.returnHomePrefKey) as? Bool) ?? true {
+        didSet {
+            UserDefaults.standard.set(returnHomeAfterExport, forKey: Self.returnHomePrefKey)
+        }
+    }
 
-    // 撤销 / 重做
+    // 撤销 / 重做与导出快照
     @Published private(set) var undoStack: [HistorySnapshot] = []
     @Published private(set) var redoStack: [HistorySnapshot] = []
+    @Published private(set) var exportSnapshots: [ExportClipSnapshot] = []
 
     // VSync 帧循环与惯性（平时完全暂停，0 空闲开销）
     private var displayLink: CADisplayLink?
@@ -231,6 +243,9 @@ final class EditorViewModel: ObservableObject {
         sourceFolderURL: URL? = nil,
         cacheDir: URL? = nil,
         persist: @escaping ([ClipSegment]) -> Void,
+        persistZoom: ((Double, Bool) -> Void)? = nil,
+        persistHistory: (([HistorySnapshot], [HistorySnapshot]) -> Void)? = nil,
+        persistExportSnapshot: ((ExportClipSnapshot) -> Void)? = nil,
         onExportedToFolder: ((URL, Bool) -> Void)? = nil,
         onDeleteOriginal: (() -> Void)? = nil,
         onRestoreOriginal: (() -> Void)? = nil
@@ -243,6 +258,9 @@ final class EditorViewModel: ObservableObject {
         self.sourceFolderURL = sourceFolderURL
         self.cacheDir = cacheDir
         self.persist = persist
+        self.persistZoom = persistZoom
+        self.persistHistory = persistHistory
+        self.persistExportSnapshot = persistExportSnapshot
         self.onExportedToFolder = onExportedToFolder
         self.onDeleteOriginal = onDeleteOriginal
         self.onRestoreOriginal = onRestoreOriginal
@@ -265,6 +283,23 @@ final class EditorViewModel: ObservableObject {
         self.asset = asset
         self.decodedPreview = source.decoder.map { DecodedPreview(decoder: $0) }
 
+        if let savedZoom = project.timelineZoom, savedZoom.isFinite, savedZoom > 0 {
+            let minimum = min(1, 80 / (max(0.1, self.totalDuration) * basePxPerSec))
+            self.manualZoom = max(minimum, min(maxZoom, savedZoom))
+        }
+        if let savedFits = project.timelineFits {
+            self.fitsTimeline = savedFits
+        }
+        if let savedUndo = project.undoStack, !savedUndo.isEmpty {
+            self.undoStack = Array(savedUndo.suffix(Self.maxUndoHistory))
+        }
+        if let savedRedo = project.redoStack, !savedRedo.isEmpty {
+            self.redoStack = Array(savedRedo.suffix(Self.maxUndoHistory))
+        }
+        if let savedExports = project.exportSnapshots, !savedExports.isEmpty {
+            self.exportSnapshots = savedExports
+        }
+
         // 初始不静音 AVPlayer，直到 ScrubAudioEngine 已解码出覆盖播放头的 PCM 样本才接管并静音 AVPlayer，避免任何时期无声
         self.player.isMuted = false
         self.player.automaticallyWaitsToMinimizeStalling = false
@@ -285,8 +320,13 @@ final class EditorViewModel: ObservableObject {
         if let first = clips.first, first.srcStart > 0 { seekExactNow() }
         loadMedia(decodedInfo: source.decoder?.info)
         preferenceObserver = SettingsSync.shared.applied.sink { [weak self] keys in
-            guard let self, !self.isTornDown, keys.contains(.deleteOriginal) else { return }
-            self.deleteOriginalAfterExport = UserDefaults.standard.bool(forKey: Self.deleteOriginalPrefKey)
+            guard let self, !self.isTornDown else { return }
+            if keys.contains(.deleteOriginal) {
+                self.deleteOriginalAfterExport = UserDefaults.standard.bool(forKey: Self.deleteOriginalPrefKey)
+            }
+            if keys.contains(.returnHomeAfterExport) {
+                self.returnHomeAfterExport = (UserDefaults.standard.object(forKey: Self.returnHomePrefKey) as? Bool) ?? true
+            }
         }
     }
 
@@ -575,9 +615,12 @@ final class EditorViewModel: ObservableObject {
     private func schedulePersist() {
         persistWorkItem?.cancel()
         let snapshot = clips
+        let undoSnapshot = undoStack
+        let redoSnapshot = redoStack
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.persist(snapshot)
+            self.persistHistory?(undoSnapshot, redoSnapshot)
         }
         persistWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
@@ -586,8 +629,31 @@ final class EditorViewModel: ObservableObject {
     func flushPersist() {
         persistWorkItem?.cancel()
         persistWorkItem = nil
+        flushPersistZoom()
         guard !didDeleteOriginalOnExport else { return }
         persist(clips)
+        persistHistory?(undoStack, redoStack)
+    }
+
+    private func schedulePersistZoom() {
+        guard persistZoom != nil else { return }
+        persistZoomWorkItem?.cancel()
+        let zoomSnapshot = manualZoom
+        let fitsSnapshot = fitsTimeline
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.didDeleteOriginalOnExport else { return }
+            self.persistZoom?(zoomSnapshot, fitsSnapshot)
+        }
+        persistZoomWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+    }
+
+    private func flushPersistZoom() {
+        let hadPending = persistZoomWorkItem != nil
+        persistZoomWorkItem?.cancel()
+        persistZoomWorkItem = nil
+        guard hadPending, !didDeleteOriginalOnExport else { return }
+        persistZoom?(manualZoom, fitsTimeline)
     }
 
     func teardown() {
@@ -651,6 +717,7 @@ final class EditorViewModel: ObservableObject {
         cancelInertia()
         showZoomHud = false
         fitsTimeline.toggle()
+        schedulePersistZoom()
         requestVisibleWaveform(force: true)
     }
     #endif
@@ -731,8 +798,29 @@ final class EditorViewModel: ObservableObject {
 
     private func recordHistory(_ snapshot: HistorySnapshot) {
         undoStack.append(snapshot)
-        if undoStack.count > 40 { undoStack.removeFirst() }
+        if undoStack.count > Self.maxUndoHistory { undoStack.removeFirst() }
         redoStack.removeAll()
+    }
+
+    var latestExportSnapshot: ExportClipSnapshot? { exportSnapshots.first }
+
+    func restoreLatestExportSnapshot() {
+        guard let latest = latestExportSnapshot else { return }
+        restoreExportSnapshot(latest)
+    }
+
+    func restoreExportSnapshot(_ snapshot: ExportClipSnapshot) {
+        endTrimBoundary()
+        pause()
+        cancelInertia()
+        markRangeAnchor = nil
+        pushHistory()
+        clips = snapshot.clips
+        selectedDeleteIDs = snapshot.selectedDeleteIDs
+        currentTime = min(snapshot.currentTime, totalDuration)
+        seekExactNow()
+        haptics.light()
+        toast(L10n.t("toast.restored_export_snapshot"))
     }
 
     func undo() {
@@ -797,6 +885,7 @@ final class EditorViewModel: ObservableObject {
             let minimum = min(1, 80 / (totalDuration * basePxPerSec))
             manualZoom = max(minimum, min(maxZoom, newZoom))
         }
+        schedulePersistZoom()
         requestVisibleWaveform(force: true)
         if showHud {
             zoomHudWorkItem?.cancel()
@@ -1912,14 +2001,14 @@ final class EditorViewModel: ObservableObject {
         toast(L10n.f("toast.jumped_to_clip", index + 1))
     }
 
-    /// 立即跳转到时间轴指定位置（用于待删区域超出视口边缘时一键跳至起点/终点）
-    func jumpToTimelineTime(_ targetTime: Double) {
+    /// 立即跳转到时间轴指定位置（用于待删区域超出视口边缘或点击全片指示条时一键跳转）
+    func jumpToTimelineTime(_ targetTime: Double, haptic: Bool = true) {
         pause()
         cancelInertia()
         scrubAudio.scheduleStop()
         currentTime = max(0, min(totalDuration, targetTime))
         seekExactNow()
-        haptics.light()
+        if haptic { haptics.light() }
     }
 
     // MARK: - 后台分片断点导出流程（不阻塞剪辑）
@@ -1972,10 +2061,32 @@ final class EditorViewModel: ObservableObject {
             toast(L10n.t("export.error.already_queued"))
             return
         }
+        let destType: String
+        switch destination {
+        case .photos: destType = "photos"
+        case .originalFolder: destType = "folder"
+        }
+        let exportSnap = ExportClipSnapshot(
+            id: queued.id,
+            exportedAt: Date(),
+            clips: snapshot,
+            currentTime: currentTime,
+            selectedDeleteIDs: selectedDeleteIDs,
+            destinationType: destType,
+            outputFileName: nil
+        )
+        exportSnapshots.removeAll { $0.id == exportSnap.id }
+        exportSnapshots.insert(exportSnap, at: 0)
+        persistExportSnapshot?(exportSnap)
         showBatchModal = false
         haptics.notifySuccess()
-        // The queue owns the job. The same exit as Back persists edits and releases playback.
-        returnHome(onClose: onCloseEditor)
+        if returnHomeAfterExport {
+            // The queue owns the job. The same exit as Back persists edits and releases playback.
+            returnHome(onClose: onCloseEditor)
+        } else {
+            flushPersist()
+            toast(L10n.t("export.toast.queued"))
+        }
     }
 
     func finishExportAndClose(onCloseEditor: () -> Void) {

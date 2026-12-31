@@ -30,8 +30,23 @@ struct TimelineResolution {
     let srcTime: Double
 }
 
-struct HistorySnapshot: Codable {
+struct HistorySnapshot: Codable, Hashable {
     let clips: [ClipSegment]
     let currentTime: Double
     let selectedDeleteIDs: Set<String>
+}
+
+struct ExportClipSnapshot: Identifiable, Codable, Hashable {
+    let id: UUID
+    let exportedAt: Date
+    let clips: [ClipSegment]
+    let currentTime: Double
+    let selectedDeleteIDs: Set<String>
+    let destinationType: String // "photos" | "folder"
+    var outputFileName: String?
+
+    var keptCount: Int { clips.filter { !$0.markedDelete }.count }
+    var markedDeleteCount: Int { clips.filter(\.markedDelete).count }
+    var keptDuration: Double { clips.filter { !$0.markedDelete }.reduce(0) { $0 + $1.duration } }
+    var totalDuration: Double { clips.reduce(0) { $0 + $1.duration } }
 }

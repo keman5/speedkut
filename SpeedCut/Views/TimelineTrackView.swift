@@ -127,6 +127,50 @@ struct TimelineLayout {
     }
 }
 
+struct TimelineOverviewMetrics: Equatable {
+    let progress: Double
+    let percent: Int
+    let activeClipStart: Double
+    let activeClipEnd: Double
+    let activeClipMarkedDelete: Bool
+    let hasMultipleClips: Bool
+
+    init(time: Double, duration: Double, clips: [ClipSegment]) {
+        let safeDuration = max(0.1, duration)
+        let clampedTime = min(safeDuration, max(0.0, time))
+        let clampedProgress = clampedTime / safeDuration
+        self.progress = clampedProgress
+        self.percent = Int((clampedProgress * 100.0).rounded())
+        self.hasMultipleClips = clips.count > 1
+
+        var acc = 0.0
+        var foundStart = 0.0
+        var foundEnd = safeDuration
+        var foundMarked = false
+        for (idx, clip) in clips.enumerated() {
+            let start = acc
+            let end = acc + clip.duration
+            acc = end
+            let isLast = idx == clips.count - 1
+            if clampedTime < end || isLast {
+                foundStart = start
+                foundEnd = end
+                foundMarked = clip.markedDelete
+                break
+            }
+        }
+        self.activeClipStart = min(1.0, max(0.0, foundStart / safeDuration))
+        self.activeClipEnd = min(1.0, max(self.activeClipStart, foundEnd / safeDuration))
+        self.activeClipMarkedDelete = foundMarked
+    }
+
+    static func targetTime(forX x: CGFloat, barWidth: CGFloat, duration: Double) -> Double {
+        let safeWidth = max(1, barWidth)
+        let ratio = min(1.0, max(0.0, Double(x / safeWidth)))
+        return ratio * max(0.1, duration)
+    }
+}
+
 struct TimelineTrackView: View {
     @ObservedObject var vm: EditorViewModel
     @ObservedObject var clock: PlayheadClock
@@ -156,6 +200,7 @@ struct TimelineTrackView: View {
 
     @State private var activeBoundaryIndex: Int?
     @State private var boundaryStartSrc: Double = 0
+    @State private var isDraggingOverviewBar = false
 
     @State private var cutFlashOpacity: Double = 0
     @State private var cutFlashScaleX: CGFloat = 1
@@ -180,11 +225,22 @@ struct TimelineTrackView: View {
             let tiles = TimelineFilmstrip.tiles(clips: vm.clips, offset: offsetX, viewport: viewportW,
                                                 scale: max(1, trackW) / max(0.1, total))
             #endif
+            let indicatorH: CGFloat = 16
+            let timelineH = max(64, geo.size.height - indicatorH)
+            let metrics = TimelineOverviewMetrics(
+                time: curTime,
+                duration: total,
+                clips: vm.clips
+            )
             let contentTop: CGFloat = 18
             let contentBottom: CGFloat = 16
-            let trackH = max(48, geo.size.height - contentTop - contentBottom)
+            let trackH = max(48, timelineH - contentTop - contentBottom)
 
-            ZStack(alignment: .topLeading) {
+            VStack(spacing: 0) {
+                overviewIndicatorBar(metrics: metrics, total: total)
+                    .frame(width: viewportW, height: indicatorH)
+
+                ZStack(alignment: .topLeading) {
                 // 单张视口尺寸 Canvas：仅渲染当前可见窗口内的刻度、胶片缩略图、波形、片段遮罩与拼接标记
                 // 统一使用零死区手势同时处理「极慢速 1:1 搓轨」与「轻点片段切换标删」，彻底消除多手势竞争与 6pt 启动死区
                 Canvas { ctx, size in
@@ -202,7 +258,7 @@ struct TimelineTrackView: View {
                         total: total
                     )
                 }
-                .frame(width: viewportW, height: geo.size.height)
+                .frame(width: viewportW, height: timelineH)
                 .overlay {
                     if let anchor = vm.markRangeAnchor {
                         Canvas { ctx, size in
@@ -302,14 +358,14 @@ struct TimelineTrackView: View {
                 // 切割白光闪烁
                 Rectangle()
                     .fill(Color.white)
-                    .frame(width: 4, height: geo.size.height)
+                    .frame(width: 4, height: timelineH)
                     .scaleEffect(x: cutFlashScaleX, y: 1)
                     .opacity(cutFlashOpacity)
-                    .position(x: layout.playhead, y: geo.size.height / 2)
+                    .position(x: layout.playhead, y: timelineH / 2)
                     .allowsHitTesting(false)
 
-                playheadView(height: geo.size.height, x: layout.playhead, viewport: viewportW)
-                    .position(x: layout.playhead, y: geo.size.height / 2)
+                playheadView(height: timelineH, x: layout.playhead, viewport: viewportW)
+                    .position(x: layout.playhead, y: timelineH / 2)
 
                 // 当待删区域（实时区间标记或已标删片段）超出屏幕左/右侧时，在屏幕最左/最右边缘提供一键跳转至开始/结束位置
                 offscreenMarkedJumpButtons(
@@ -366,8 +422,10 @@ struct TimelineTrackView: View {
                     .allowsHitTesting(false)
                     .transition(.opacity.combined(with: .scale(scale: 0.94)))
                 }
+                }
+                .frame(width: viewportW, height: timelineH)
+                .clipped()
             }
-            .clipped()
             .onChange(of: draggingBoundary) { _, dragging in
                 if !dragging { finishTrim() }
             }
@@ -400,6 +458,86 @@ struct TimelineTrackView: View {
                 triggerCutFlash()
             }
         }
+    }
+
+    // MARK: - 全片进度细小指示条
+
+    private func overviewIndicatorBar(metrics: TimelineOverviewMetrics, total: Double) -> some View {
+        HStack(spacing: 6) {
+            GeometryReader { barGeo in
+                Canvas { ctx, size in
+                    let barH: CGFloat = 3
+                    let midY = size.height / 2
+                    let barY = midY - barH / 2
+                    let fullRect = CGRect(x: 0, y: barY, width: size.width, height: barH)
+                    ctx.fill(Capsule().path(in: fullRect), with: .color(Color.white.opacity(0.14)))
+
+                    let progW = size.width * CGFloat(metrics.progress)
+                    if progW > 0.5 {
+                        let progRect = CGRect(x: 0, y: barY, width: progW, height: barH)
+                        let progColor = metrics.hasMultipleClips
+                            ? Color.white.opacity(0.28)
+                            : ClipFlowTheme.playheadRed.opacity(0.65)
+                        ctx.fill(Capsule().path(in: progRect), with: .color(progColor))
+                    }
+
+                    if metrics.hasMultipleClips {
+                        let clipX = size.width * CGFloat(metrics.activeClipStart)
+                        let clipW = max(3, size.width * CGFloat(metrics.activeClipEnd - metrics.activeClipStart))
+                        let clipRect = CGRect(x: clipX, y: barY, width: min(clipW, size.width - clipX), height: barH)
+                        let clipColor = metrics.activeClipMarkedDelete
+                            ? ClipFlowTheme.iosRed.opacity(0.65)
+                            : ClipFlowTheme.iosBlue.opacity(0.88)
+                        ctx.fill(Capsule().path(in: clipRect), with: .color(clipColor))
+                    }
+
+                    let markerW: CGFloat = 3
+                    let markerH: CGFloat = 7
+                    let markerCenterX = min(size.width - markerW / 2, max(markerW / 2, progW))
+                    let markerRect = CGRect(
+                        x: markerCenterX - markerW / 2,
+                        y: midY - markerH / 2,
+                        width: markerW,
+                        height: markerH
+                    )
+                    ctx.fill(Capsule().path(in: markerRect), with: .color(ClipFlowTheme.playheadRed))
+                }
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            guard !blocked else { return }
+                            let target = TimelineOverviewMetrics.targetTime(
+                                forX: value.location.x,
+                                barWidth: barGeo.size.width,
+                                duration: total
+                            )
+                            let shouldHaptic = !isDraggingOverviewBar
+                            isDraggingOverviewBar = true
+                            vm.jumpToTimelineTime(target, haptic: shouldHaptic)
+                        }
+                        .onEnded { value in
+                            defer { isDraggingOverviewBar = false }
+                            guard !blocked else { return }
+                            let target = TimelineOverviewMetrics.targetTime(
+                                forX: value.location.x,
+                                barWidth: barGeo.size.width,
+                                duration: total
+                            )
+                            vm.jumpToTimelineTime(target, haptic: !isDraggingOverviewBar)
+                        }
+                )
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 16)
+
+            Text("\(metrics.percent)%")
+                .font(ClipFlowTheme.mono(8.5, weight: .semibold))
+                .foregroundStyle(ClipFlowTheme.textSecondary)
+                .frame(minWidth: 26, alignment: .trailing)
+                .allowsHitTesting(false)
+        }
+        .padding(.horizontal, 10)
     }
 
     // MARK: - 视口窗口 Canvas 绘制

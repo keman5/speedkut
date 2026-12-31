@@ -73,6 +73,29 @@ struct HeaderBarView: View {
                 #if os(macOS)
                 .help("\(L10n.t("shortcut.action.reset_cuts")) (\(shortcutStore.key(for: .resetCuts).displayLabel))")
                 #endif
+
+                if !vm.exportSnapshots.isEmpty {
+                    Menu {
+                        ExportHistoryMenuContent(vm: vm)
+                    } label: {
+                        Image(systemName: "clock.arrow.circlepath")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(ClipFlowTheme.textPrimary)
+                            .frame(width: 26, height: 26)
+                            .background(ClipFlowTheme.bgSurface)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 7)
+                                    .stroke(ClipFlowTheme.borderSubtle, lineWidth: 1)
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 7))
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .accessibilityLabel(L10n.t("header.export_history"))
+                    #if os(macOS)
+                    .help(L10n.t("export.history.restore_latest"))
+                    #endif
+                }
             }
 
             Spacer(minLength: 4)
@@ -235,6 +258,61 @@ struct HeaderBarView: View {
         .buttonStyle(.plain)
         .disabled(disabled)
         .opacity(disabled ? 0.34 : 1.0)
+    }
+}
+
+/// 共享的导出片段快照菜单内容（用于顶部栏与批量操作面板）
+struct ExportHistoryMenuContent: View {
+    @ObservedObject var vm: EditorViewModel
+
+    private static let sameDayFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+
+    private static let multiDayFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MM/dd HH:mm"
+        return f
+    }()
+
+    private func formatDate(_ date: Date) -> String {
+        if Calendar.current.isDateInToday(date) {
+            return Self.sameDayFormatter.string(from: date)
+        }
+        return Self.multiDayFormatter.string(from: date)
+    }
+
+    var body: some View {
+        Button {
+            vm.restoreLatestExportSnapshot()
+        } label: {
+            Label(L10n.t("export.history.restore_latest"), systemImage: "arrow.uturn.backward.circle")
+        }
+
+        Divider()
+
+        Section(L10n.t("export.history.title")) {
+            ForEach(vm.exportSnapshots) { snap in
+                let summary = L10n.f(
+                    "export.history.item_summary",
+                    formatDate(snap.exportedAt),
+                    snap.keptCount,
+                    snap.clips.count,
+                    ClipFlowTheme.fmtShort(snap.keptDuration)
+                )
+                Button {
+                    vm.restoreExportSnapshot(snap)
+                } label: {
+                    if let name = snap.outputFileName, !name.isEmpty {
+                        Text("\(summary) · \(name)")
+                    } else {
+                        Text(summary)
+                    }
+                }
+            }
+        }
     }
 }
 

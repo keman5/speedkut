@@ -122,6 +122,30 @@ struct BatchOperationsSheet: View {
                     .disabled(!vm.hasAnyCuts)
                     .opacity(vm.hasAnyCuts ? 1.0 : 0.35)
 
+                if !vm.exportSnapshots.isEmpty {
+                    Menu {
+                        ExportHistoryMenuContent(vm: vm)
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "clock.arrow.circlepath")
+                                .font(.system(size: 9.5, weight: .semibold))
+                            Text(L10n.t("header.export_history"))
+                                .font(.system(size: 10.5, weight: .semibold))
+                        }
+                        .foregroundStyle(ClipFlowTheme.textPrimary)
+                        .padding(.horizontal, 8)
+                        .frame(height: 25)
+                        .background(ClipFlowTheme.bgSurface)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7)
+                                .stroke(ClipFlowTheme.borderSubtle, lineWidth: 1)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 7))
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                }
+
                 Spacer()
                 Text(L10n.t("batch.tip.jump"))
                     .font(.system(size: 10))
@@ -139,23 +163,42 @@ struct BatchOperationsSheet: View {
             }
             .frame(minHeight: 70, maxHeight: isLandscape ? 140 : 320)
 
-            // 导出并删除原文件选项（永久记住勾选状态）
-            Button {
-                vm.deleteOriginalAfterExport.toggle()
-            } label: {
-                HStack(spacing: 7) {
-                    Image(systemName: vm.deleteOriginalAfterExport ? "checkmark.square.fill" : "square")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(vm.deleteOriginalAfterExport ? ClipFlowTheme.iosRed : ClipFlowTheme.textMuted)
-                    Text(L10n.t("export.delete_original"))
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(vm.deleteOriginalAfterExport ? .white : ClipFlowTheme.textSecondary)
-                    Spacer()
+            // 导出并删除原文件 & 导出并返回选项（永久记住勾选状态）
+            HStack(spacing: 14) {
+                Button {
+                    vm.deleteOriginalAfterExport.toggle()
+                } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: vm.deleteOriginalAfterExport ? "checkmark.square.fill" : "square")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(vm.deleteOriginalAfterExport ? ClipFlowTheme.iosRed : ClipFlowTheme.textMuted)
+                        Text(L10n.t("export.delete_original"))
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(vm.deleteOriginalAfterExport ? .white : ClipFlowTheme.textSecondary)
+                    }
+                    .contentShape(Rectangle())
+                    .padding(.vertical, 2)
                 }
-                .contentShape(Rectangle())
-                .padding(.vertical, 2)
+                .buttonStyle(.plain)
+
+                Button {
+                    vm.returnHomeAfterExport.toggle()
+                } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: vm.returnHomeAfterExport ? "checkmark.square.fill" : "square")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(vm.returnHomeAfterExport ? ClipFlowTheme.iosBlue : ClipFlowTheme.textMuted)
+                        Text(L10n.t("export.return_home"))
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(vm.returnHomeAfterExport ? .white : ClipFlowTheme.textSecondary)
+                    }
+                    .contentShape(Rectangle())
+                    .padding(.vertical, 2)
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
             }
-            .buttonStyle(.plain)
 
             // 底部双主操作按钮
             let delDisabled = vm.markedDeleteCount == 0 || vm.keptCount == 0

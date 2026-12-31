@@ -67,6 +67,15 @@ private struct EditorContentView: View {
                 persist: { [weak store] clips in
                     store?.updateClips(projectID: project.id, clips: clips)
                 },
+                persistZoom: { [weak store] zoom, fits in
+                    store?.updateTimelineZoom(projectID: project.id, zoom: zoom, fitsTimeline: fits)
+                },
+                persistHistory: { [weak store] undo, redo in
+                    store?.updateHistory(projectID: project.id, undoStack: undo, redoStack: redo)
+                },
+                persistExportSnapshot: { [weak store] snapshot in
+                    store?.recordExportSnapshot(projectID: project.id, snapshot: snapshot)
+                },
                 onExportedToFolder: { [weak store] exportedURL, markCompleted in
                     Task {
                         await store?.refreshFolder(

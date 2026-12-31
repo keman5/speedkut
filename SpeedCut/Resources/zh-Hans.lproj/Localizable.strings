@@ -240,6 +240,9 @@
 "settings.language" = "界面语言";
 "settings.export_delete_original" = "导出后移入回收站";
 "settings.export_delete_original.desc" = "导出完成时默认将原视频移入回收站";
+"export.return_home" = "导出并返回";
+"settings.export_json_original_time" = "导出 JSON 时间以原片为准";
+"settings.export_json_original_time.desc" = "记录最原始全片时长与二次剪辑相对时间，便于追溯原片及后续剪辑区间";
 "settings.folder.current" = "当前文件夹";
 "settings.folder.none" = "未选择";
 "settings.trash" = "回收站";
@@ -319,3 +322,8 @@
 
 "settings.decoder.licenses" = "解码器开源许可";
 "export.error.disk_space" = "剩余空间不足，请清理空间后重新导出。";
+"header.export_history" = "导出记录";
+"export.history.restore_latest" = "回退到上次导出";
+"export.history.title" = "历史导出片段（点击回退）";
+"export.history.item_summary" = "%@ · 保留 %d/%d 段（%@）";
+"toast.restored_export_snapshot" = "已回退至该次导出的片段状态（可撤销）";

@@ -16,6 +16,11 @@ struct VideoProject: Identifiable, Codable, Hashable {
     var createdAt: Date
     var updatedAt: Date
     var clips: [ClipSegment]
+    var undoStack: [HistorySnapshot]? = nil          // 只要原片未删，持久化保留撤销操作记录
+    var redoStack: [HistorySnapshot]? = nil          // 持久化保留重做操作记录
+    var exportSnapshots: [ExportClipSnapshot]? = nil // 每次导出时的完整片段记录（最新在前）
+    var timelineZoom: Double? = nil // 按视频记住的时间轴缩放比例（nil 表示默认 1.0x）
+    var timelineFits: Bool? = nil   // 按视频记住的全景自适应状态
     var isCompleted: Bool? = nil   // 可选字段兼容旧版 projects.json
     var trashBackupPending: Bool? = nil
     var deletedAt: Date? = nil     // 回收站删除时间（非 nil 表示在回收站中）

@@ -2134,4 +2134,136 @@ extension ExportAndCacheTests {
         XCTAssertEqual(store.videoURL(for: external).path, other.resolvingSymlinksInPath().path)
         XCTAssertEqual(store.originalForExport(sourceURL: store.videoURL(for: external), projectID: external.id)?.id, external.id)
     }
+
+    func testWriteSplitPointsJSONWithOriginalTimeAndMultiPassReEdit() throws {
+        let dir = tempDir.appendingPathComponent("orig_time_json", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        // 1. First pass from root RAW.mp4 (120s), keeping [10, 30] and [50, 80] -> RAW_v1.mp4 (50s)
+        let v1URL = dir.appendingPathComponent("RAW_v1.mp4")
+        try Data("v1".utf8).write(to: v1URL)
+        let v1Clips = [
+            ClipSegment(id: "c1", srcStart: 10, srcEnd: 30, markedDelete: false, tag: ""),
+            ClipSegment(id: "c2", srcStart: 50, srcEnd: 80, markedDelete: false, tag: "")
+        ]
+        let v1JSON = try XCTUnwrap(MediaEngine.writeSplitPointsJSON(
+            forExportedVideoURL: v1URL,
+            sourceFileName: "RAW.mp4",
+            title: "RAW",
+            keptClips: v1Clips,
+            sourceDuration: 120,
+            parentDocument: nil,
+            useOriginalTime: true
+        ))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: v1JSON.path))
+
+        let v1Doc = try XCTUnwrap(MediaEngine.splitDocument(for: v1URL))
+        XCTAssertEqual(v1Doc.originalSourceFileName, "RAW.mp4")
+        XCTAssertEqual(v1Doc.originalDuration ?? -1, 120, accuracy: 0.001)
+        XCTAssertEqual(v1Doc.sourceDuration ?? -1, 120, accuracy: 0.001)
+        XCTAssertEqual(v1Doc.timeReference, "original")
+        XCTAssertEqual(v1Doc.totalDuration, 50, accuracy: 0.001)
+        XCTAssertEqual(v1Doc.segments.count, 2)
+        XCTAssertEqual(v1Doc.segments[0].sourceStart, 10, accuracy: 0.001)
+        XCTAssertEqual(v1Doc.segments[0].sourceEnd, 30, accuracy: 0.001)
+        XCTAssertEqual(v1Doc.segments[0].relativeStart ?? -1, 10, accuracy: 0.001)
+        XCTAssertEqual(v1Doc.segments[0].relativeEnd ?? -1, 30, accuracy: 0.001)
+        XCTAssertEqual(v1Doc.segments[1].sourceStart, 50, accuracy: 0.001)
+        XCTAssertEqual(v1Doc.segments[1].sourceEnd, 80, accuracy: 0.001)
+        XCTAssertEqual(v1Doc.segments[1].relativeStart ?? -1, 50, accuracy: 0.001)
+        XCTAssertEqual(v1Doc.segments[1].relativeEnd ?? -1, 80, accuracy: 0.001)
+
+        // 2. Second pass from RAW_v1.mp4 (50s), keeping [5, 25] (crosses boundary 20) and [35, 45] -> RAW_v2.mp4 (30s)
+        let v2URL = dir.appendingPathComponent("RAW_v2.mp4")
+        try Data("v2".utf8).write(to: v2URL)
+        let v2Clips = [
+            ClipSegment(id: "d1", srcStart: 5, srcEnd: 25, markedDelete: false, tag: ""),
+            ClipSegment(id: "d2", srcStart: 35, srcEnd: 45, markedDelete: false, tag: "")
+        ]
+        XCTAssertNotNil(MediaEngine.writeSplitPointsJSON(
+            forExportedVideoURL: v2URL,
+            sourceFileName: "RAW_v1.mp4",
+            title: "RAW_v1",
+            keptClips: v2Clips,
+            sourceDuration: 50,
+            parentDocument: v1Doc,
+            useOriginalTime: true
+        ))
+
+        let v2Doc = try XCTUnwrap(MediaEngine.splitDocument(for: v2URL))
+        XCTAssertEqual(v2Doc.originalSourceFileName, "RAW.mp4")
+        XCTAssertEqual(v2Doc.originalDuration ?? -1, 120, accuracy: 0.001)
+        XCTAssertEqual(v2Doc.sourceDuration ?? -1, 50, accuracy: 0.001)
+        XCTAssertEqual(v2Doc.timeReference, "original")
+        XCTAssertEqual(v2Doc.totalDuration, 30, accuracy: 0.001)
+        XCTAssertEqual(v2Doc.segmentCount, 3)
+        XCTAssertEqual(v2Doc.splitPoints.count, 2)
+        // [5, 20] -> original [15, 30]
+        XCTAssertEqual(v2Doc.segments[0].start, 0, accuracy: 0.001)
+        XCTAssertEqual(v2Doc.segments[0].end, 15, accuracy: 0.001)
+        XCTAssertEqual(v2Doc.segments[0].sourceStart, 15, accuracy: 0.001)
+        XCTAssertEqual(v2Doc.segments[0].sourceEnd, 30, accuracy: 0.001)
+        XCTAssertEqual(v2Doc.segments[0].relativeStart ?? -1, 5, accuracy: 0.001)
+        XCTAssertEqual(v2Doc.segments[0].relativeEnd ?? -1, 20, accuracy: 0.001)
+        // [20, 25] -> original [50, 55]
+        XCTAssertEqual(v2Doc.segments[1].start, 15, accuracy: 0.001)
+        XCTAssertEqual(v2Doc.segments[1].end, 20, accuracy: 0.001)
+        XCTAssertEqual(v2Doc.segments[1].sourceStart, 50, accuracy: 0.001)
+        XCTAssertEqual(v2Doc.segments[1].sourceEnd, 55, accuracy: 0.001)
+        XCTAssertEqual(v2Doc.segments[1].relativeStart ?? -1, 20, accuracy: 0.001)
+        XCTAssertEqual(v2Doc.segments[1].relativeEnd ?? -1, 25, accuracy: 0.001)
+        // [35, 45] -> original [65, 75]
+        XCTAssertEqual(v2Doc.segments[2].start, 20, accuracy: 0.001)
+        XCTAssertEqual(v2Doc.segments[2].end, 30, accuracy: 0.001)
+        XCTAssertEqual(v2Doc.segments[2].sourceStart, 65, accuracy: 0.001)
+        XCTAssertEqual(v2Doc.segments[2].sourceEnd, 75, accuracy: 0.001)
+        XCTAssertEqual(v2Doc.segments[2].relativeStart ?? -1, 35, accuracy: 0.001)
+        XCTAssertEqual(v2Doc.segments[2].relativeEnd ?? -1, 45, accuracy: 0.001)
+
+        // 3. Third pass from RAW_v2.mp4 (30s), keeping [10, 25] -> spans all 3 segments back to RAW.mp4
+        let v3URL = dir.appendingPathComponent("RAW_v3.mp4")
+        try Data("v3".utf8).write(to: v3URL)
+        let v3Clips = [ClipSegment(id: "e1", srcStart: 10, srcEnd: 25, markedDelete: false, tag: "")]
+        XCTAssertNotNil(MediaEngine.writeSplitPointsJSON(
+            forExportedVideoURL: v3URL,
+            sourceFileName: "RAW_v2.mp4",
+            title: "RAW_v2",
+            keptClips: v3Clips,
+            sourceDuration: 30,
+            parentDocument: v2Doc,
+            useOriginalTime: true
+        ))
+
+        let v3Doc = try XCTUnwrap(MediaEngine.splitDocument(for: v3URL))
+        XCTAssertEqual(v3Doc.originalSourceFileName, "RAW.mp4")
+        XCTAssertEqual(v3Doc.originalDuration ?? -1, 120, accuracy: 0.001)
+        XCTAssertEqual(v3Doc.sourceDuration ?? -1, 30, accuracy: 0.001)
+        XCTAssertEqual(v3Doc.segmentCount, 3)
+        XCTAssertEqual(v3Doc.segments[0].sourceStart, 25, accuracy: 0.001)
+        XCTAssertEqual(v3Doc.segments[0].sourceEnd, 30, accuracy: 0.001)
+        XCTAssertEqual(v3Doc.segments[1].sourceStart, 50, accuracy: 0.001)
+        XCTAssertEqual(v3Doc.segments[1].sourceEnd, 55, accuracy: 0.001)
+        XCTAssertEqual(v3Doc.segments[2].sourceStart, 65, accuracy: 0.001)
+        XCTAssertEqual(v3Doc.segments[2].sourceEnd, 70, accuracy: 0.001)
+
+        // 4. Disabled mode writes none of the new optional fields
+        let legacyURL = dir.appendingPathComponent("LEGACY.mp4")
+        try Data("legacy".utf8).write(to: legacyURL)
+        XCTAssertNotNil(MediaEngine.writeSplitPointsJSON(
+            forExportedVideoURL: legacyURL,
+            sourceFileName: "RAW.mp4",
+            title: "LEGACY",
+            keptClips: v1Clips,
+            sourceDuration: 120,
+            parentDocument: v1Doc,
+            useOriginalTime: false
+        ))
+        let legacyDoc = try XCTUnwrap(MediaEngine.splitDocument(for: legacyURL))
+        XCTAssertNil(legacyDoc.originalSourceFileName)
+        XCTAssertNil(legacyDoc.originalDuration)
+        XCTAssertNil(legacyDoc.sourceDuration)
+        XCTAssertNil(legacyDoc.timeReference)
+        XCTAssertNil(legacyDoc.segments[0].relativeStart)
+        XCTAssertNil(legacyDoc.segments[0].relativeEnd)
+    }
 }

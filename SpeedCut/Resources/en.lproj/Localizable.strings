@@ -240,6 +240,9 @@
 "settings.language" = "Language";
 "settings.export_delete_original" = "Trash Original After Export";
 "settings.export_delete_original.desc" = "Move the original video to Trash by default after export";
+"export.return_home" = "Return after export";
+"settings.export_json_original_time" = "Use Original Video Time in Export JSON";
+"settings.export_json_original_time.desc" = "Record root original duration and re-edit relative timestamps to trace original and follow-up cuts";
 "settings.folder.current" = "Video Folder";
 "settings.folder.none" = "Not Selected";
 "settings.trash" = "Trash";
@@ -319,3 +322,8 @@
 
 "settings.decoder.licenses" = "Decoder licenses";
 "export.error.disk_space" = "Not enough free space to export. Free up space and try again.";
+"header.export_history" = "Exports";
+"export.history.restore_latest" = "Revert to Last Export";
+"export.history.title" = "Export Snapshots (Tap to Revert)";
+"export.history.item_summary" = "%@ · %d/%d kept (%@)";
+"toast.restored_export_snapshot" = "Reverted to exported clip state (undoable)";

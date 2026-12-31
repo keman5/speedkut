@@ -1822,6 +1822,7 @@ private struct SettingsView: View {
     @Binding var showTrashSheet: Bool
     @Binding var showExportTasksSheet: Bool
     @AppStorage(PreferenceKey.deleteOriginal.rawValue) private var deleteOriginalAfterExport = false
+    @AppStorage(PreferenceKey.jsonTimeBasedOnOriginal.rawValue) private var jsonTimeBasedOnOriginal = false
     #if os(iOS)
     @AppStorage(ExportManager.keepScreenAwakeKey) private var keepScreenAwake = true
     #endif
@@ -1908,6 +1909,27 @@ private struct SettingsView: View {
                                 }
                                 Spacer(minLength: 8)
                                 Toggle("", isOn: $deleteOriginalAfterExport)
+                                    .labelsHidden()
+                                    .tint(ClipFlowTheme.iosGreen)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 12)
+
+                            rowDivider
+
+                            HStack(spacing: 12) {
+                                settingsIcon("clock.arrow.2.circlepath", color: ClipFlowTheme.iosBlue)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(L10n.t("settings.export_json_original_time"))
+                                        .font(.system(size: 14.5, weight: .medium))
+                                        .foregroundStyle(.white)
+                                    Text(L10n.t("settings.export_json_original_time.desc"))
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(ClipFlowTheme.textMuted)
+                                        .lineLimit(2)
+                                }
+                                Spacer(minLength: 8)
+                                Toggle("", isOn: $jsonTimeBasedOnOriginal)
                                     .labelsHidden()
                                     .tint(ClipFlowTheme.iosGreen)
                             }

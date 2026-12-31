@@ -485,7 +485,12 @@ final class MobileScrubPreview {
         let wasFastMiss = fastMiss
         fastMiss = fastMovement && !hasCachedFrame(at: seconds, in: clip)
         if fastMiss != wasFastMiss {
-            if wasFastMiss { stopLoading() }
+            if wasFastMiss {
+                stopLoading()
+                randomRead?.cancel()
+                randomRead = nil
+                generator?.cancelAllCGImageGeneration()
+            }
             order.removeAll()
         }
         plan(around: seconds, direction: direction)

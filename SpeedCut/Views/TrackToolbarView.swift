@@ -146,6 +146,9 @@ struct TrackToolbarView: View {
             Toggle(isOn: $vm.deleteOriginalAfterExport) {
                 Label(L10n.t("export.delete_original"), systemImage: "trash")
             }
+            Toggle(isOn: $vm.returnHomeAfterExport) {
+                Label(L10n.t("export.return_home"), systemImage: "arrow.uturn.backward")
+            }
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: "square.and.arrow.up")

@@ -461,4 +461,379 @@ extension TimelineAndPlaybackTests {
         vm.mergeAdjacentClips(at: 0)
         XCTAssertFalse(vm.isPlaying)
     }
+
+    func testPerVideoZoomRestoresAndPersistsIndependently() throws {
+        let baseDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SpeedCutZoomStore_\(UUID().uuidString)", isDirectory: true)
+        let docsDir = baseDir.appendingPathComponent("Docs", isDirectory: true)
+        let cachesDir = baseDir.appendingPathComponent("Caches", isDirectory: true)
+        let folderDir = baseDir.appendingPathComponent("Videos", isDirectory: true)
+        try FileManager.default.createDirectory(at: docsDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: cachesDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: folderDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: baseDir) }
+
+        let urlA = folderDir.appendingPathComponent("videoA.mp4")
+        let urlB = folderDir.appendingPathComponent("videoB.mp4")
+        try Data("a".utf8).write(to: urlA)
+        try Data("b".utf8).write(to: urlB)
+
+        let fixedDateA = Date(timeIntervalSince1970: 1_700_000_100)
+        let fixedDateB = Date(timeIntervalSince1970: 1_700_000_200)
+        let projectA = VideoProject(
+            id: UUID(), title: "A", originalBaseName: "A", videoFileName: urlA.lastPathComponent,
+            coverFileName: nil, duration: 30, referencedPath: urlA.path, fileSize: 1,
+            createdAt: fixedDateA, updatedAt: fixedDateA, clips: []
+        )
+        let projectB = VideoProject(
+            id: UUID(), title: "B", originalBaseName: "B", videoFileName: urlB.lastPathComponent,
+            coverFileName: nil, duration: 30, referencedPath: urlB.path, fileSize: 1,
+            createdAt: fixedDateB, updatedAt: fixedDateB, clips: []
+        )
+
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let clipFlowDir = docsDir.appendingPathComponent("ClipFlow", isDirectory: true)
+        try FileManager.default.createDirectory(at: clipFlowDir, withIntermediateDirectories: true)
+        try encoder.encode([projectA, projectB]).write(to: clipFlowDir.appendingPathComponent("projects.json"))
+
+        let store1 = ProjectStore(documentsDirectory: docsDir, cachesDirectory: cachesDir)
+        store1.updateTimelineZoom(projectID: projectA.id, zoom: 2.75, fitsTimeline: false)
+        store1.updateTimelineZoom(projectID: projectB.id, zoom: 1.0, fitsTimeline: true)
+
+        let savedA1 = try XCTUnwrap(store1.projects.first(where: { $0.id == projectA.id }))
+        let savedB1 = try XCTUnwrap(store1.projects.first(where: { $0.id == projectB.id }))
+        XCTAssertEqual(savedA1.updatedAt, fixedDateA, "Changing zoom must not alter updatedAt")
+        XCTAssertEqual(savedB1.updatedAt, fixedDateB, "Changing zoom must not alter updatedAt")
+
+        // Reload from disk in a fresh store instance
+        let store2 = ProjectStore(documentsDirectory: docsDir, cachesDirectory: cachesDir)
+        let loadedA = try XCTUnwrap(store2.projects.first(where: { $0.id == projectA.id }))
+        let loadedB = try XCTUnwrap(store2.projects.first(where: { $0.id == projectB.id }))
+        XCTAssertEqual(loadedA.timelineZoom ?? 0, 2.75, accuracy: 0.0001)
+        XCTAssertEqual(loadedA.timelineFits, false)
+        XCTAssertEqual(loadedB.timelineZoom ?? 0, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(loadedB.timelineFits, true)
+
+        // EditorViewModel restores saved zoom & fitsTimeline, and flushes updates on teardown
+        var persisted: (Double, Bool)?
+        let vmA = EditorViewModel(
+            project: loadedA,
+            videoURL: urlA,
+            source: EditorSource(asset: AVURLAsset(url: urlA), decoder: nil),
+            cacheDir: nil,
+            persist: { _ in },
+            persistZoom: { zoom, fits in persisted = (zoom, fits) }
+        )
+        XCTAssertEqual(vmA.zoom, 2.75, accuracy: 0.0001)
+        XCTAssertFalse(vmA.fitsTimeline)
+        vmA.setZoom(3.5)
+        vmA.teardown()
+        XCTAssertEqual(persisted?.0 ?? 0, 3.5, accuracy: 0.0001)
+        XCTAssertEqual(persisted?.1, false)
+
+        let vmB = EditorViewModel(
+            project: loadedB,
+            videoURL: urlB,
+            source: EditorSource(asset: AVURLAsset(url: urlB), decoder: nil),
+            cacheDir: nil,
+            persist: { _ in }
+        )
+        defer { vmB.teardown() }
+        XCTAssertTrue(vmB.fitsTimeline)
+    }
+
+    func testVideoProjectCodableBackwardCompatibilityWithoutZoomFields() throws {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let original = VideoProject(
+            id: UUID(), title: "Legacy", originalBaseName: "Legacy", videoFileName: "legacy.mp4",
+            coverFileName: nil, duration: 15, fileSize: 100,
+            createdAt: now, updatedAt: now, clips: []
+        )
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(original)
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        json.removeValue(forKey: "timelineZoom")
+        json.removeValue(forKey: "timelineFits")
+        let legacyData = try JSONSerialization.data(withJSONObject: json)
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decoded = try decoder.decode(VideoProject.self, from: legacyData)
+        XCTAssertNil(decoded.timelineZoom)
+        XCTAssertNil(decoded.timelineFits)
+    }
+
+    func testTimelineOverviewMetricsActiveClipPositionAndPercent() {
+        let clips = [
+            ClipSegment(id: "c0", srcStart: 0, srcEnd: 20, markedDelete: false, tag: ""),
+            ClipSegment(id: "c1", srcStart: 20, srcEnd: 50, markedDelete: true, tag: ""),
+            ClipSegment(id: "c2", srcStart: 50, srcEnd: 100, markedDelete: false, tag: ""),
+        ]
+
+        let underStart = TimelineOverviewMetrics(time: -5, duration: 100, clips: clips)
+        XCTAssertEqual(underStart.progress, 0, accuracy: 0.0001)
+        XCTAssertEqual(underStart.percent, 0)
+        XCTAssertEqual(underStart.activeClipStart, 0, accuracy: 0.0001)
+        XCTAssertEqual(underStart.activeClipEnd, 0.2, accuracy: 0.0001)
+        XCTAssertFalse(underStart.activeClipMarkedDelete)
+        XCTAssertTrue(underStart.hasMultipleClips)
+
+        let boundary = TimelineOverviewMetrics(time: 20, duration: 100, clips: clips)
+        XCTAssertEqual(boundary.progress, 0.2, accuracy: 0.0001)
+        XCTAssertEqual(boundary.percent, 20)
+        XCTAssertEqual(boundary.activeClipStart, 0.2, accuracy: 0.0001)
+        XCTAssertEqual(boundary.activeClipEnd, 0.5, accuracy: 0.0001)
+        XCTAssertTrue(boundary.activeClipMarkedDelete)
+
+        let mid = TimelineOverviewMetrics(time: 42.6, duration: 100, clips: clips)
+        XCTAssertEqual(mid.progress, 0.426, accuracy: 0.0001)
+        XCTAssertEqual(mid.percent, 43)
+        XCTAssertEqual(mid.activeClipStart, 0.2, accuracy: 0.0001)
+        XCTAssertEqual(mid.activeClipEnd, 0.5, accuracy: 0.0001)
+        XCTAssertTrue(mid.activeClipMarkedDelete)
+
+        let overEnd = TimelineOverviewMetrics(time: 120, duration: 100, clips: clips)
+        XCTAssertEqual(overEnd.progress, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(overEnd.percent, 100)
+        XCTAssertEqual(overEnd.activeClipStart, 0.5, accuracy: 0.0001)
+        XCTAssertEqual(overEnd.activeClipEnd, 1.0, accuracy: 0.0001)
+        XCTAssertFalse(overEnd.activeClipMarkedDelete)
+
+        let singleClip = [ClipSegment(id: "only", srcStart: 0, srcEnd: 100, markedDelete: false, tag: "")]
+        let single = TimelineOverviewMetrics(time: 25, duration: 100, clips: singleClip)
+        XCTAssertEqual(single.percent, 25)
+        XCTAssertEqual(single.activeClipStart, 0, accuracy: 0.0001)
+        XCTAssertEqual(single.activeClipEnd, 1, accuracy: 0.0001)
+        XCTAssertFalse(single.hasMultipleClips)
+    }
+
+    func testTimelineOverviewTargetTimeMapping() {
+        XCTAssertEqual(TimelineOverviewMetrics.targetTime(forX: -20, barWidth: 200, duration: 120), 0, accuracy: 0.0001)
+        XCTAssertEqual(TimelineOverviewMetrics.targetTime(forX: 0, barWidth: 200, duration: 120), 0, accuracy: 0.0001)
+        XCTAssertEqual(TimelineOverviewMetrics.targetTime(forX: 50, barWidth: 200, duration: 120), 30, accuracy: 0.0001)
+        XCTAssertEqual(TimelineOverviewMetrics.targetTime(forX: 200, barWidth: 200, duration: 120), 120, accuracy: 0.0001)
+        XCTAssertEqual(TimelineOverviewMetrics.targetTime(forX: 260, barWidth: 200, duration: 120), 120, accuracy: 0.0001)
+    }
+
+    func testReturnHomeAfterExportPreference() throws {
+        let key = PreferenceKey.returnHomeAfterExport
+        let defaults = UserDefaults.standard
+        let previous = defaults.object(forKey: key.rawValue)
+        defer {
+            if let previous { defaults.set(previous, forKey: key.rawValue) }
+            else { defaults.removeObject(forKey: key.rawValue) }
+        }
+        defaults.removeObject(forKey: key.rawValue)
+
+        let vm = try makeViewModel(clips: [], duration: 20)
+        defer {
+            vm.teardown()
+            try? FileManager.default.removeItem(at: vm.videoURL.deletingLastPathComponent())
+        }
+        XCTAssertTrue(vm.returnHomeAfterExport)
+        vm.returnHomeAfterExport = false
+        XCTAssertEqual(defaults.object(forKey: key.rawValue) as? Bool, false)
+
+        XCTAssertNotNil(key.validated(true as NSNumber))
+        XCTAssertNotNil(key.validated(false as NSNumber))
+        XCTAssertNil(key.validated("yes" as NSString))
+        XCTAssertNotNil(PreferenceKey.jsonTimeBasedOnOriginal.validated(true as NSNumber))
+        XCTAssertNil(PreferenceKey.jsonTimeBasedOnOriginal.validated(1 as NSNumber))
+    }
+
+    func testUndoRedoHistoryPersistsAcrossSessionsWhileOriginalExists() throws {
+        let baseDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SpeedCutHistoryStore_\(UUID().uuidString)", isDirectory: true)
+        let docsDir = baseDir.appendingPathComponent("Docs", isDirectory: true)
+        let cachesDir = baseDir.appendingPathComponent("Caches", isDirectory: true)
+        let folderDir = baseDir.appendingPathComponent("Videos", isDirectory: true)
+        try FileManager.default.createDirectory(at: docsDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: cachesDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: folderDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: baseDir) }
+
+        let url = folderDir.appendingPathComponent("video.mp4")
+        try Data("video".utf8).write(to: url)
+        let now = Date(timeIntervalSince1970: 1_700_000_500)
+        let initialClip = ClipSegment(id: "c0", srcStart: 0, srcEnd: 20, markedDelete: false, tag: "")
+        let project = VideoProject(
+            id: UUID(), title: "History", originalBaseName: "History", videoFileName: url.lastPathComponent,
+            coverFileName: nil, duration: 20, referencedPath: url.path, fileSize: 5,
+            createdAt: now, updatedAt: now, clips: [initialClip]
+        )
+
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let clipFlowDir = docsDir.appendingPathComponent("ClipFlow", isDirectory: true)
+        try FileManager.default.createDirectory(at: clipFlowDir, withIntermediateDirectories: true)
+        try encoder.encode([project]).write(to: clipFlowDir.appendingPathComponent("projects.json"))
+
+        let store1 = ProjectStore(documentsDirectory: docsDir, cachesDirectory: cachesDir)
+        let vm1 = EditorViewModel(
+            project: project,
+            videoURL: url,
+            source: EditorSource(asset: AVURLAsset(url: url), decoder: nil),
+            cacheDir: nil,
+            persist: { clips in store1.updateClips(projectID: project.id, clips: clips) },
+            persistHistory: { undo, redo in store1.updateHistory(projectID: project.id, undoStack: undo, redoStack: redo) }
+        )
+
+        vm1.currentTime = 8.0
+        vm1.splitAtPlayhead()
+        XCTAssertEqual(vm1.clips.count, 2)
+        vm1.currentTime = 14.0
+        vm1.splitAtPlayhead()
+        XCTAssertEqual(vm1.clips.count, 3)
+        vm1.undo()
+        XCTAssertEqual(vm1.clips.count, 2)
+        XCTAssertEqual(vm1.undoStack.count, 1)
+        XCTAssertEqual(vm1.redoStack.count, 1)
+        vm1.teardown()
+
+        // Reload in a brand new ProjectStore & EditorViewModel
+        let store2 = ProjectStore(documentsDirectory: docsDir, cachesDirectory: cachesDir)
+        let reloaded = try XCTUnwrap(store2.projects.first(where: { $0.id == project.id }))
+        let vm2 = EditorViewModel(
+            project: reloaded,
+            videoURL: url,
+            source: EditorSource(asset: AVURLAsset(url: url), decoder: nil),
+            cacheDir: nil,
+            persist: { _ in }
+        )
+        defer { vm2.teardown() }
+
+        XCTAssertEqual(vm2.clips.count, 2)
+        XCTAssertTrue(vm2.canUndo)
+        XCTAssertTrue(vm2.canRedo)
+
+        vm2.redo()
+        XCTAssertEqual(vm2.clips.count, 3)
+        vm2.undo()
+        vm2.undo()
+        XCTAssertEqual(vm2.clips.count, 1)
+    }
+
+    func testExportClipSnapshotsPersistAndRestoreWithUndoSupport() throws {
+        let baseDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SpeedCutExportSnap_\(UUID().uuidString)", isDirectory: true)
+        let docsDir = baseDir.appendingPathComponent("Docs", isDirectory: true)
+        let cachesDir = baseDir.appendingPathComponent("Caches", isDirectory: true)
+        let folderDir = baseDir.appendingPathComponent("Videos", isDirectory: true)
+        try FileManager.default.createDirectory(at: docsDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: cachesDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: folderDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: baseDir) }
+
+        let url = folderDir.appendingPathComponent("movie.mp4")
+        try Data("movie".utf8).write(to: url)
+        let t0 = Date(timeIntervalSince1970: 1_700_001_000)
+        let currentClips = [
+            ClipSegment(id: "cur0", srcStart: 0, srcEnd: 30, markedDelete: false, tag: "")
+        ]
+        let project = VideoProject(
+            id: UUID(), title: "Movie", originalBaseName: "Movie", videoFileName: url.lastPathComponent,
+            coverFileName: nil, duration: 30, referencedPath: url.path, fileSize: 5,
+            createdAt: t0, updatedAt: t0, clips: currentClips
+        )
+
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let clipFlowDir = docsDir.appendingPathComponent("ClipFlow", isDirectory: true)
+        try FileManager.default.createDirectory(at: clipFlowDir, withIntermediateDirectories: true)
+        try encoder.encode([project]).write(to: clipFlowDir.appendingPathComponent("projects.json"))
+
+        let store1 = ProjectStore(documentsDirectory: docsDir, cachesDirectory: cachesDir)
+        let snap1ID = UUID()
+        let snap1Clips = [
+            ClipSegment(id: "s1a", srcStart: 0, srcEnd: 10, markedDelete: false, tag: ""),
+            ClipSegment(id: "s1b", srcStart: 10, srcEnd: 20, markedDelete: true, tag: "silence"),
+            ClipSegment(id: "s1c", srcStart: 20, srcEnd: 30, markedDelete: false, tag: "")
+        ]
+        let snap1 = ExportClipSnapshot(
+            id: snap1ID,
+            exportedAt: t0.addingTimeInterval(60),
+            clips: snap1Clips,
+            currentTime: 5.0,
+            selectedDeleteIDs: [],
+            destinationType: "folder",
+            outputFileName: nil
+        )
+        let snap2ID = UUID()
+        let snap2Clips = [
+            ClipSegment(id: "s2a", srcStart: 0, srcEnd: 15, markedDelete: false, tag: ""),
+            ClipSegment(id: "s2b", srcStart: 15, srcEnd: 30, markedDelete: true, tag: "")
+        ]
+        let snap2 = ExportClipSnapshot(
+            id: snap2ID,
+            exportedAt: t0.addingTimeInterval(180),
+            clips: snap2Clips,
+            currentTime: 12.0,
+            selectedDeleteIDs: [],
+            destinationType: "photos",
+            outputFileName: nil
+        )
+
+        store1.recordExportSnapshot(projectID: project.id, snapshot: snap1)
+        store1.updateExportSnapshotOutput(projectID: project.id, snapshotID: snap1ID, outputFileName: "Movie_v1.mp4")
+        store1.recordExportSnapshot(projectID: project.id, snapshot: snap2)
+
+        // Reload from disk and verify order (newest first) + output file name backfill
+        let store2 = ProjectStore(documentsDirectory: docsDir, cachesDirectory: cachesDir)
+        let reloaded = try XCTUnwrap(store2.projects.first(where: { $0.id == project.id }))
+        XCTAssertEqual(reloaded.exportSnapshots?.count, 2)
+        XCTAssertEqual(reloaded.exportSnapshots?[0].id, snap2ID)
+        XCTAssertEqual(reloaded.exportSnapshots?[1].outputFileName, "Movie_v1.mp4")
+
+        let vm = EditorViewModel(
+            project: reloaded,
+            videoURL: url,
+            source: EditorSource(asset: AVURLAsset(url: url), decoder: nil),
+            cacheDir: nil,
+            persist: { _ in }
+        )
+        defer { vm.teardown() }
+
+        XCTAssertEqual(vm.clips, currentClips)
+        vm.restoreLatestExportSnapshot()
+        XCTAssertEqual(vm.clips, snap2Clips)
+        XCTAssertEqual(vm.currentTime, 12.0, accuracy: 0.01)
+
+        // Restore an older export snapshot
+        let older = try XCTUnwrap(vm.exportSnapshots.last)
+        vm.restoreExportSnapshot(older)
+        XCTAssertEqual(vm.clips, snap1Clips)
+        XCTAssertEqual(vm.currentTime, 5.0, accuracy: 0.01)
+
+        // Undo reverts the snapshot restoration cleanly
+        vm.undo()
+        XCTAssertEqual(vm.clips, snap2Clips)
+        vm.undo()
+        XCTAssertEqual(vm.clips, currentClips)
+    }
+
+    func testVideoProjectCodableBackwardCompatibilityWithoutHistoryFields() throws {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let original = VideoProject(
+            id: UUID(), title: "Legacy", originalBaseName: "Legacy", videoFileName: "legacy.mp4",
+            coverFileName: nil, duration: 15, fileSize: 100,
+            createdAt: now, updatedAt: now, clips: []
+        )
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(original)
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        json.removeValue(forKey: "undoStack")
+        json.removeValue(forKey: "redoStack")
+        json.removeValue(forKey: "exportSnapshots")
+        let legacyData = try JSONSerialization.data(withJSONObject: json)
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decoded = try decoder.decode(VideoProject.self, from: legacyData)
+        XCTAssertNil(decoded.undoStack)
+        XCTAssertNil(decoded.redoStack)
+        XCTAssertNil(decoded.exportSnapshots)
+    }
 }

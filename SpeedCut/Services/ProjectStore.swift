@@ -649,6 +649,9 @@ final class ProjectStore: ObservableObject {
                             tag: ""
                         )
                     ]
+                    existing.undoStack = nil
+                    existing.redoStack = nil
+                    existing.exportSnapshots = nil
                     try? fileManager.removeItem(at: projectCacheDir(for: existing))
                     existing.coverFileName = await generateCoverFile(for: fileURL, projectID: existing.id, duration: newDur)
                 } else if let cover = existing.coverFileName {
@@ -859,6 +862,45 @@ final class ProjectStore: ObservableObject {
         saveIndex()
     }
 
+    func updateTimelineZoom(projectID: UUID, zoom: Double, fitsTimeline: Bool) {
+        guard zoom.isFinite, zoom > 0,
+              let idx = projects.firstIndex(where: { $0.id == projectID }) else { return }
+        guard projects[idx].timelineZoom != zoom || projects[idx].timelineFits != fitsTimeline else { return }
+        projects[idx].timelineZoom = zoom
+        projects[idx].timelineFits = fitsTimeline
+        saveIndex()
+    }
+
+    func updateHistory(projectID: UUID, undoStack: [HistorySnapshot], redoStack: [HistorySnapshot]) {
+        guard let idx = projects.firstIndex(where: { $0.id == projectID }) else { return }
+        let nextUndo: [HistorySnapshot]? = undoStack.isEmpty ? nil : undoStack
+        let nextRedo: [HistorySnapshot]? = redoStack.isEmpty ? nil : redoStack
+        guard projects[idx].undoStack != nextUndo || projects[idx].redoStack != nextRedo else { return }
+        projects[idx].undoStack = nextUndo
+        projects[idx].redoStack = nextRedo
+        saveIndex()
+    }
+
+    func recordExportSnapshot(projectID: UUID, snapshot: ExportClipSnapshot) {
+        guard let idx = projects.firstIndex(where: { $0.id == projectID }) else { return }
+        var list = projects[idx].exportSnapshots ?? []
+        list.removeAll { $0.id == snapshot.id }
+        list.insert(snapshot, at: 0)
+        projects[idx].exportSnapshots = list
+        saveIndex()
+    }
+
+    func updateExportSnapshotOutput(projectID: UUID, snapshotID: UUID, outputFileName: String) {
+        guard !outputFileName.isEmpty,
+              let pIdx = projects.firstIndex(where: { $0.id == projectID }),
+              var list = projects[pIdx].exportSnapshots,
+              let sIdx = list.firstIndex(where: { $0.id == snapshotID }) else { return }
+        guard list[sIdx].outputFileName != outputFileName else { return }
+        list[sIdx].outputFileName = outputFileName
+        projects[pIdx].exportSnapshots = list
+        saveIndex()
+    }
+
     private func invalidateScan() {
         guard isScanning else { return }
         scanGeneration &+= 1
@@ -944,6 +986,10 @@ final class ProjectStore: ObservableObject {
             version: doc.version,
             videoFileName: newVideoFileName,
             sourceFileName: doc.sourceFileName,
+            originalSourceFileName: doc.originalSourceFileName,
+            originalDuration: doc.originalDuration,
+            sourceDuration: doc.sourceDuration,
+            timeReference: doc.timeReference,
             title: newTitle,
             exportedAt: doc.exportedAt,
             totalDuration: doc.totalDuration,

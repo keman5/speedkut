@@ -157,19 +157,77 @@ struct ExportSplitPointsSegment: Codable, Equatable, Sendable {
     let duration: Double
     let sourceStart: Double
     let sourceEnd: Double
+    let relativeStart: Double?
+    let relativeEnd: Double?
     let tag: String?
+
+    init(
+        index: Int,
+        start: Double,
+        end: Double,
+        duration: Double,
+        sourceStart: Double,
+        sourceEnd: Double,
+        relativeStart: Double? = nil,
+        relativeEnd: Double? = nil,
+        tag: String?
+    ) {
+        self.index = index
+        self.start = start
+        self.end = end
+        self.duration = duration
+        self.sourceStart = sourceStart
+        self.sourceEnd = sourceEnd
+        self.relativeStart = relativeStart
+        self.relativeEnd = relativeEnd
+        self.tag = tag
+    }
 }
 
 struct ExportSplitPointsDocument: Codable, Equatable, Sendable {
     let version: Int
     let videoFileName: String
     let sourceFileName: String
+    let originalSourceFileName: String?
+    let originalDuration: Double?
+    let sourceDuration: Double?
+    let timeReference: String?
     let title: String
     let exportedAt: Date
     let totalDuration: Double
     let segmentCount: Int
     let splitPoints: [Double]
     let segments: [ExportSplitPointsSegment]
+
+    init(
+        version: Int,
+        videoFileName: String,
+        sourceFileName: String,
+        originalSourceFileName: String? = nil,
+        originalDuration: Double? = nil,
+        sourceDuration: Double? = nil,
+        timeReference: String? = nil,
+        title: String,
+        exportedAt: Date,
+        totalDuration: Double,
+        segmentCount: Int,
+        splitPoints: [Double],
+        segments: [ExportSplitPointsSegment]
+    ) {
+        self.version = version
+        self.videoFileName = videoFileName
+        self.sourceFileName = sourceFileName
+        self.originalSourceFileName = originalSourceFileName
+        self.originalDuration = originalDuration
+        self.sourceDuration = sourceDuration
+        self.timeReference = timeReference
+        self.title = title
+        self.exportedAt = exportedAt
+        self.totalDuration = totalDuration
+        self.segmentCount = segmentCount
+        self.splitPoints = splitPoints
+        self.segments = segments
+    }
 }
 
 final class ActiveExportSessionBox: @unchecked Sendable {
@@ -1048,6 +1106,10 @@ actor MediaEngine {
             throw MediaEngineError.noKeptClips
         }
 
+        let useOriginalTime = UserDefaults.standard.bool(forKey: PreferenceKey.jsonTimeBasedOnOriginal.rawValue)
+        let parentSplitDoc = useOriginalTime ? Self.splitDocument(for: sourceURL) : nil
+        let srcDuration = useOriginalTime ? await self.duration(for: sourceURL) : nil
+
         let asset = await AVURLAsset.editingAsset(for: sourceURL)
         if !(await asset.supportsEditing) {
             let output = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
@@ -1059,7 +1121,10 @@ actor MediaEngine {
             if case .originalFolder = destination {
                 Self.writeSplitPointsJSON(forExportedVideoURL: delivered, sourceFileName: sourceURL.lastPathComponent,
                                           title: baseFileName, keptClips: keptClips,
-                                          timing: await ExportSplitTiming.read(delivered))
+                                          timing: await ExportSplitTiming.read(delivered),
+                                          sourceDuration: srcDuration,
+                                          parentDocument: parentSplitDoc,
+                                          useOriginalTime: useOriginalTime)
             }
             return delivered
         }
@@ -1146,7 +1211,10 @@ actor MediaEngine {
                         sourceFileName: sourceURL.lastPathComponent,
                         title: baseFileName,
                         keptClips: keptClips,
-                        timing: await ExportSplitTiming.read(destURL)
+                        timing: await ExportSplitTiming.read(destURL),
+                        sourceDuration: srcDuration,
+                        parentDocument: parentSplitDoc,
+                        useOriginalTime: useOriginalTime
                     )
                     return destURL
                 } catch {
@@ -2293,7 +2361,10 @@ actor MediaEngine {
         timing: ExportSplitTiming? = nil,
         chunks: [ExportChunk] = [],
         exportedAt: Date = Date(),
-        overwrite: Bool = true
+        overwrite: Bool = true,
+        sourceDuration: Double? = nil,
+        parentDocument: ExportSplitPointsDocument? = nil,
+        useOriginalTime: Bool = false
     ) -> URL? {
         let jsonURL = splitPointsURL(for: videoURL)
         let fm = FileManager.default
@@ -2310,34 +2381,100 @@ actor MediaEngine {
         let measured = timing?.boundaries(clips: keptClips, chunks: chunks)
         var cursor = 0.0
         var segments: [ExportSplitPointsSegment] = []
-        var splitPoints: [Double] = []
 
         for (idx, clip) in keptClips.enumerated() {
-            let segStart = round3(cursor)
-            cursor = measured?[idx] ?? (cursor + (clip.srcEnd - clip.srcStart))
-            let segEnd = round3(cursor)
-            guard segEnd > segStart else { return nil }
+            let clipStart = cursor
+            let clipTargetEnd = measured?[idx] ?? (cursor + (clip.srcEnd - clip.srcStart))
+            cursor = clipTargetEnd
 
-            segments.append(
-                ExportSplitPointsSegment(
-                    index: idx,
-                    start: segStart,
-                    end: segEnd,
-                    duration: round3(segEnd - segStart),
-                    sourceStart: round3(clip.srcStart),
-                    sourceEnd: round3(clip.srcEnd),
-                    tag: clip.tag.isEmpty ? nil : clip.tag
+            if useOriginalTime {
+                let mappedParts: [(origStart: Double, origEnd: Double, relStart: Double, relEnd: Double)]
+                if let parent = parentDocument, !parent.segments.isEmpty {
+                    var overlaps: [(Double, Double, Double, Double)] = []
+                    for p in parent.segments {
+                        let oStart = max(clip.srcStart, p.start)
+                        let oEnd = min(clip.srcEnd, p.end)
+                        guard oEnd - oStart > 0.0005 else { continue }
+                        let parentSpan = max(0.000001, p.end - p.start)
+                        let origSpan = p.sourceEnd - p.sourceStart
+                        let origStart = p.sourceStart + ((oStart - p.start) / parentSpan) * origSpan
+                        let origEnd = p.sourceStart + ((oEnd - p.start) / parentSpan) * origSpan
+                        overlaps.append((origStart, origEnd, oStart, oEnd))
+                    }
+                    mappedParts = overlaps.isEmpty
+                        ? [(clip.srcStart, clip.srcEnd, clip.srcStart, clip.srcEnd)]
+                        : overlaps
+                } else {
+                    mappedParts = [(clip.srcStart, clip.srcEnd, clip.srcStart, clip.srcEnd)]
+                }
+
+                let totalRelDur = max(0.000001, mappedParts.reduce(0.0) { $0 + ($1.relEnd - $1.relStart) })
+                let clipOutDur = max(0.0, clipTargetEnd - clipStart)
+                var partCursor = clipStart
+
+                for (partIdx, part) in mappedParts.enumerated() {
+                    let isLastPart = partIdx == mappedParts.count - 1
+                    let partEnd = isLastPart
+                        ? clipTargetEnd
+                        : partCursor + clipOutDur * ((part.relEnd - part.relStart) / totalRelDur)
+                    let segStart = round3(partCursor)
+                    let segEnd = round3(partEnd)
+                    partCursor = partEnd
+                    guard segEnd > segStart else { continue }
+
+                    segments.append(
+                        ExportSplitPointsSegment(
+                            index: segments.count,
+                            start: segStart,
+                            end: segEnd,
+                            duration: round3(segEnd - segStart),
+                            sourceStart: round3(part.origStart),
+                            sourceEnd: round3(part.origEnd),
+                            relativeStart: round3(part.relStart),
+                            relativeEnd: round3(part.relEnd),
+                            tag: clip.tag.isEmpty ? nil : clip.tag
+                        )
+                    )
+                }
+            } else {
+                let segStart = round3(clipStart)
+                let segEnd = round3(clipTargetEnd)
+                guard segEnd > segStart else { return nil }
+
+                segments.append(
+                    ExportSplitPointsSegment(
+                        index: idx,
+                        start: segStart,
+                        end: segEnd,
+                        duration: round3(segEnd - segStart),
+                        sourceStart: round3(clip.srcStart),
+                        sourceEnd: round3(clip.srcEnd),
+                        tag: clip.tag.isEmpty ? nil : clip.tag
+                    )
                 )
-            )
-            if idx < keptClips.count - 1 {
-                splitPoints.append(segEnd)
             }
         }
+
+        guard !segments.isEmpty else { return nil }
+        let splitPoints = segments.dropLast().map(\.end)
+        let resolvedOriginalFileName: String? = useOriginalTime
+            ? (parentDocument?.originalSourceFileName ?? parentDocument?.sourceFileName ?? sourceFileName)
+            : nil
+        let resolvedOriginalDuration: Double? = useOriginalTime
+            ? (parentDocument?.originalDuration ?? parentDocument?.sourceDuration ?? sourceDuration).map(round3)
+            : nil
+        let resolvedSourceDuration: Double? = useOriginalTime
+            ? sourceDuration.map(round3)
+            : nil
 
         let doc = ExportSplitPointsDocument(
             version: 1,
             videoFileName: videoURL.lastPathComponent,
             sourceFileName: sourceFileName,
+            originalSourceFileName: resolvedOriginalFileName,
+            originalDuration: resolvedOriginalDuration,
+            sourceDuration: resolvedSourceDuration,
+            timeReference: useOriginalTime ? "original" : nil,
             title: title,
             exportedAt: exportedAt,
             totalDuration: round3(cursor),

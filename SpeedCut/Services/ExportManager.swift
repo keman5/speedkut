@@ -65,6 +65,7 @@ struct ExportJob: Identifiable, Codable, Equatable {
     var stageDetail: String? = nil
     var deliveryState: ExportDeliveryState? = nil
     var renderedFile: ExportFileStamp? = nil
+    var sourceDuration: Double? = nil
     var preferCheckpoints: Bool? = nil
     var forceReencode: Bool? = nil
     static let currentMixedRevision = 10
@@ -533,6 +534,7 @@ final class ExportManager: ObservableObject {
             encodingMode: .pending,
             stageDetail: nil,
             deliveryState: .pending,
+            sourceDuration: project.duration,
             deliveredOutputPath: nil,
             deliveredOutputFileSize: nil,
             createdAt: Date(),
@@ -1640,6 +1642,8 @@ final class ExportManager: ObservableObject {
         }
 
         let deliverStage = L10n.t("export.stage.delivering")
+        let useOriginalTime = UserDefaults.standard.bool(forKey: PreferenceKey.jsonTimeBasedOnOriginal.rawValue)
+        let parentSplitDoc = (isToFolder && useOriginalTime) ? MediaEngine.splitDocument(for: sourceURL) : nil
         updateJob(jobID, runToken: runToken) { job in
             job.deliveryState = .delivering
             job.stageDetail = deliverStage
@@ -1700,6 +1704,11 @@ final class ExportManager: ObservableObject {
             }
             let receiptSaved = saveManifest()
             retriedInterruptions.remove(jobID)
+            store?.updateExportSnapshotOutput(
+                projectID: projectID,
+                snapshotID: jobID,
+                outputFileName: deliveredURL.lastPathComponent
+            )
 
             if isToFolder {
                 MediaEngine.writeSplitPointsJSON(
@@ -1710,7 +1719,10 @@ final class ExportManager: ObservableObject {
                     timing: timing,
                     chunks: snapshot.chunks,
                     exportedAt: finishedAt,
-                    overwrite: true
+                    overwrite: true,
+                    sourceDuration: snapshot.sourceDuration,
+                    parentDocument: parentSplitDoc,
+                    useOriginalTime: useOriginalTime
                 )
                 if store?.selectedFolderURL?.standardizedFileURL == deliveredURL.deletingLastPathComponent().standardizedFileURL {
                     await store?.refreshFolder(markCompletedFileName: movedOriginal ? deliveredURL.lastPathComponent : nil)
