@@ -8,6 +8,7 @@ enum PreferenceKey: String, CaseIterable {
     case sortField = "speedcut.projectList.sortField"
     case sortAscending = "speedcut.projectList.sortAscending"
     case filter = "speedcut.projectList.selectedFilter"
+    case hideCovers = "speedcut.projectList.hideCovers"
     case deleteOriginal = "speedcut.export.deleteOriginalAfterExport"
     case returnHomeAfterExport = "speedcut.export.returnHomeAfterExport"
     case jsonTimeBasedOnOriginal = "speedcut.export.jsonTimeBasedOnOriginal"
@@ -23,7 +24,7 @@ enum PreferenceKey: String, CaseIterable {
             guard let raw = value as? String, ProjectSort.Field(rawValue: raw) != nil else { return nil }
         case .filter:
             guard let raw = value as? String, ProjectFilter(rawValue: raw) != nil else { return nil }
-        case .sortAscending, .deleteOriginal, .returnHomeAfterExport, .jsonTimeBasedOnOriginal, .keepAwake:
+        case .sortAscending, .hideCovers, .deleteOriginal, .returnHomeAfterExport, .jsonTimeBasedOnOriginal, .keepAwake:
             guard CFGetTypeID(value) == CFBooleanGetTypeID() else { return nil }
         case .shortcuts:
             guard let data = value as? Data, data.count < 16384,

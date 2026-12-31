@@ -56,6 +56,7 @@
 		73FECB09136A362FBAA1D407 /* ScrubAudioEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 10E7A7AE7C7934F8AC2B77DE /* ScrubAudioEngine.swift */; };
 		750B41B9B5FCF0E5B3537185 /* PreviewStageView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A3CEBBCF2D3569DD46137775 /* PreviewStageView.swift */; };
 		75234148D4AD6A261CE092FC /* ShortcutStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A9E65208AF4EAA71042A05B3 /* ShortcutStore.swift */; };
+		75530DFE6AE748977B914089 /* AuvCompressorBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = C128D59AD457FF51E8CA3696 /* AuvCompressorBridge.swift */; };
 		75E874049A87E178D57BF1C4 /* DecodedExport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 44C34475F59D779A3D99B9C4 /* DecodedExport.swift */; };
 		762FAEFD45FCA21E2D2D99D3 /* EditorRootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A912EE0020ED8E8821A1CAB3 /* EditorRootView.swift */; };
 		7793B1227BE9EFFCFCA844E3 /* ScrubAudioEngineTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 762A3707238DC736D918CC8E /* ScrubAudioEngineTests.swift */; };
@@ -68,6 +69,7 @@
 		8F9C6F3E84EB1134B81FD7A6 /* ClipSegment.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8481E6AEDE1C4832D31F024F /* ClipSegment.swift */; };
 		936362686F71B6F50B69C36F /* ExportTasksSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = BAD61A4FE7B2876B63689798 /* ExportTasksSheet.swift */; };
 		973C6C0492633C5B35A66BA9 /* WindowPinTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 29400C677DFD944AAA61D3FB /* WindowPinTests.swift */; };
+		99FFCE5175FAFBE7A6F0BB0D /* AuvCompressorBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = C128D59AD457FF51E8CA3696 /* AuvCompressorBridge.swift */; };
 		A17CA965FB453673304F5A9B /* DecodedExport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 44C34475F59D779A3D99B9C4 /* DecodedExport.swift */; };
 		A29068249C3144C0BD8541B9 /* ExportHistorySheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = FDC0F70DBB61730A5F3C1B27 /* ExportHistorySheet.swift */; };
 		AD8693142689C443841BD62E /* ExportTimingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF7AA6EA90A68B7D7D39CDDB /* ExportTimingTests.swift */; };
@@ -168,6 +170,7 @@
 		AF7AA6EA90A68B7D7D39CDDB /* ExportTimingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExportTimingTests.swift; sourceTree = "<group>"; };
 		B7FF3F274C4C46A6E13E5365 /* TimelineTrackView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TimelineTrackView.swift; sourceTree = "<group>"; };
 		BAD61A4FE7B2876B63689798 /* ExportTasksSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExportTasksSheet.swift; sourceTree = "<group>"; };
+		C128D59AD457FF51E8CA3696 /* AuvCompressorBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AuvCompressorBridge.swift; sourceTree = "<group>"; };
 		C48908BAECA4B25CB23DDB38 /* TrackToolbarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TrackToolbarView.swift; sourceTree = "<group>"; };
 		C86390572FB3D160F0C0B652 /* VideoProject.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoProject.swift; sourceTree = "<group>"; };
 		CD33271DB3C980CFA0368AEF /* MobileScrubPreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileScrubPreview.swift; sourceTree = "<group>"; };
@@ -260,6 +263,7 @@
 		BD30C04DBE3C77C876CD3D38 /* Services */ = {
 			isa = PBXGroup;
 			children = (
+				C128D59AD457FF51E8CA3696 /* AuvCompressorBridge.swift */,
 				44C34475F59D779A3D99B9C4 /* DecodedExport.swift */,
 				9AEB8E625CC7C171B31A701C /* DecodedMedia.swift */,
 				E14003BB5767C6E0E58041F2 /* EditingAsset.swift */,
@@ -444,8 +448,8 @@
 			projectRoot = "";
 			targets = (
 				C52E04DF7642332E596A7D9B /* SpeedCut */,
-				FC9882EF2D3EC14DF7194F6C /* SpeedCutIOSTests */,
 				31D5F4E47A6B21DF21241705 /* SpeedCutMac */,
+				FC9882EF2D3EC14DF7194F6C /* SpeedCutIOSTests */,
 				D2F95803D7ADDF219AC9F375 /* SpeedCutMacTests */,
 			);
 		};
@@ -491,6 +495,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				75530DFE6AE748977B914089 /* AuvCompressorBridge.swift in Sources */,
 				B563D138C8F7D23F92570DAA /* BatchOperationsSheet.swift in Sources */,
 				338612EC7C0F177351CF9476 /* ClipFlowTheme.swift in Sources */,
 				8F9C6F3E84EB1134B81FD7A6 /* ClipSegment.swift in Sources */,
@@ -535,6 +540,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				99FFCE5175FAFBE7A6F0BB0D /* AuvCompressorBridge.swift in Sources */,
 				450DBB3BEF5082C9C3AC9FA4 /* BatchOperationsSheet.swift in Sources */,
 				C1E7933E9DFFF33488A3B634 /* ClipFlowTheme.swift in Sources */,
 				1E0D7460BB65776328169F10 /* ClipSegment.swift in Sources */,

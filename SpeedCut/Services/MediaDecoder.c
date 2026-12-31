@@ -1,9 +1,12 @@
 #include "MediaDecoder.h"
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdocumentation"
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/display.h>
 #include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
+#pragma clang diagnostic pop
 #include <math.h>
 #include <stdatomic.h>
 #include <stdio.h>

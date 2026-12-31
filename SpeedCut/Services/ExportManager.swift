@@ -1733,6 +1733,11 @@ final class ExportManager: ObservableObject {
             if let cachePath = snapshot.cacheDirPath {
                 PreExportCache.clear(cacheDir: URL(fileURLWithPath: cachePath))
             }
+            #if os(macOS)
+            if isToFolder && AuvCompressorBridge.isAutoCompressEnabled {
+                AuvCompressorBridge.sendToAuvCompressor(fileURL: deliveredURL)
+            }
+            #endif
             PlatformHaptics().notifySuccess()
         } catch {
             updateJob(jobID, runToken: runToken) { $0.deliveryState = .verified }

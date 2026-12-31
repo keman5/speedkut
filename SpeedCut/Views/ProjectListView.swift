@@ -140,16 +140,20 @@ struct ProjectListView: View {
         }
     }
 
+    private func openAddVideosPanel() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = ProjectStore.videoContentTypes
+        panel.prompt = L10n.t("list.add.videos")
+        panel.begin { result in
+            if result == .OK { addVideos(panel.urls) }
+        }
+    }
+
     private var addVideosButton: some View {
         Button {
-            let panel = NSOpenPanel()
-            panel.allowsMultipleSelection = true
-            panel.canChooseDirectories = false
-            panel.allowedContentTypes = ProjectStore.videoContentTypes
-            panel.prompt = L10n.t("list.add.videos")
-            panel.begin { result in
-                if result == .OK { addVideos(panel.urls) }
-            }
+            openAddVideosPanel()
         } label: {
             Label(L10n.t("list.add.videos"), systemImage: "plus")
                 .font(.system(size: 13, weight: .semibold))
@@ -161,8 +165,27 @@ struct ProjectListView: View {
         .buttonStyle(.plain)
         .focusEffectDisabled()
     }
+
+    private var addVideosIconButton: some View {
+        Button {
+            openAddVideosPanel()
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 13.5, weight: .bold))
+                .foregroundStyle(.white)
+                .frame(width: 30, height: 30)
+                .background(ClipFlowTheme.iosBlue)
+                .clipShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .focusEffectDisabled()
+        .accessibilityLabel(L10n.t("list.add.videos"))
+        .help(L10n.t("list.add.videos"))
+    }
     #endif
     @AppStorage(PreferenceKey.filter.rawValue) private var selectedFilter: ProjectFilter = .all
+    @AppStorage(PreferenceKey.hideCovers.rawValue) private var hideCovers = false
     @State private var visitedFilters: Set<ProjectFilter> = []
     @State private var revealedRowID: UUID?
 
@@ -375,9 +398,6 @@ struct ProjectListView: View {
                 .focusEffectDisabled()
                 .accessibilityLabel(L10n.t("list.trash.title"))
 
-                #if os(macOS)
-                addVideosButton
-                #endif
                 if store.selectedFolderURL != nil || !store.projects.isEmpty {
                     Button {
                         Task { await store.refreshFolder() }
@@ -398,6 +418,10 @@ struct ProjectListView: View {
                     .focusEffectDisabled()
                     .accessibilityLabel(L10n.t("list.refresh"))
                 }
+
+                #if os(macOS)
+                addVideosIconButton
+                #endif
 
                 Button {
                     showFolderPicker = true
@@ -622,6 +646,30 @@ struct ProjectListView: View {
             }
 
             Spacer(minLength: 0)
+
+            Button {
+                withAnimation(.easeOut(duration: 0.16)) {
+                    hideCovers.toggle()
+                }
+            } label: {
+                Image(systemName: hideCovers ? "eye.slash" : "eye")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(hideCovers ? ClipFlowTheme.accentOrange : ClipFlowTheme.textPrimary)
+                    .frame(width: 30, height: 30)
+                    .background(hideCovers ? ClipFlowTheme.accentOrange.opacity(0.16) : ClipFlowTheme.bgSurface, in: Circle())
+                    .overlay(
+                        Circle().stroke(
+                            hideCovers ? ClipFlowTheme.accentOrange.opacity(0.45) : ClipFlowTheme.borderStrong,
+                            lineWidth: 1
+                        )
+                    )
+            }
+            .buttonStyle(.plain)
+            .focusEffectDisabled()
+            #if os(macOS)
+            .help(hideCovers ? "显示封面图" : "隐藏封面图")
+            #endif
+            .accessibilityLabel(hideCovers ? "显示封面图" : "隐藏封面图")
         }
         .padding(.horizontal, 16)
         .padding(.bottom, 8)
@@ -671,7 +719,8 @@ struct ProjectListView: View {
                             GridProjectCardView(
                                 project: project,
                                 exists: exists,
-                                coverURL: store.coverURL(for: project)
+                                coverURL: store.coverURL(for: project),
+                                hideCovers: hideCovers
                             )
                             .contentShape(Rectangle())
                             .onTapGesture {
@@ -827,9 +876,14 @@ struct ProjectListView: View {
 
     private func projectCard(project: VideoProject, exists: Bool) -> some View {
         HStack(spacing: 12) {
-            // 封面缩略图 112×63
+            // 封面缩略图 112×63（隐藏封面时显示占位图）
             ZStack(alignment: .bottomTrailing) {
-                ProjectCover(url: store.coverURL(for: project), fingerprint: project.sourceFingerprint, iconSize: 20)
+                ProjectCover(
+                    url: store.coverURL(for: project),
+                    fingerprint: project.sourceFingerprint,
+                    iconSize: 20,
+                    hidden: hideCovers
+                )
                     .frame(width: 112, height: 63)
                     .background(ClipFlowTheme.bgSurface)
                     .clipShape(RoundedRectangle(cornerRadius: 8))
@@ -863,11 +917,13 @@ struct ProjectListView: View {
 
             // 右侧信息
             VStack(alignment: .leading, spacing: 5) {
-                Text(project.title)
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundStyle(exists ? .white : ClipFlowTheme.textMuted)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                HStack(spacing: 6) {
+                    Text(project.title)
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(exists ? .white : ClipFlowTheme.textMuted)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
 
                 HStack(spacing: 6) {
                     if exists {
@@ -1346,12 +1402,13 @@ private struct ProjectCover: View {
     let url: URL?
     let fingerprint: String?
     let iconSize: CGFloat
+    var hidden: Bool = false
     @State private var loaded: (request: ProjectCoverCache.Request, image: CGImage)?
 
     var body: some View {
-        let request = url.map { ProjectCoverCache.Request(url: $0, fingerprint: fingerprint) }
+        let request = hidden ? nil : url.map { ProjectCoverCache.Request(url: $0, fingerprint: fingerprint) }
         Group {
-            if let loaded, loaded.request == request {
+            if !hidden, let loaded, loaded.request == request {
                 Image(decorative: loaded.image, scale: 1)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
@@ -1374,17 +1431,23 @@ private struct GridProjectCardView: View {
     let project: VideoProject
     let exists: Bool
     let coverURL: URL?
+    var hideCovers: Bool = false
 
     @State private var isHovered = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // 顶部 16:9 封面缩略图（独立布局，避免撑破 LazyVGrid 列宽）
+            // 顶部 16:9 封面缩略图（独立布局，避免撑破 LazyVGrid 列宽；隐藏封面时显示占位图）
             Color.clear
                 .aspectRatio(16.0 / 9.0, contentMode: .fit)
                 .background(ClipFlowTheme.bgSurface)
                 .overlay {
-                    ProjectCover(url: coverURL, fingerprint: project.sourceFingerprint, iconSize: 24)
+                    ProjectCover(
+                        url: coverURL,
+                        fingerprint: project.sourceFingerprint,
+                        iconSize: 24,
+                        hidden: hideCovers
+                    )
                 }
                 .clipped()
                 .overlay(alignment: .topLeading) {
@@ -1643,10 +1706,16 @@ private struct TrashSheetView: View {
 
     private func trashedRow(_ project: VideoProject) -> some View {
         let exists = store.trashedVideoExists(project)
+        let hideCovers = UserDefaults.standard.bool(forKey: PreferenceKey.hideCovers.rawValue)
 
         return HStack(spacing: 12) {
             ZStack(alignment: .bottomTrailing) {
-                ProjectCover(url: store.coverURL(for: project), fingerprint: project.sourceFingerprint, iconSize: 18)
+                ProjectCover(
+                    url: store.coverURL(for: project),
+                    fingerprint: project.sourceFingerprint,
+                    iconSize: 18,
+                    hidden: hideCovers
+                )
                 .frame(width: 96, height: 54)
                 .background(ClipFlowTheme.bgSurface)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
@@ -1823,8 +1892,12 @@ private struct SettingsView: View {
     @Binding var showExportTasksSheet: Bool
     @AppStorage(PreferenceKey.deleteOriginal.rawValue) private var deleteOriginalAfterExport = false
     @AppStorage(PreferenceKey.jsonTimeBasedOnOriginal.rawValue) private var jsonTimeBasedOnOriginal = false
+    @AppStorage(PreferenceKey.hideCovers.rawValue) private var hideCovers = false
     #if os(iOS)
     @AppStorage(ExportManager.keepScreenAwakeKey) private var keepScreenAwake = true
+    #elseif os(macOS)
+    @AppStorage(AuvCompressorBridge.autoCompressKey) private var autoCompressWithAuvCompressor = false
+    @AppStorage(AuvCompressorBridge.presetKey) private var auvCompressorPresetRaw = AuvCompressorPreset.default.rawValue
     #endif
 
     @State private var showDecoderLicenses = false
@@ -1936,6 +2009,27 @@ private struct SettingsView: View {
                             .padding(.horizontal, 14)
                             .padding(.vertical, 12)
 
+                            rowDivider
+
+                            HStack(spacing: 12) {
+                                settingsIcon("eye.slash", color: ClipFlowTheme.accentOrange)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("隐藏首页封面图")
+                                        .font(.system(size: 14.5, weight: .medium))
+                                        .foregroundStyle(.white)
+                                    Text("隐藏首页列表、网格与回收站中的视频缩略图，仅展示标题与元数据")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(ClipFlowTheme.textMuted)
+                                        .lineLimit(2)
+                                }
+                                Spacer(minLength: 8)
+                                Toggle("", isOn: $hideCovers)
+                                    .labelsHidden()
+                                    .tint(ClipFlowTheme.iosGreen)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 12)
+
                             #if os(iOS)
                             rowDivider
 
@@ -1960,6 +2054,69 @@ private struct SettingsView: View {
                             }
                             .padding(.horizontal, 14)
                             .padding(.vertical, 12)
+                            #elseif os(macOS)
+                            rowDivider
+
+                            HStack(spacing: 12) {
+                                settingsIcon("arrow.down.right.and.arrow.up.left.square.fill", color: ClipFlowTheme.iosBlue)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("导出后自动导入 AuvCompressor 压缩")
+                                        .font(.system(size: 14.5, weight: .medium))
+                                        .foregroundStyle(.white)
+                                    Text(
+                                        AuvCompressorBridge.isInstalled
+                                            ? "剪辑导出完成后通过 auvcompressor:// 自动加入队列并开始压缩"
+                                            : "未检测到 AuvCompressor（请先安装并打开一次以注册链接协议）"
+                                    )
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(AuvCompressorBridge.isInstalled ? ClipFlowTheme.textMuted : ClipFlowTheme.iosAmber)
+                                    .lineLimit(2)
+                                }
+                                Spacer(minLength: 8)
+                                Toggle("", isOn: $autoCompressWithAuvCompressor)
+                                    .labelsHidden()
+                                    .tint(ClipFlowTheme.iosGreen)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 12)
+
+                            if autoCompressWithAuvCompressor {
+                                rowDivider
+
+                                HStack(spacing: 12) {
+                                    settingsIcon("slider.horizontal.3", color: ClipFlowTheme.iosAmber)
+                                    Text("AuvCompressor 压缩预设")
+                                        .font(.system(size: 14.5, weight: .medium))
+                                        .foregroundStyle(.white)
+                                    Spacer()
+                                    Menu {
+                                        ForEach(AuvCompressorPreset.allCases) { preset in
+                                            Button {
+                                                auvCompressorPresetRaw = preset.rawValue
+                                            } label: {
+                                                if auvCompressorPresetRaw == preset.rawValue {
+                                                    Label(preset.displayName, systemImage: "checkmark")
+                                                } else {
+                                                    Text(preset.displayName)
+                                                }
+                                            }
+                                        }
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Text((AuvCompressorPreset(rawValue: auvCompressorPresetRaw) ?? .default).displayName)
+                                                .font(.system(size: 13.5, weight: .medium))
+                                                .foregroundStyle(ClipFlowTheme.textSecondary)
+                                            Image(systemName: "chevron.up.chevron.down")
+                                                .font(.system(size: 10, weight: .semibold))
+                                                .foregroundStyle(ClipFlowTheme.textMuted)
+                                        }
+                                    }
+                                    .menuStyle(.borderlessButton)
+                                    .fixedSize()
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 12)
+                            }
                             #endif
                         }
 
