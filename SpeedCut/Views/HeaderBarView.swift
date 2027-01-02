@@ -6,6 +6,7 @@ struct HeaderBarView: View {
     let title: String
     let onBack: () -> Void
     var onOpenShortcuts: (() -> Void)? = nil
+    var onUpgradeToMultiTrack: (() -> Void)? = nil
     @ObservedObject private var shortcutStore = ShortcutStore.shared
 
     var body: some View {
@@ -170,6 +171,34 @@ struct HeaderBarView: View {
                     .fixedSize()
                     #if os(macOS)
                     .help(L10n.t("shortcut.title"))
+                    #endif
+                }
+
+                if let onUpgradeToMultiTrack {
+                    Button(action: onUpgradeToMultiTrack) {
+                        HStack(spacing: 3.5) {
+                            Image(systemName: "square.stack.3d.up.fill")
+                                .font(.system(size: 10, weight: .bold))
+                            if isLandscape {
+                                Text(L10n.t("multitrack.badge"))
+                                    .font(.system(size: 10.5, weight: .semibold))
+                            }
+                        }
+                        .foregroundStyle(Color(hex: 0xC4B5FD))
+                        .padding(.horizontal, isLandscape ? 8 : 7)
+                        .frame(height: 26)
+                        .background(Color(hex: 0x7C3AED).opacity(0.22))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7)
+                                .stroke(Color(hex: 0x8B5CF6).opacity(0.45), lineWidth: 1)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 7))
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .accessibilityLabel(L10n.t("multitrack.upgrade"))
+                    #if os(macOS)
+                    .help(L10n.t("multitrack.upgrade"))
                     #endif
                 }
 

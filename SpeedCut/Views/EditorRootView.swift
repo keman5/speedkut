@@ -5,12 +5,32 @@ struct EditorRootView: View {
     let project: VideoProject
     let store: ProjectStore
     let onClose: () -> Void
+    @State private var activeProject: VideoProject
     @State private var source: EditorSource?
     @State private var failed = false
 
+    init(project: VideoProject, store: ProjectStore, onClose: @escaping () -> Void) {
+        self.project = project
+        self.store = store
+        self.onClose = onClose
+        _activeProject = State(initialValue: project)
+    }
+
     var body: some View {
-        if let source {
-            EditorContentView(project: project, store: store, source: source, onClose: onClose)
+        if activeProject.isMultiTrack {
+            MultiTrackEditorView(project: activeProject, store: store, onClose: onClose)
+        } else if let source {
+            EditorContentView(
+                project: activeProject,
+                store: store,
+                source: source,
+                onUpgradeToMultiTrack: {
+                    if let upgraded = store.upgradeToMultiTrack(projectID: activeProject.id) {
+                        activeProject = upgraded
+                    }
+                },
+                onClose: onClose
+            )
         } else {
             VStack {
                 if failed {
@@ -23,7 +43,7 @@ struct EditorRootView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(ClipFlowTheme.bgPhone.ignoresSafeArea())
             .task {
-                let result = try? await EditorSource.open(store.videoURL(for: project))
+                let result = try? await EditorSource.open(store.videoURL(for: activeProject))
                 guard !Task.isCancelled else { return }
                 source = result
                 failed = result == nil
@@ -46,14 +66,17 @@ private struct EditorContentView: View {
     #if os(macOS)
     @StateObject private var keyMonitor = MacKeyMonitor()
     #endif
+    let onUpgradeToMultiTrack: (() -> Void)?
     let onClose: () -> Void
 
     init(
         project: VideoProject,
         store: ProjectStore,
         source: EditorSource,
+        onUpgradeToMultiTrack: (() -> Void)? = nil,
         onClose: @escaping () -> Void
     ) {
+        self.onUpgradeToMultiTrack = onUpgradeToMultiTrack
         let videoURL = store.videoURL(for: project)
         let folderURL = project.referencedPath == nil ? store.selectedFolderURL : videoURL.deletingLastPathComponent()
         let cacheDir = store.projectCacheDir(for: project)
@@ -139,6 +162,13 @@ private struct EditorContentView: View {
                         onOpenShortcuts: {
                             vm.pause()
                             showShortcutSettings = true
+                        },
+                        onUpgradeToMultiTrack: onUpgradeToMultiTrack.map { upgrade in
+                            {
+                                vm.flushPersist()
+                                vm.teardown()
+                                upgrade()
+                            }
                         }
                     )
 

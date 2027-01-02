@@ -24,16 +24,25 @@ struct VideoProject: Identifiable, Codable, Hashable {
     var isCompleted: Bool? = nil   // 可选字段兼容旧版 projects.json
     var trashBackupPending: Bool? = nil
     var deletedAt: Date? = nil     // 回收站删除时间（非 nil 表示在回收站中）
+    var multiTrack: MultiTrackTimeline? = nil // 可选多轨道时间轴（nil 表示单视频极速剪辑项目）
 
+    var isMultiTrack: Bool { multiTrack != nil }
+    var trackCount: Int { multiTrack?.tracks.count ?? 1 }
     var completed: Bool { isCompleted == true }
     var isDeleted: Bool { deletedAt != nil }
-    var clipCount: Int { clips.count }
+    var clipCount: Int { multiTrack?.allClipsCount ?? clips.count }
     var hasEditedSpans: Bool {
+        if let mt = multiTrack {
+            return mt.tracks.count > 1 || mt.allClipsCount > 1 || mt.markedDeleteCount > 0
+        }
         guard let first = clips.first else { return false }
         return clips.count > 1 || first.srcStart > 0.000001 || first.srcEnd < duration - 0.000001
     }
-    var markedCount: Int { clips.filter(\.markedDelete).count }
-    var keptDuration: Double { clips.filter { !$0.markedDelete }.reduce(0) { $0 + $1.duration } }
+    var markedCount: Int { multiTrack?.markedDeleteCount ?? clips.filter(\.markedDelete).count }
+    var keptDuration: Double {
+        if let mt = multiTrack { return mt.keptDuration }
+        return clips.filter { !$0.markedDelete }.reduce(0) { $0 + $1.duration }
+    }
 }
 
 struct ProjectSort: Equatable {

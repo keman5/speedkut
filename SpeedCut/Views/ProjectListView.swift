@@ -130,6 +130,11 @@ struct ProjectListView: View {
     @Binding var showExportTasksSheet: Bool
 
     @State private var showFolderPicker = false
+    @State private var showMultiTrackPicker = false
+    @State private var isSelectingForMerge = false
+    @State private var selectedMergeIDs: Set<UUID> = []
+    @State private var selectedMergeOrder: [UUID] = []
+    @State private var isCreatingMultiTrack = false
     #if os(macOS)
     @State private var dropTargeted = false
 
@@ -247,6 +252,56 @@ struct ProjectListView: View {
                     filterBar
                 }
 
+                if isSelectingForMerge {
+                    HStack(spacing: 10) {
+                        Text(L10n.f("multitrack.merge.banner", selectedMergeIDs.count))
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.white)
+                        Spacer()
+                        Button(L10n.t("common.cancel")) {
+                            withAnimation(.easeOut(duration: 0.16)) {
+                                isSelectingForMerge = false
+                                selectedMergeIDs.removeAll()
+                                selectedMergeOrder.removeAll()
+                            }
+                        }
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(ClipFlowTheme.textSecondary)
+                        .buttonStyle(.plain)
+
+                        Button {
+                            let ordered = selectedMergeOrder.compactMap { id in
+                                store.projects.first { $0.id == id }
+                            }
+                            guard !ordered.isEmpty, !isCreatingMultiTrack else { return }
+                            isCreatingMultiTrack = true
+                            Task {
+                                let created = await store.createMultiTrackProject(merging: ordered)
+                                isCreatingMultiTrack = false
+                                isSelectingForMerge = false
+                                selectedMergeIDs.removeAll()
+                                selectedMergeOrder.removeAll()
+                                if let created {
+                                    editingProject = created
+                                }
+                            }
+                        } label: {
+                            Text(L10n.f("multitrack.merge.confirm", selectedMergeIDs.count))
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 12)
+                                .frame(height: 28)
+                                .background(Color(hex: 0x7C3AED), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(selectedMergeIDs.isEmpty || isCreatingMultiTrack)
+                        .opacity(selectedMergeIDs.isEmpty ? 0.45 : 1)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(Color(hex: 0x7C3AED).opacity(0.18))
+                }
+
                 if store.selectedFolderURL == nil && store.projects.isEmpty {
                     noFolderEmptyState
                 } else if store.projects.isEmpty {
@@ -308,6 +363,15 @@ struct ProjectListView: View {
                 presentError(error.localizedDescription)
             }
         }
+        .fileImporter(
+            isPresented: $showMultiTrackPicker,
+            allowedContentTypes: [.movie, .video],
+            allowsMultipleSelection: true
+        ) { result in
+            if case .success(let urls) = result, !urls.isEmpty {
+                createMultiTrackFromURLs(urls)
+            }
+        }
         #if os(iOS)
         .sheet(item: $sharingItem) { item in
             SystemShareSheet(url: item.url)
@@ -361,6 +425,8 @@ struct ProjectListView: View {
             Spacer()
 
             HStack(spacing: 10) {
+                multiTrackMenuButton
+
                 ExportProgressEntryButton(manager: ExportManager.shared) {
                     showExportTasksSheet = true
                 }
@@ -444,6 +510,83 @@ struct ProjectListView: View {
         .padding(.top, 12)
         .padding(.bottom, 10)
         .focusEffectDisabled()
+    }
+
+    private var multiTrackMenuButton: some View {
+        Menu {
+            Button {
+                #if os(macOS)
+                let panel = NSOpenPanel()
+                panel.allowsMultipleSelection = true
+                panel.canChooseDirectories = false
+                panel.allowedContentTypes = ProjectStore.videoContentTypes
+                panel.begin { res in
+                    guard res == .OK, !panel.urls.isEmpty else { return }
+                    createMultiTrackFromURLs(panel.urls)
+                }
+                #else
+                showMultiTrackPicker = true
+                #endif
+            } label: {
+                Label(L10n.t("multitrack.menu.new_from_files"), systemImage: "film.stack")
+            }
+
+            if !store.projects.isEmpty {
+                Button {
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        isSelectingForMerge.toggle()
+                        selectedMergeIDs.removeAll()
+                        selectedMergeOrder.removeAll()
+                    }
+                } label: {
+                    Label(L10n.t("multitrack.menu.merge_existing"), systemImage: "square.stack.3d.up")
+                }
+            }
+        } label: {
+            Color.clear
+                .frame(width: 30, height: 30)
+                .contentShape(Circle())
+        }
+        #if os(macOS)
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .help(L10n.t("multitrack.menu.title"))
+        #endif
+        .frame(width: 30, height: 30)
+        .background(Color(hex: 0x7C3AED).opacity(0.24), in: Circle())
+        .overlay {
+            headerIcon("square.stack.3d.up")
+                .foregroundStyle(Color(hex: 0xC4B5FD))
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+        .overlay(Circle().stroke(Color(hex: 0x8B5CF6).opacity(0.5), lineWidth: 1).allowsHitTesting(false))
+        .fixedSize()
+        .accessibilityLabel(L10n.t("multitrack.menu.title"))
+    }
+
+    private func createMultiTrackFromURLs(_ urls: [URL]) {
+        guard !isCreatingMultiTrack else { return }
+        isCreatingMultiTrack = true
+        Task {
+            let created = await store.createMultiTrackProject(videoURLs: urls)
+            isCreatingMultiTrack = false
+            if let created {
+                editingProject = created
+            } else {
+                presentError(L10n.t("multitrack.toast.import_failed"))
+            }
+        }
+    }
+
+    private func toggleMergeSelection(for project: VideoProject) {
+        if selectedMergeIDs.contains(project.id) {
+            selectedMergeIDs.remove(project.id)
+            selectedMergeOrder.removeAll { $0 == project.id }
+        } else {
+            selectedMergeIDs.insert(project.id)
+            selectedMergeOrder.append(project.id)
+        }
     }
 
     private var sortMenu: some View {
@@ -720,12 +863,18 @@ struct ProjectListView: View {
                                 project: project,
                                 exists: exists,
                                 coverURL: store.coverURL(for: project),
-                                hideCovers: hideCovers
+                                hideCovers: hideCovers,
+                                isSelectedForMerge: isSelectingForMerge && selectedMergeIDs.contains(project.id),
+                                showMergeCheckbox: isSelectingForMerge
                             )
                             .contentShape(Rectangle())
                             .onTapGesture {
                                 guard exists else { return }
-                                editingProject = project
+                                if isSelectingForMerge {
+                                    toggleMergeSelection(for: project)
+                                } else {
+                                    editingProject = project
+                                }
                             }
                             .confirmationDialog(
                                 L10n.f(project.referencedPath == nil ? "list.delete.confirm.title" : "list.unlink.title", project.title),
@@ -770,7 +919,11 @@ struct ProjectListView: View {
                                 revealedRowID: $revealedRowID,
                                 onTapCard: {
                                     guard exists else { return }
-                                    editingProject = project
+                                    if isSelectingForMerge {
+                                        toggleMergeSelection(for: project)
+                                    } else {
+                                        editingProject = project
+                                    }
                                 },
                                 onTapDelete: {
                                     deletingProject = project
@@ -892,8 +1045,8 @@ struct ProjectListView: View {
                             HStack(spacing: 2.5) {
                                 Image(systemName: "checkmark.circle.fill")
                                     .font(.system(size: 8.5, weight: .bold))
-                                Text(L10n.t("list.card.completed"))
-                                    .font(.system(size: 8.5, weight: .bold))
+                            Text(L10n.t("list.card.completed"))
+                                .font(.system(size: 8.5, weight: .bold))
                             }
                             .foregroundStyle(.white)
                             .padding(.horizontal, 5)
@@ -902,6 +1055,15 @@ struct ProjectListView: View {
                             .clipShape(Capsule())
                             .shadow(color: .black.opacity(0.45), radius: 3, y: 1)
                             .padding(4)
+                        } else if project.isMultiTrack {
+                            Text(L10n.f("multitrack.card_badge", project.trackCount))
+                                .font(.system(size: 8.5, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(Color(hex: 0x7C3AED).opacity(0.92))
+                                .clipShape(Capsule())
+                                .padding(4)
                         }
                     }
 
@@ -1432,6 +1594,8 @@ private struct GridProjectCardView: View {
     let exists: Bool
     let coverURL: URL?
     var hideCovers: Bool = false
+    var isSelectedForMerge: Bool = false
+    var showMergeCheckbox: Bool = false
 
     @State private var isHovered = false
 
@@ -1451,7 +1615,13 @@ private struct GridProjectCardView: View {
                 }
                 .clipped()
                 .overlay(alignment: .topLeading) {
-                    if project.completed {
+                    if showMergeCheckbox {
+                        Image(systemName: isSelectedForMerge ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 18, weight: .bold))
+                            .foregroundStyle(isSelectedForMerge ? Color(hex: 0xA855F7) : Color.white.opacity(0.85))
+                            .background(Circle().fill(Color.black.opacity(0.45)))
+                            .padding(6)
+                    } else if project.completed {
                         HStack(spacing: 3) {
                             Image(systemName: "checkmark.circle.fill")
                                 .font(.system(size: 9.5, weight: .bold))
@@ -1465,6 +1635,15 @@ private struct GridProjectCardView: View {
                         .clipShape(Capsule())
                         .shadow(color: .black.opacity(0.45), radius: 3, y: 1)
                         .padding(6)
+                    } else if project.isMultiTrack {
+                        Text(L10n.f("multitrack.card_badge", project.trackCount))
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2.5)
+                            .background(Color(hex: 0x7C3AED).opacity(0.92))
+                            .clipShape(Capsule())
+                            .padding(6)
                     }
                 }
                 .overlay(alignment: .topTrailing) {

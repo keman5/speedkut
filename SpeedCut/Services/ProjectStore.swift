@@ -478,8 +478,12 @@ final class ProjectStore: ObservableObject {
         await refreshFolder()
     }
 
+    private static let multiTrackFolderKey = "multitrack"
+
     private var references: [VideoProject] {
-        savedProjectsByFile.values.filter { $0.referencedPath != nil }
+        savedProjectsByFile.values.filter {
+            ($0.referencedPath != nil || $0.isMultiTrack) && !$0.isDeleted
+        }
     }
 
     private var pendingReferences = Set<URL>()
@@ -531,6 +535,10 @@ final class ProjectStore: ObservableObject {
         let folderCount = fileURLs.count
         var scanned: [VideoProject] = []
         for item in references {
+            if item.isMultiTrack && item.folderKey == Self.multiTrackFolderKey {
+                scanned.append(item)
+                continue
+            }
             let url = videoURL(for: item)
             if Self.isVideoFile(url) { fileURLs.append(url) }
             else { scanned.append(item) } // Keep edits when a drive is disconnected.
@@ -845,7 +853,8 @@ final class ProjectStore: ObservableObject {
     }
 
     func videoExists(_ project: VideoProject) -> Bool {
-        fileManager.fileExists(atPath: videoURL(for: project).path)
+        if project.isMultiTrack { return true }
+        return fileManager.fileExists(atPath: videoURL(for: project).path)
     }
 
     func trashedVideoExists(_ project: VideoProject) -> Bool {
@@ -853,6 +862,180 @@ final class ProjectStore: ObservableObject {
     }
 
     // MARK: - 更新 / 重命名 / 删除
+
+    func updateMultiTrack(projectID: UUID, timeline: MultiTrackTimeline) {
+        guard let idx = projects.firstIndex(where: { $0.id == projectID }) else { return }
+        projects[idx].multiTrack = timeline
+        projects[idx].duration = timeline.totalDuration
+        projects[idx].updatedAt = Date()
+        projects.sort(by: sortOrder.precedes)
+        saveIndex()
+    }
+
+    @discardableResult
+    func upgradeToMultiTrack(projectID: UUID) -> VideoProject? {
+        guard let idx = projects.firstIndex(where: { $0.id == projectID }) else { return nil }
+        if projects[idx].isMultiTrack {
+            return projects[idx]
+        }
+        let url = videoURL(for: projects[idx])
+        let bookmark = MediaAssetRef.createBookmark(for: url)
+        let timeline = MultiTrackTimeline.fromSingleVideo(
+            project: projects[idx],
+            videoURL: url,
+            bookmark: bookmark
+        )
+        projects[idx].multiTrack = timeline
+        projects[idx].duration = timeline.totalDuration
+        projects[idx].updatedAt = Date()
+        let updated = projects[idx]
+        saveIndex()
+        return updated
+    }
+
+    func createMultiTrackProject(title: String? = nil, videoURLs: [URL]) async -> VideoProject? {
+        guard !indexLocked, !videoURLs.isEmpty else { return nil }
+        var timeline = MultiTrackTimeline.empty()
+        var firstURL: URL?
+        var firstDuration: Double = 0
+        for url in videoURLs where url.isFileURL {
+            guard let ref = await MultiTrackCompositionEngine.probeAsset(url: url, createBookmark: true),
+                  ref.hasVideo else { continue }
+            timeline.appendVideoToMainTrack(asset: ref)
+            if firstURL == nil {
+                firstURL = url
+                firstDuration = ref.duration
+            }
+        }
+        guard timeline.hasAnyVideoClip else { return nil }
+
+        let id = UUID()
+        let now = Date()
+        let defaultTitle: String
+        if let firstName = timeline.assets.first?.displayName {
+            defaultTitle = timeline.assets.count > 1
+                ? L10n.f("multitrack.default_title_multi", firstName, timeline.assets.count)
+                : firstName
+        } else {
+            defaultTitle = L10n.t("multitrack.default_title")
+        }
+        let finalTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            ? title!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : defaultTitle
+
+        var coverName: String?
+        if let firstURL {
+            let scoped = firstURL.startAccessingSecurityScopedResource()
+            defer { if scoped { firstURL.stopAccessingSecurityScopedResource() } }
+            coverName = await generateCoverFile(for: firstURL, projectID: id, duration: firstDuration)
+        }
+
+        let project = VideoProject(
+            id: id,
+            title: finalTitle,
+            originalBaseName: finalTitle,
+            videoFileName: id.uuidString,
+            coverFileName: coverName,
+            duration: timeline.totalDuration,
+            referencedPath: nil,
+            folderKey: Self.multiTrackFolderKey,
+            createdAt: now,
+            updatedAt: now,
+            clips: [],
+            multiTrack: timeline
+        )
+        savedProjectsByFile[ProjectKey(project)] = project
+        projects.insert(project, at: 0)
+        projects.sort(by: sortOrder.precedes)
+        saveIndex()
+        return project
+    }
+
+    func createMultiTrackProject(merging selectedProjects: [VideoProject]) async -> VideoProject? {
+        guard !indexLocked, !selectedProjects.isEmpty else { return nil }
+        var timeline = MultiTrackTimeline.empty()
+        var firstCoverURL: URL?
+        var firstDuration: Double = 0
+
+        for proj in selectedProjects {
+            if let existingMT = proj.multiTrack {
+                for asset in existingMT.assets {
+                    timeline.ensureAsset(asset)
+                }
+                if let main = existingMT.mainVideoTrack {
+                    for clip in main.clips where !clip.markedDelete {
+                        if let ref = existingMT.asset(for: clip.assetID) {
+                            timeline.appendVideoToMainTrack(asset: ref, srcStart: clip.srcStart, srcEnd: clip.srcEnd)
+                        }
+                    }
+                }
+                if firstCoverURL == nil, let firstRef = existingMT.assets.first {
+                    firstCoverURL = URL(fileURLWithPath: firstRef.filePath)
+                    firstDuration = firstRef.duration
+                }
+            } else {
+                let url = videoURL(for: proj)
+                let ref = await MultiTrackCompositionEngine.probeAsset(url: url, createBookmark: true)
+                    ?? MediaAssetRef(
+                        id: UUID(),
+                        displayName: proj.title,
+                        filePath: url.path,
+                        bookmarkData: MediaAssetRef.createBookmark(for: url),
+                        duration: max(0.1, proj.duration),
+                        hasVideo: true,
+                        hasAudio: true,
+                        naturalWidth: nil,
+                        naturalHeight: nil,
+                        isAudioOnly: false
+                    )
+                let kept = proj.clips.filter { !$0.markedDelete }
+                if kept.isEmpty {
+                    timeline.appendVideoToMainTrack(asset: ref)
+                } else {
+                    for seg in kept {
+                        timeline.appendVideoToMainTrack(asset: ref, srcStart: seg.srcStart, srcEnd: seg.srcEnd)
+                    }
+                }
+                if firstCoverURL == nil {
+                    firstCoverURL = url
+                    firstDuration = ref.duration
+                }
+            }
+        }
+        guard timeline.hasAnyVideoClip else { return nil }
+
+        let id = UUID()
+        let now = Date()
+        let firstTitle = selectedProjects.first?.title ?? L10n.t("multitrack.default_title")
+        let title = L10n.f("multitrack.default_title_multi", firstTitle, selectedProjects.count)
+
+        var coverName: String?
+        if let firstCoverURL {
+            let scoped = firstCoverURL.startAccessingSecurityScopedResource()
+            defer { if scoped { firstCoverURL.stopAccessingSecurityScopedResource() } }
+            coverName = await generateCoverFile(for: firstCoverURL, projectID: id, duration: firstDuration)
+        }
+
+        let project = VideoProject(
+            id: id,
+            title: title,
+            originalBaseName: title,
+            videoFileName: id.uuidString,
+            coverFileName: coverName,
+            duration: timeline.totalDuration,
+            referencedPath: nil,
+            folderKey: Self.multiTrackFolderKey,
+            createdAt: now,
+            updatedAt: now,
+            clips: [],
+            multiTrack: timeline
+        )
+        savedProjectsByFile[ProjectKey(project)] = project
+        projects.insert(project, at: 0)
+        projects.sort(by: sortOrder.precedes)
+        saveIndex()
+        return project
+    }
 
     func updateClips(projectID: UUID, clips: [ClipSegment]) {
         guard let idx = projects.firstIndex(where: { $0.id == projectID }) else { return }
@@ -930,6 +1113,14 @@ final class ProjectStore: ObservableObject {
         }
 
         guard pendingTrash[id] == nil, !sanitizedBase.hasPrefix(".") else { return }
+        if oldProject.folderKey == Self.multiTrackFolderKey {
+            projects[idx].title = sanitizedBase.isEmpty ? trimmed : sanitizedBase
+            projects[idx].originalBaseName = projects[idx].title
+            projects[idx].updatedAt = Date()
+            projects.sort(by: sortOrder.precedes)
+            saveIndex()
+            return
+        }
         if oldProject.referencedPath == nil, let folderURL = selectedFolderURL,
            !sanitizedBase.isEmpty,
            fileManager.fileExists(atPath: oldVideoURL.path) {
@@ -1149,6 +1340,17 @@ final class ProjectStore: ObservableObject {
 
     func moveToTrash(_ id: UUID) {
         guard let project = projects.first(where: { $0.id == id }), pendingTrash[id] == nil else { return }
+        if project.folderKey == Self.multiTrackFolderKey {
+            // 纯多轨组合项目只移除项目记录与封面，绝不删除任何原始视频文件
+            projects.removeAll { $0.id == id }
+            savedProjectsByFile.removeValue(forKey: ProjectKey(project))
+            if let cover = coverURL(for: project) {
+                try? fileManager.removeItem(at: cover)
+            }
+            try? fileManager.removeItem(at: projectCacheDir(for: project))
+            saveIndex()
+            return
+        }
         let source = videoURL(for: project)
         if !fileManager.fileExists(atPath: source.path) {
             removeOriginalFromIndex(project, sourceURL: source)

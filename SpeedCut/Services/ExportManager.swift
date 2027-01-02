@@ -75,6 +75,7 @@ struct ExportJob: Identifiable, Codable, Equatable {
     var checkpoints: [Int: ExportCheckpoint]? = nil
     var deliveredOutputPath: String? = nil
     var deliveredOutputFileSize: Int64? = nil
+    var multiTrackTimeline: MultiTrackTimeline? = nil
     let createdAt: Date
     var updatedAt: Date
 
@@ -543,6 +544,87 @@ final class ExportManager: ObservableObject {
             sourceDuration: project.duration,
             deliveredOutputPath: nil,
             deliveredOutputFileSize: nil,
+            createdAt: Date(),
+            updatedAt: Date()
+        )
+
+        jobs.insert(job, at: 0)
+        guard saveManifest() else {
+            jobs.removeAll { $0.id == job.id }
+            throw EnqueueError.manifest
+        }
+        scheduleNextIfNeeded()
+        return job
+    }
+
+    @discardableResult
+    func enqueueMultiTrack(
+        project: VideoProject,
+        timeline: MultiTrackTimeline,
+        destination: ExportDestination
+    ) throws -> ExportJob {
+        guard !manifestLocked else { throw EnqueueError.manifest }
+        let compacted = timeline.compactedForExport()
+        let dur = compacted.totalDuration
+        guard compacted.keptClipsCount > 0, dur >= 0.1 else {
+            throw EnqueueError.sourceUnavailable
+        }
+
+        let firstSource = compacted.mainVideoTrack?.clips.first.flatMap { compacted.asset(for: $0.assetID)?.filePath }
+            ?? compacted.assets.first?.filePath
+            ?? ""
+
+        let destType: String
+        let destPath: String?
+        let destBookmark: Data?
+        switch destination {
+        case .photos:
+            destType = "photos"
+            destPath = nil
+            destBookmark = nil
+        case .originalFolder(let folderURL):
+            destType = "folder"
+            destPath = folderURL.path
+            destBookmark = try? folderURL.bookmarkData(
+                options: Self.bookmarkCreationOptions,
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil
+            )
+        }
+
+        let job = ExportJob(
+            id: UUID(),
+            projectID: project.id,
+            title: project.title,
+            baseFileName: project.originalBaseName ?? project.title,
+            sourceFilePath: firstSource,
+            destinationType: destType,
+            destinationFolderPath: destPath,
+            deleteOriginalAfterExport: false,
+            keptClipCount: compacted.keptClipsCount,
+            keptClips: nil,
+            cacheDirPath: nil,
+            chunks: [ExportChunk(index: 0, srcStart: 0, srcEnd: dur)],
+            completedChunkIndices: [],
+            status: .queued,
+            pauseReason: nil,
+            progress: 0,
+            usedPassthrough: false,
+            outputFileName: nil,
+            errorMessage: nil,
+            accumulatedExportSeconds: 0,
+            activeRunStartedAt: nil,
+            sourceFolderBookmark: nil,
+            destinationFolderBookmark: destBookmark,
+            sourceRelativeFileName: nil,
+            sourceIdentity: nil,
+            encodingMode: .reencode,
+            stageDetail: nil,
+            deliveryState: .pending,
+            sourceDuration: dur,
+            deliveredOutputPath: nil,
+            deliveredOutputFileSize: nil,
+            multiTrackTimeline: compacted,
             createdAt: Date(),
             updatedAt: Date()
         )
@@ -1059,6 +1141,148 @@ final class ExportManager: ObservableObject {
         return hasher.finalize().prefix(6).map { String(format: "%02x", $0) }.joined()
     }
 
+    private func runMultiTrackJob(
+        jobID: UUID,
+        runToken: UInt64,
+        timeline: MultiTrackTimeline,
+        sessionBox: ActiveExportSessionBox
+    ) async {
+        guard let startIdx = jobs.firstIndex(where: { $0.id == jobID }),
+              isCurrentRun(jobID: jobID, runToken: runToken) else { return }
+
+        let startNow = Date()
+        jobs[startIdx].status = .running
+        jobs[startIdx].pauseReason = nil
+        jobs[startIdx].errorMessage = nil
+        jobs[startIdx].encodingMode = .reencode
+        jobs[startIdx].usedPassthrough = false
+        jobs[startIdx].stageDetail = L10n.t("multitrack.export.composing")
+        jobs[startIdx].beginActiveExportRun(at: startNow)
+        jobs[startIdx].updatedAt = startNow
+        saveManifest()
+        syncRuntimeState()
+        #if os(iOS)
+        beginContinuedTaskIfAvailable(for: jobs[startIdx], runToken: runToken)
+        #endif
+        var didCompleteSuccessfully = false
+        defer {
+            #if os(iOS)
+            continuedTask.finish(for: runToken, success: didCompleteSuccessfully)
+            #endif
+            syncRuntimeState()
+        }
+
+        let snapshot = jobs[startIdx]
+        let jobDir = directoryForJob(jobID)
+        try? fileManager.createDirectory(at: jobDir, withIntermediateDirectories: true)
+        let stitchedURL = jobDir.appendingPathComponent("multitrack_output.mp4")
+        try? fileManager.removeItem(at: stitchedURL)
+
+        var built: BuiltMultiTrackComposition?
+        defer { built?.stopScopedAccess() }
+
+        do {
+            let result = try await MultiTrackCompositionEngine.build(timeline: timeline, forExport: true)
+            built = result
+            guard isCurrentRun(jobID: jobID, runToken: runToken) else { return }
+            if cancelledJobIDs.contains(jobID) { return }
+            if userPausedJobIDs.contains(jobID) {
+                markPaused(jobID: jobID, runToken: runToken, reason: .user)
+                return
+            }
+
+            guard let session = AVAssetExportSession(
+                asset: result.composition,
+                presetName: AVAssetExportPresetHighestQuality
+            ) else {
+                markFailed(jobID: jobID, runToken: runToken, message: L10n.t("error.export_session"))
+                return
+            }
+            session.videoComposition = result.videoComposition
+            session.audioMix = result.audioMix
+            session.outputURL = stitchedURL
+            session.outputFileType = .mp4
+            session.shouldOptimizeForNetworkUse = false
+            sessionBox.set(session)
+
+            let progressTask = Task { [weak self] in
+                while !Task.isCancelled {
+                    let p = Double(session.progress)
+                    await MainActor.run { [weak self] in
+                        self?.updateJob(jobID, runToken: runToken) { job in
+                            guard job.status == .running else { return }
+                            job.progress = min(0.96, max(0.02, p * 0.96))
+                        }
+                    }
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                }
+            }
+
+            await session.export()
+            progressTask.cancel()
+            sessionBox.set(nil)
+
+            guard isCurrentRun(jobID: jobID, runToken: runToken) else { return }
+            switch session.status {
+            case .completed:
+                break
+            case .cancelled:
+                throw MediaEngineError.exportCancelled
+            default:
+                let msg = session.error?.localizedDescription ?? L10n.t("error.unknown")
+                throw MediaEngineError.exportFailed(msg)
+            }
+
+            let resolvedDest = resolveJobDestination(for: snapshot)
+            defer { resolvedDest.scopedFolder?.stop() }
+            if resolvedDest.permissionDenied {
+                markPaused(jobID: jobID, runToken: runToken, reason: .needsReauthorization,
+                           message: L10n.t("export.error.permission_denied"))
+                return
+            }
+
+            let deliveredURL = try await MediaEngine.deliverExportedFile(
+                stitchedURL: stitchedURL,
+                baseFileName: snapshot.baseFileName,
+                destination: resolvedDest.destination
+            )
+            let deliveredSize = (try? fileManager.attributesOfItem(atPath: deliveredURL.path)[.size] as? NSNumber)?.int64Value
+            let finishedAt = Date()
+            updateJob(jobID, runToken: runToken) { job in
+                job.finishActiveExportRun(at: finishedAt)
+                job.status = .completed
+                job.pauseReason = nil
+                job.deliveryState = .delivered
+                job.progress = 1.0
+                job.completedChunkIndices = job.chunks.map(\.index)
+                job.outputFileName = deliveredURL.lastPathComponent
+                job.deliveredOutputPath = snapshot.isToFolder ? deliveredURL.path : nil
+                job.deliveredOutputFileSize = deliveredSize
+                job.stageDetail = nil
+                job.errorMessage = nil
+                job.updatedAt = finishedAt
+            }
+            didCompleteSuccessfully = true
+            saveManifest()
+            cleanupJobDirectory(jobID)
+            if snapshot.isToFolder {
+                await store?.refreshFolder()
+            }
+            #if os(macOS)
+            if snapshot.isToFolder && AuvCompressorBridge.isAutoCompressEnabled {
+                AuvCompressorBridge.sendToAuvCompressor(fileURL: deliveredURL)
+            }
+            #endif
+            PlatformHaptics().notifySuccess()
+        } catch {
+            try? fileManager.removeItem(at: stitchedURL)
+            if handleInterruptionOrPause(jobID: jobID, runToken: runToken, error: error) {
+                return
+            }
+            markFailed(jobID: jobID, runToken: runToken, message: error.localizedDescription)
+        }
+    }
+
     private func runJob(jobID: UUID, runToken: UInt64, sessionBox: ActiveExportSessionBox) async {
         guard let startIdx = jobs.firstIndex(where: { $0.id == jobID }) else { return }
         guard isCurrentRun(jobID: jobID, runToken: runToken) else { return }
@@ -1070,6 +1294,11 @@ final class ExportManager: ObservableObject {
         }
         if isPausingForBackground || isAppInBackground || !isAppActive {
             markPaused(jobID: jobID, runToken: runToken, reason: .background)
+            return
+        }
+
+        if let mtTimeline = jobs[startIdx].multiTrackTimeline {
+            await runMultiTrackJob(jobID: jobID, runToken: runToken, timeline: mtTimeline, sessionBox: sessionBox)
             return
         }
 
